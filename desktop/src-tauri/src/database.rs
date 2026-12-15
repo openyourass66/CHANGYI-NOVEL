@@ -45,6 +45,15 @@ pub fn open(directory: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+pub fn open_worker(directory: &Path) -> Result<Connection> {
+    let db = Connection::open(directory.join("app.db")).map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    db.execute_batch("PRAGMA foreign_keys=ON;")
+        .map_err(|e| e.to_string())?;
+    Ok(db)
+}
+
 pub fn validate(db: &Connection) -> Result<()> {
     let health: String = db
         .query_row("PRAGMA quick_check", [], |r| r.get(0))

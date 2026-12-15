@@ -80,6 +80,7 @@ export function AnalysisPanel({
   totalMemory,
   hasMemory,
   initialStage,
+  analysisProfileId,
 }: {
   projectId: string;
   projectName: string;
@@ -95,10 +96,13 @@ export function AnalysisPanel({
   hasMemory: boolean;
   /** 恢复视图时要选中的步骤（最近一次运行的任务类型）。 */
   initialStage: string | null;
+  /** 设置页指定的分析模型档案；为空时跟随默认档案。 */
+  analysisProfileId?: string | null;
 }) {
-  const [profileId, setProfileId] = useState(
-    () => profiles.find((p) => p.isDefault)?.id ?? profiles[0]?.id ?? "",
-  );
+  const [profileId, setProfileId] = useState(() => {
+    if (analysisProfileId && profiles.some((p) => p.id === analysisProfileId)) return analysisProfileId;
+    return profiles.find((p) => p.isDefault)?.id ?? profiles[0]?.id ?? "";
+  });
   const [taskType, setTaskType] = useState(
     () => initialStage ?? tasks[0]?.type ?? "chapter-extract",
   );

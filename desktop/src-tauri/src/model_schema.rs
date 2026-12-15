@@ -110,6 +110,54 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
                 }
             }
         }
+        "chapter-extract-v2" => {
+            let chapters = rows(value, "chapters", 1, 8, true)?;
+            for item in chapters {
+                if !item["index"]
+                    .as_u64()
+                    .is_some_and(|index| (1..=8).contains(&index))
+                {
+                    return Err("index 取值无效".into());
+                }
+                let note = &item["chapterNote"];
+                text(note, "summary", 1, 1500, true)?;
+                text(note, "excerpt", 1, 300, true)?;
+                for row in rows(item, "characters", 0, 12, false)? {
+                    text(row, "name", 1, 80, true)?;
+                    text(row, "state", 0, 400, false)?;
+                    text(row, "excerpt", 1, 300, true)?;
+                    for knowledge in rows(row, "knowledge", 0, 8, false)? {
+                        text(knowledge, "infoItem", 1, 200, true)?;
+                        text(knowledge, "excerpt", 1, 300, true)?;
+                        choice(
+                            knowledge,
+                            "relation",
+                            &["known", "misbelieved", "unknown"],
+                            true,
+                        )?;
+                    }
+                }
+                for (field, name, detail, name_max, detail_max, max) in [
+                    ("settings", "name", "detail", 100, 600, 12),
+                    ("threads", "title", "detail", 100, 600, 12),
+                    ("glossary", "term", "definition", 80, 400, 12),
+                ] {
+                    for row in rows(item, field, 0, max, false)? {
+                        text(row, name, 1, name_max, true)?;
+                        text(row, detail, 1, detail_max, true)?;
+                        text(row, "excerpt", 1, 300, true)?;
+                        if field == "threads" {
+                            choice(
+                                row,
+                                "state",
+                                &["open", "advanced", "resolved", "uncertain"],
+                                false,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
         "book-synthesis" => {
             text(value, "overview", 1, 2000, true)?;
             text(value, "endingState", 1, 2000, true)?;

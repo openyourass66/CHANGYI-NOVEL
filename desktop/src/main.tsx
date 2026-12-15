@@ -100,6 +100,7 @@ function Memory() {
 
 type AnalysisData = Workspace & {
   profiles: import("@/lib/ai/profiles").ProfileView[];
+  analysisProfileId: string | null;
   proposals: import("@/lib/ai/types").ProposalView[];
   counts: Record<string, number>;
   run: import("@/lib/ai/runner").RunStatusView | null;
@@ -124,7 +125,8 @@ function Analysis() {
   return <AnalysisPanel key={`${data.project.id}:${data.run?.id}`} projectId={data.project.id} projectName={data.project.name}
     chapters={chapters} profiles={data.profiles} tasks={tasks} initialProposals={data.proposals}
     initialCounts={data.counts} initialRun={data.run} taskRuns={data.taskRuns}
-    totalMemory={data.totalMemory} hasMemory={data.totalMemory > 0} initialStage={data.run?.taskType ?? null} />;
+    totalMemory={data.totalMemory} hasMemory={data.totalMemory > 0} initialStage={data.run?.taskType ?? null}
+    analysisProfileId={data.analysisProfileId} />;
 }
 
 type ContinuationData = Workspace & {
@@ -216,14 +218,16 @@ const memoryLoader = async ({ params }: { params: Record<string, string | undefi
 };
 const analysisLoader = async ({ params }: { params: Record<string, string | undefined> }): Promise<AnalysisData> => {
   const id = params.id;
-  const [workspace, profiles, proposals, latest, memory] = await Promise.all([
+  const [workspace, profiles, proposals, latest, memory, analysisSettings] = await Promise.all([
     workspaceLoader({ params }),
     api<{ profiles: AnalysisData["profiles"] }>("/api/model-profiles"),
     api<{ proposals: AnalysisData["proposals"]; counts: Record<string, number> }>(`/api/projects/${id}/proposals`),
     api<{ run: AnalysisData["run"]; taskRuns: AnalysisData["taskRuns"] }>(`/api/projects/${id}/analysis`),
     api<{ counts: Record<string, number> }>(`/api/projects/${id}/memory`),
+    api<{ modelProfileId: string | null }>("/api/settings/analysis"),
   ]);
-  return { ...workspace, profiles: profiles.profiles, proposals: proposals.proposals, counts: proposals.counts,
+  return { ...workspace, profiles: profiles.profiles, analysisProfileId: analysisSettings.modelProfileId,
+    proposals: proposals.proposals, counts: proposals.counts,
     run: newestRun(latest.taskRuns,["chapter-extract","book-synthesis"]), taskRuns: latest.taskRuns,
     totalMemory: Object.values(memory.counts).reduce((sum, count) => sum + count, 0) };
 };

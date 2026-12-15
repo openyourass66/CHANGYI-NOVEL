@@ -223,9 +223,7 @@ pub fn excerpt(text: &str, focus: &str, budget: usize) -> String {
 
 fn select_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
     let query = terms(focus);
-    let mut order: Vec<usize> = (0..all.len()).collect();
-    order.sort_by_cached_key(|&i| {
-        let row = &all[i];
+    let score = |row: &Value| {
         let title = format!(
             "{} {}",
             row["title"].as_str().unwrap_or(""),
@@ -236,12 +234,12 @@ fn select_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
             "thread" if row["status"] != "resolved" => 8,
             _ => 0,
         };
-        std::cmp::Reverse(
-            relevance(&title, &query) * 20
-                + relevance(row["content"].as_str().unwrap_or(""), &query).min(80)
-                + baseline,
-        )
-    });
+        relevance(&title, &query) * 20
+            + relevance(row["content"].as_str().unwrap_or(""), &query).min(80)
+            + baseline
+    };
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by_cached_key(|&i| std::cmp::Reverse(score(&all[i])));
     let mut selected = Vec::new();
     let mut used = 0;
     // 基础概要及文风各保留一条，其余容量按任务相关性分配。
@@ -255,6 +253,19 @@ fn select_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
     for i in reserved.into_iter().chain(order) {
         if !seen.insert(i) {
             continue;
+        }
+        let category = all[i]["category"].as_str().unwrap_or("");
+        if !query.is_empty() && !matches!(category, "summary" | "style") {
+            let title = format!(
+                "{} {}",
+                all[i]["title"].as_str().unwrap_or(""),
+                all[i]["key"].as_str().unwrap_or("")
+            );
+            if relevance(&title, &query) == 0
+                && relevance(all[i]["content"].as_str().unwrap_or(""), &query) == 0
+            {
+                continue;
+            }
         }
         let mut row = all[i].clone();
         let overhead = row["title"].as_str().unwrap_or("").encode_utf16().count()

@@ -37,6 +37,9 @@ pub(crate) fn process_managed(db: &mut Connection, root: &Path, run_id: &str) ->
         }
         progress["failedIds"] = json!([]);
         progress["errors"] = json!([]);
+        progress["activeIds"] = json!([]);
+        progress["currentUnitId"] = Value::Null;
+        progress["currentLabel"] = Value::Null;
         save_progress(db, run_id, &progress)?;
     }
     processing()
@@ -134,7 +137,30 @@ fn latest(db: &Connection, project_id: &str) -> Result<Value> {
     Ok(json!({"run":newest,"taskRuns":task_runs}))
 }
 
-fn chapter_units(db: &Connection, project_id: &str, body: &Value) -> Result<Vec<Value>> {
+struct PreparedUnits {
+    units: Vec<Value>,
+    chapters: usize,
+    skipped: usize,
+}
+
+impl PreparedUnits {
+    fn plain(units: Vec<Value>) -> Self {
+        let chapters = units.len();
+        Self {
+            units,
+            chapters,
+            skipped: 0,
+        }
+    }
+}
+
+fn chapter_units(
+    db: &Connection,
+    project_id: &str,
+    body: &Value,
+    batch_size: usize,
+    skip_analyzed: bool,
+) -> Result<PreparedUnits> {
     one(
         db,
         "SELECT id FROM NovelProject WHERE id=?",
@@ -142,7 +168,7 @@ fn chapter_units(db: &Connection, project_id: &str, body: &Value) -> Result<Vec<
     )?;
     let chapters = query(
         db,
-        "SELECT id,rawTitle,content FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        "SELECT id,rawTitle,content,analysisStatus FROM Chapter WHERE projectId=? ORDER BY sortOrder",
         &[json!(project_id)],
     )?;
     let selected = body["chapterIds"].as_array().map(|rows| {
@@ -159,18 +185,78 @@ fn chapter_units(db: &Connection, project_id: &str, body: &Value) -> Result<Vec<
             return Err("章节范围包含重复或不属于当前项目的章节。".into());
         }
     }
-    let units = chapters
+    let selected_rows = chapters
         .into_iter()
+        .enumerate()
+        .map(|(index, mut row)| {
+            row["ordinal"] = json!(index + 1);
+            row
+        })
         .filter(|row| {
             selected
                 .as_ref()
                 .is_none_or(|set| set.contains(row["id"].as_str().unwrap_or("")))
         })
         .collect::<Vec<_>>();
-    if units.is_empty() {
+    if selected_rows.is_empty() {
         return Err("没有可分析的章节。".into());
     }
-    Ok(units)
+    let mut skipped = 0usize;
+    let eligible = selected_rows
+        .into_iter()
+        .filter(|row| {
+            if skip_analyzed && row["analysisStatus"] == "done" {
+                skipped += 1;
+                false
+            } else {
+                true
+            }
+        })
+        .collect::<Vec<_>>();
+    if eligible.is_empty() {
+        return Err("所选章节都已分析过；可在设置中关闭「跳过已分析章节」后重新分析。".into());
+    }
+    let chapters = eligible.len();
+    let units = eligible
+        .chunks(batch_size.max(1))
+        .enumerate()
+        .map(|(batch_index, chunk)| {
+            let label = if chunk.len() == 1 {
+                chunk[0]["rawTitle"].as_str().unwrap_or("").to_string()
+            } else {
+                let first = chunk[0]["ordinal"].as_u64().unwrap_or(0);
+                let last = chunk[chunk.len() - 1]["ordinal"].as_u64().unwrap_or(0);
+                if first + chunk.len() as u64 - 1 == last {
+                    format!("第 {first}–{last} 章")
+                } else {
+                    format!("第 {first}–{last} 章等 {} 章", chunk.len())
+                }
+            };
+            let chars: usize = chunk
+                .iter()
+                .map(|row| {
+                    row["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .encode_utf16()
+                        .count()
+                })
+                .sum();
+            json!({
+                "id": format!("batch-{}", batch_index + 1),
+                "label": label,
+                "chapterId": Value::Null,
+                "chapterIds": chunk.iter().map(|row| row["id"].clone()).collect::<Vec<_>>(),
+                "chars": chars,
+                "excerpt": chunk[0]["content"].as_str().unwrap_or("").chars().take(400).collect::<String>()
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(PreparedUnits {
+        units,
+        chapters,
+        skipped,
+    })
 }
 
 fn task_type(body: &Value) -> Result<&str> {
@@ -203,10 +289,9 @@ fn task_label(task: &str) -> &str {
     }
 }
 fn unit_label(task: &str) -> &str {
-    if matches!(
-        task,
-        "chapter-extract" | "draft" | "continuity-check" | "draft-memory"
-    ) {
+    if task == "chapter-extract" {
+        "批"
+    } else if matches!(task, "draft" | "continuity-check" | "draft-memory") {
         "章节"
     } else {
         "项"
@@ -224,13 +309,21 @@ fn task_note(task: &str) -> &str {
         "draft-memory" => {
             "从草稿提取新事实和变化，同时参考本方向此前正文避免重复；相关片段将发送给模型。作者审阅后才写入记忆；重新提取会替换尚未处理的提案。"
         }
-        _ => "逐章抽取：章节笔记、事件、人物（含认知）、设定、悬念与术语，每条附原文出处。",
+        _ => "分批抽取：章节笔记、人物（含认知）、设定、悬念与术语，每条附原文出处；默认跳过已分析章节。",
     }
 }
 
-fn task_units(db: &Connection, project_id: &str, body: &Value, task: &str) -> Result<Vec<Value>> {
+fn task_units(
+    db: &Connection,
+    project_id: &str,
+    body: &Value,
+    task: &str,
+) -> Result<PreparedUnits> {
     if task == "chapter-extract" {
-        chapter_units(db, project_id, body)
+        let settings = crate::automation::analysis_settings(db)?;
+        let batch_size = settings["batchSize"].as_u64().unwrap_or(3).clamp(1, 8) as usize;
+        let skip_analyzed = settings["skipAnalyzed"] == true;
+        return chapter_units(db, project_id, body, batch_size, skip_analyzed);
     } else {
         one(
             db,
@@ -270,11 +363,12 @@ fn task_units(db: &Connection, project_id: &str, body: &Value, task: &str) -> Re
             } else {
                 "memo"
             };
-            return drafts.into_iter().map(|row| { let number = crate::chapter_titles::draft_number(db, &row)?; Ok(json!({
+            let units = drafts.into_iter().map(|row| { let number = crate::chapter_titles::draft_number(db, &row)?; Ok(json!({
                 "id":format!("{prefix}-{}",row["id"].as_str().unwrap_or("")),
                 "rawTitle":format!("第 {} 章 · {}",number,crate::chapter_titles::display_title(&row["title"])),
                 "content":row["content"],"index":row["index"],"planId":row["planId"],"outlineItemJson":row["outlineItemJson"]
-            })) }).collect::<Result<Vec<_>>>();
+            })) }).collect::<Result<Vec<_>>>()?;
+            return Ok(PreparedUnits::plain(units));
         }
         if task == "draft" {
             let plan_id = resolve_plan_id(db, project_id, &body["payload"])?;
@@ -316,7 +410,7 @@ fn task_units(db: &Connection, project_id: &str, body: &Value, task: &str) -> Re
                 }
                 .into());
             }
-            return Ok(units);
+            return Ok(PreparedUnits::plain(units));
         }
         if task == "outline" {
             let plan_id = resolve_plan_id(db, project_id, &body["payload"])?;
@@ -335,7 +429,9 @@ fn task_units(db: &Connection, project_id: &str, body: &Value, task: &str) -> Re
             "outline" => ("outline", "章纲"),
             _ => ("synthesis", "全书统合"),
         };
-        Ok(vec![json!({"id":unit_id,"rawTitle":label,"content":""})])
+        Ok(PreparedUnits::plain(vec![
+            json!({"id":unit_id,"rawTitle":label,"content":""}),
+        ]))
     }
 }
 
@@ -357,11 +453,33 @@ fn resolve_plan_id(db: &Connection, project_id: &str, payload: &Value) -> Result
     }
 }
 
+fn analysis_profile_id(db: &Connection, body: &Value) -> Result<String> {
+    if let Some(profile_id) = body["profileId"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+    {
+        return Ok(profile_id.to_string());
+    }
+    if let Some(profile_id) = crate::automation::analysis_settings(db)?["modelProfileId"].as_str() {
+        return Ok(profile_id.to_string());
+    }
+    let rows = query(
+        db,
+        "SELECT id FROM ModelProfile ORDER BY isDefault DESC,updatedAt DESC LIMIT 1",
+        &[],
+    )?;
+    rows.first()
+        .and_then(|row| row["id"].as_str())
+        .map(str::to_string)
+        .ok_or("请选择模型档案。".into())
+}
+
 fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Result<Value> {
     let task = task_type(body)?;
-    let profile_id = body["profileId"].as_str().ok_or("请选择模型档案。")?;
-    let profile = model::resolve(db, root, profile_id)?;
-    let units = task_units(db, project_id, body, task)?;
+    let profile_id = analysis_profile_id(db, body)?;
+    let profile = model::resolve(db, root, &profile_id)?;
+    let prepared = task_units(db, project_id, body, task)?;
+    let units = prepared.units.clone();
     let (total, sample) = if task != "chapter-extract" {
         let ctx = context::build(
             db,
@@ -441,18 +559,29 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
             (ctx.total_chars, ctx.memory_sample)
         }
     } else {
-        (
-            units
-                .iter()
-                .map(|row| row["content"].as_str().unwrap_or("").encode_utf16().count())
-                .sum(),
-            units[0]["content"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(400)
-                .collect::<String>(),
-        )
+        let total = units
+            .iter()
+            .map(|row| row["chars"].as_u64().unwrap_or(0) as usize)
+            .sum();
+        let sample = units
+            .first()
+            .and_then(|row| row["chapterIds"].as_array())
+            .and_then(|ids| ids.first())
+            .and_then(Value::as_str)
+            .and_then(|id| {
+                one(
+                    db,
+                    "SELECT content FROM Chapter WHERE id=? AND projectId=?",
+                    &[json!(id), json!(project_id)],
+                )
+                .ok()
+            })
+            .and_then(|row| row["content"].as_str().map(str::to_string))
+            .unwrap_or_default()
+            .chars()
+            .take(400)
+            .collect::<String>();
+        (total, sample)
     };
     let provider_label = match profile.provider.as_str() {
         "openai-compatible" => "OpenAI 兼容",
@@ -465,7 +594,8 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
         json!({"preview":{"taskType":task,"taskLabel":task_label(task),"provider":profile.provider,
         "providerLabel":provider_label,"model":profile.model,"isLocal":profile.is_local,
         "unitCount":units.len(),"unitLabel":unit_label(task),"totalChars":total,
-        "estimatedPromptChars":total+units.len()*900,
+        "chapterCount":prepared.chapters,"skippedCount":prepared.skipped,
+        "estimatedPromptChars":total+units.len()*if task=="chapter-extract"{1200}else{900},
         "sampleText":sample,"note":if task=="chapter-extract" && crate::automation::settings(db,project_id)?["autoSynthesis"]==true {
             "本次授权包含逐章分析和随后自动执行的全书统合；所选章节原文、已有记忆、最近原文及本次产生的分析记忆将发送给此模型。整个流程完成后提醒一次。"
         } else {task_note(task)}}}),
@@ -474,17 +604,17 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
 
 fn seed(total: usize) -> Value {
     json!({"batchIndex":0,"batchTotal":total.div_ceil(4),"unitsDone":0,"unitsTotal":total,
-        "produced":0,"errors":[],"doneIds":[],"failedIds":[],"currentUnitId":null,"currentLabel":null})
+        "produced":0,"errors":[],"doneIds":[],"failedIds":[],"activeIds":[],"currentUnitId":null,"currentLabel":null})
 }
 
 pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Result<Value> {
     let task = task_type(body)?;
-    let profile_id = body["profileId"].as_str().ok_or("请选择模型档案。")?;
-    let profile = model::resolve(db, root, profile_id)?;
+    let profile_id = analysis_profile_id(db, body)?;
+    let profile = model::resolve(db, root, &profile_id)?;
     if !profile.is_local && body["authorized"] != true {
         return Err("远端模型需要用户授权后才能发送原文。".into());
     }
-    let chapters = task_units(db, project_id, body, task)?;
+    let prepared = task_units(db, project_id, body, task)?;
     if !query(
         db,
         "SELECT id FROM AnalysisRun WHERE projectId=? AND status IN ('pending','running') LIMIT 1",
@@ -494,15 +624,19 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
     {
         return Err("该项目已有运行中的任务，请先完成或取消。".into());
     }
-    let units = chapters
-        .iter()
-        .map(|row| {
-            json!({"id":row["id"],"label":row["rawTitle"],
-        "chapterId":if task=="chapter-extract"{row["id"].clone()}else{Value::Null}})
-        })
-        .collect::<Vec<_>>();
+    let units = if task == "chapter-extract" {
+        prepared.units.clone()
+    } else {
+        prepared
+            .units
+            .iter()
+            .map(|row| json!({"id":row["id"],"label":row["rawTitle"],"chapterId":Value::Null}))
+            .collect::<Vec<_>>()
+    };
+    let analysis = crate::automation::analysis_settings(db)?;
     let mut payload = if task == "chapter-extract" {
-        json!({"chapterIds":body["chapterIds"]})
+        json!({"chapterIds":body["chapterIds"],"skipAnalyzed":analysis["skipAnalyzed"],
+            "batchSize":analysis["batchSize"],"concurrency":analysis["concurrency"]})
     } else {
         body["payload"]
             .as_object()
@@ -526,7 +660,7 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
     let at = now();
     execute(db,"INSERT INTO AnalysisRun(id,projectId,taskType,inputRangeJson,modelProfileId,promptVersion,status,usageJson,progressJson,authorizedAt,createdAt,updatedAt) VALUES(?,?,?,?,?,?,'pending','{}',?,?,?,?)",
         &[json!(run_id),json!(project_id),json!(task),json!(stored.to_string()),json!(profile_id),
-            json!(if matches!(task,"outline"|"draft"){format!("{task}@2")}else{format!("{task}@1")}),json!(seed(units.len()).to_string()),
+            json!(if matches!(task,"outline"|"draft"){format!("{task}@2")}else if task=="chapter-extract"{"chapter-extract@2".into()}else{format!("{task}@1")}),json!(seed(units.len()).to_string()),
             if profile.is_local{Value::Null}else{json!(at)},json!(at),json!(at)])?;
     if body["workflowId"].is_null() {
         spawn(root.to_path_buf(), run_id.clone());
@@ -586,7 +720,7 @@ fn progress_for(run: &Value, total: usize) -> Value {
             }
         }
     }
-    for field in ["doneIds", "failedIds", "errors"] {
+    for field in ["doneIds", "failedIds", "errors", "activeIds"] {
         if !progress[field].is_array() {
             progress[field] = json!([]);
         }
@@ -632,21 +766,40 @@ pub(crate) fn status(db: &Connection, run_id: &str) -> Result<Value> {
     if !live {
         progress["currentUnitId"] = Value::Null;
         progress["currentLabel"] = Value::Null;
+        progress["activeIds"] = json!([]);
     }
+    let active = progress["activeIds"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let unit_views=units.iter().enumerate().map(|(i,unit)|{
         let chapter_id=unit["chapterId"].as_str();
         let chapter=chapter_id.and_then(|id|chapters.get(id));
         let unit_id=unit["id"].as_str().unwrap_or("");
-        let unit_status=if live && progress["currentUnitId"]==unit_id {"analyzing"}
+        let unit_status=if live && (progress["currentUnitId"]==unit_id || active.iter().any(|value|value==unit_id)) {"analyzing"}
             else if failed.iter().any(|value|value==unit_id) {"failed"}
             else if done.iter().any(|value|value==unit_id) {"done"}
             else {chapter.and_then(|row|row["analysisStatus"].as_str()).unwrap_or("pending")};
         json!({"id":unit["id"],"index":i+1,"label":chapter.map(|row|&row["rawTitle"]).unwrap_or(&unit["label"]),
             "chapterId":unit["chapterId"],"status":unit_status})
     }).collect::<Vec<_>>();
+    let unit_label = if run["taskType"] == "chapter-extract" {
+        if run["promptVersion"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("chapter-extract@2"))
+        {
+            "批"
+        } else {
+            "章"
+        }
+    } else if run["taskType"] == "draft" {
+        "章"
+    } else {
+        "项"
+    };
     Ok(
         json!({"id":run["id"],"projectId":run["projectId"],"taskType":run["taskType"],
-        "taskLabel":task_label(run["taskType"].as_str().unwrap_or("")),"unitLabel":if run["taskType"]=="chapter-extract" || run["taskType"]=="draft"{"章"}else{"项"},"status":if stalled{"stalled"}else{run["status"].as_str().unwrap_or("failed")},
+        "taskLabel":task_label(run["taskType"].as_str().unwrap_or("")),"unitLabel":unit_label,"status":if stalled{"stalled"}else{run["status"].as_str().unwrap_or("failed")},
         "progress":progress,"usage":parse(&run,"usageJson"),"error":run["error"],
         "promptVersion":run["promptVersion"],"authorizedAt":run["authorizedAt"],
         "createdAt":run["createdAt"],"startedAt":run["startedAt"],"finishedAt":run["finishedAt"],
@@ -656,15 +809,16 @@ pub(crate) fn status(db: &Connection, run_id: &str) -> Result<Value> {
 
 fn cancel(db: &Connection, run_id: &str) -> Result<Value> {
     let run = one(db, "SELECT * FROM AnalysisRun WHERE id=?", &[json!(run_id)])?;
-    let progress = parse(&run, "progressJson");
-    if let Some(chapter_id) = progress["currentUnitId"].as_str() {
-        execute(db,"UPDATE Chapter SET analysisStatus='pending' WHERE id=? AND projectId=? AND analysisStatus='analyzing'",
-            &[json!(chapter_id),run["projectId"].clone()])?;
-    }
+    let mut progress = parse(&run, "progressJson");
+    progress["activeIds"] = json!([]);
+    progress["currentUnitId"] = Value::Null;
+    progress["currentLabel"] = Value::Null;
+    execute(db,"UPDATE Chapter SET analysisStatus='pending' WHERE projectId=? AND analysisStatus='analyzing'",
+        &[run["projectId"].clone()])?;
     execute(
         db,
-        "UPDATE AnalysisRun SET status='canceled',canceledAt=?,finishedAt=?,updatedAt=? WHERE id=?",
-        &[json!(now()), json!(now()), json!(now()), json!(run_id)],
+        "UPDATE AnalysisRun SET status='canceled',progressJson=?,canceledAt=?,finishedAt=?,updatedAt=? WHERE id=?",
+        &[json!(progress.to_string()),json!(now()), json!(now()), json!(now()), json!(run_id)],
     )?;
     status(db, run_id)
 }
@@ -696,11 +850,14 @@ fn resume(db: &Connection, root: &Path, run_id: &str) -> Result<Value> {
         }
         progress["failedIds"] = json!([]);
         progress["errors"] = json!([]);
+        progress["activeIds"] = json!([]);
         progress["currentUnitId"] = Value::Null;
         progress["currentLabel"] = Value::Null;
         execute(db,"UPDATE AnalysisRun SET status='running',error=NULL,progressJson=?,updatedAt=? WHERE id=?",
             &[json!(progress.to_string()),json!(now()),json!(run_id)])?;
     }
+    execute(db,"UPDATE Chapter SET analysisStatus='pending' WHERE projectId=? AND analysisStatus='analyzing'",
+        &[run["projectId"].clone()])?;
     spawn(root.to_path_buf(), run_id.to_string());
     status(db, run_id)
 }
@@ -727,137 +884,161 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
     }
     let units = stored["units"].as_array().cloned().unwrap_or_default();
     let mut progress = progress_for(&run, units.len());
+    execute(db,"UPDATE Chapter SET analysisStatus='pending' WHERE projectId=? AND analysisStatus='analyzing'",
+        &[run["projectId"].clone()])?;
     execute(db,"UPDATE AnalysisRun SET status='running',startedAt=COALESCE(startedAt,?),error=NULL,updatedAt=? WHERE id=?",
         &[json!(now()),json!(now()),json!(run_id)])?;
     let mut usage = parse(&run, "usageJson");
-    for (index, unit) in units.iter().enumerate() {
-        let state = one(
+    let batch_mode = run["taskType"] == "chapter-extract"
+        && run["promptVersion"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("chapter-extract@2"));
+    if batch_mode {
+        let project_id = run["projectId"].as_str().ok_or("任务项目无效。")?;
+        if process_chapter_batches(
             db,
-            "SELECT status FROM AnalysisRun WHERE id=?",
-            &[json!(run_id)],
-        )?;
-        if state["status"] == "canceled" {
+            root,
+            run_id,
+            &profile,
+            project_id,
+            &stored["payload"],
+            &units,
+            &mut progress,
+            &mut usage,
+        )? {
             return Ok(());
         }
-        let unit_id = unit["id"].as_str().ok_or("任务章节无效。")?;
-        if progress["doneIds"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|value| value == unit_id))
-        {
-            continue;
-        }
-        let chapter = if run["taskType"] == "chapter-extract" {
-            Some(one(
+    } else {
+        for (index, unit) in units.iter().enumerate() {
+            let state = one(
                 db,
-                "SELECT * FROM Chapter WHERE id=? AND projectId=?",
-                &[json!(unit_id), run["projectId"].clone()],
-            )?)
-        } else {
-            None
-        };
-        progress["batchIndex"] = json!(index / 4 + 1);
-        progress["currentUnitId"] = json!(unit_id);
-        progress["currentLabel"] = unit["label"].clone();
-        save_progress(db, run_id, &progress)?;
-        if chapter.is_some() {
+                "SELECT status FROM AnalysisRun WHERE id=?",
+                &[json!(run_id)],
+            )?;
+            if state["status"] == "canceled" {
+                return Ok(());
+            }
+            let unit_id = unit["id"].as_str().ok_or("任务章节无效。")?;
+            if progress["doneIds"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|value| value == unit_id))
+            {
+                continue;
+            }
+            let chapter = if run["taskType"] == "chapter-extract" {
+                Some(one(
+                    db,
+                    "SELECT * FROM Chapter WHERE id=? AND projectId=?",
+                    &[json!(unit_id), run["projectId"].clone()],
+                )?)
+            } else {
+                None
+            };
+            progress["batchIndex"] = json!(index / 4 + 1);
+            progress["currentUnitId"] = json!(unit_id);
+            progress["currentLabel"] = unit["label"].clone();
+            save_progress(db, run_id, &progress)?;
+            if chapter.is_some() {
+                execute(
+                    db,
+                    "UPDATE Chapter SET analysisStatus='analyzing' WHERE id=?",
+                    &[json!(unit_id)],
+                )?;
+            }
+            let project_id = run["projectId"].as_str().ok_or("任务项目无效。")?;
+            let outcome = match run["taskType"].as_str().unwrap_or("") {
+                "chapter-extract" => run_chapter(
+                    db,
+                    &profile,
+                    run_id,
+                    chapter.as_ref().ok_or("章节不存在。")?,
+                ),
+                "book-synthesis" => run_book(db, &profile, run_id, project_id),
+                "direction" => run_direction(db, &profile, run_id, project_id),
+                "outline" => run_outline(db, &profile, run_id, project_id, &stored["payload"]),
+                "draft" => run_draft(
+                    db,
+                    &profile,
+                    run_id,
+                    project_id,
+                    unit_id,
+                    &stored["payload"],
+                ),
+                "continuity-check" => {
+                    crate::draft_tasks::run(db, &profile, run_id, project_id, unit_id, true)
+                }
+                "draft-memory" => {
+                    crate::draft_tasks::run(db, &profile, run_id, project_id, unit_id, false)
+                }
+                _ => Err("未知任务类型。".into()),
+            };
+            let state = one(
+                db,
+                "SELECT status FROM AnalysisRun WHERE id=?",
+                &[json!(run_id)],
+            )?;
+            if state["status"] == "canceled" {
+                return Ok(());
+            }
+            match outcome {
+                Ok((produced, one_usage)) => {
+                    if stored["payload"]["autoAccept"] == true {
+                        crate::automation::accept_run(db, run_id)?;
+                    }
+                    progress["produced"] =
+                        json!(progress["produced"].as_u64().unwrap_or(0) + produced as u64);
+                    for field in ["promptTokens", "completionTokens", "totalTokens"] {
+                        let total = usage[field].as_u64().unwrap_or(0)
+                            + one_usage[field].as_u64().unwrap_or(0);
+                        usage[field] = json!(total);
+                    }
+                    if chapter.is_some() {
+                        execute(
+                            db,
+                            "UPDATE Chapter SET analysisStatus='done' WHERE id=?",
+                            &[json!(unit_id)],
+                        )?;
+                    }
+                }
+                Err(error) => {
+                    progress["errors"]
+                        .as_array_mut()
+                        .ok_or("任务进度损坏。")?
+                        .push(json!(format!(
+                            "《{}》：{error}",
+                            unit["label"].as_str().unwrap_or("")
+                        )));
+                    progress["failedIds"]
+                        .as_array_mut()
+                        .ok_or("任务进度损坏。")?
+                        .push(json!(unit_id));
+                    if chapter.is_some() {
+                        execute(
+                            db,
+                            "UPDATE Chapter SET analysisStatus='failed' WHERE id=?",
+                            &[json!(unit_id)],
+                        )?;
+                    }
+                }
+            }
+            progress["doneIds"]
+                .as_array_mut()
+                .ok_or("任务进度损坏。")?
+                .push(json!(unit_id));
+            progress["unitsDone"] = json!(progress["doneIds"].as_array().map_or(0, Vec::len));
+            progress["currentUnitId"] = Value::Null;
+            progress["currentLabel"] = Value::Null;
+            save_progress(db, run_id, &progress)?;
             execute(
                 db,
-                "UPDATE Chapter SET analysisStatus='analyzing' WHERE id=?",
-                &[json!(unit_id)],
+                "UPDATE AnalysisRun SET usageJson=?,updatedAt=? WHERE id=?",
+                &[json!(usage.to_string()), json!(now()), json!(run_id)],
             )?;
-        }
-        let project_id = run["projectId"].as_str().ok_or("任务项目无效。")?;
-        let outcome = match run["taskType"].as_str().unwrap_or("") {
-            "chapter-extract" => run_chapter(
-                db,
-                &profile,
-                run_id,
-                chapter.as_ref().ok_or("章节不存在。")?,
-            ),
-            "book-synthesis" => run_book(db, &profile, run_id, project_id),
-            "direction" => run_direction(db, &profile, run_id, project_id),
-            "outline" => run_outline(db, &profile, run_id, project_id, &stored["payload"]),
-            "draft" => run_draft(
-                db,
-                &profile,
-                run_id,
-                project_id,
-                unit_id,
-                &stored["payload"],
-            ),
-            "continuity-check" => {
-                crate::draft_tasks::run(db, &profile, run_id, project_id, unit_id, true)
+            if run["taskType"] == "draft"
+                && !progress["failedIds"].as_array().is_none_or(Vec::is_empty)
+            {
+                break;
             }
-            "draft-memory" => {
-                crate::draft_tasks::run(db, &profile, run_id, project_id, unit_id, false)
-            }
-            _ => Err("未知任务类型。".into()),
-        };
-        let state = one(
-            db,
-            "SELECT status FROM AnalysisRun WHERE id=?",
-            &[json!(run_id)],
-        )?;
-        if state["status"] == "canceled" {
-            return Ok(());
-        }
-        match outcome {
-            Ok((produced, one_usage)) => {
-                if stored["payload"]["autoAccept"] == true {
-                    crate::automation::accept_run(db, run_id)?;
-                }
-                progress["produced"] =
-                    json!(progress["produced"].as_u64().unwrap_or(0) + produced as u64);
-                for field in ["promptTokens", "completionTokens", "totalTokens"] {
-                    let total =
-                        usage[field].as_u64().unwrap_or(0) + one_usage[field].as_u64().unwrap_or(0);
-                    usage[field] = json!(total);
-                }
-                if chapter.is_some() {
-                    execute(
-                        db,
-                        "UPDATE Chapter SET analysisStatus='done' WHERE id=?",
-                        &[json!(unit_id)],
-                    )?;
-                }
-            }
-            Err(error) => {
-                progress["errors"]
-                    .as_array_mut()
-                    .ok_or("任务进度损坏。")?
-                    .push(json!(format!(
-                        "《{}》：{error}",
-                        unit["label"].as_str().unwrap_or("")
-                    )));
-                progress["failedIds"]
-                    .as_array_mut()
-                    .ok_or("任务进度损坏。")?
-                    .push(json!(unit_id));
-                if chapter.is_some() {
-                    execute(
-                        db,
-                        "UPDATE Chapter SET analysisStatus='failed' WHERE id=?",
-                        &[json!(unit_id)],
-                    )?;
-                }
-            }
-        }
-        progress["doneIds"]
-            .as_array_mut()
-            .ok_or("任务进度损坏。")?
-            .push(json!(unit_id));
-        progress["unitsDone"] = json!(progress["doneIds"].as_array().map_or(0, Vec::len));
-        progress["currentUnitId"] = Value::Null;
-        progress["currentLabel"] = Value::Null;
-        save_progress(db, run_id, &progress)?;
-        execute(
-            db,
-            "UPDATE AnalysisRun SET usageJson=?,updatedAt=? WHERE id=?",
-            &[json!(usage.to_string()), json!(now()), json!(run_id)],
-        )?;
-        if run["taskType"] == "draft" && !progress["failedIds"].as_array().is_none_or(Vec::is_empty)
-        {
-            break;
         }
     }
     let failed = progress["failedIds"]
@@ -880,6 +1061,399 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
     Ok(())
 }
 
+fn chapter_batch_prompt(chapters: &[Value]) -> (String, String, u32) {
+    let system = "你是一名严谨的小说文本分析师。唯一依据是章节原文。原文即正典，不得编造。每项结论必须附有逐字出现的 excerpt。人物认知区分 known（已知）、misbelieved（误信）、unknown（未知）。只记录对后续续写有用的新增信息，没有值得长期记忆的变化可以返回空数组。同一人物、设定、线索、术语使用固定名称作为 key。只输出 JSON。".to_string();
+    let mut prompt = format!("请分析以下 {} 章的原文。\n", chapters.len());
+    for (index, chapter) in chapters.iter().enumerate() {
+        prompt.push_str(&format!(
+            "\n章节序号 {}：{}\n原文：\n———\n{}\n———\n",
+            index + 1,
+            chapter["rawTitle"].as_str().unwrap_or(""),
+            chapter["content"].as_str().unwrap_or("")
+        ));
+    }
+    prompt.push_str("\n请只输出 JSON：{\"chapters\":[{\"index\":number,\"chapterNote\":{\"summary\":string,\"excerpt\":string},\"characters\":[{\"name\":string,\"state\":string,\"knowledge\":[{\"infoItem\":string,\"relation\":\"known\"|\"misbelieved\"|\"unknown\",\"excerpt\":string}],\"excerpt\":string}],\"settings\":[{\"name\":string,\"detail\":string,\"excerpt\":string}],\"threads\":[{\"title\":string,\"detail\":string,\"state\":\"open\"|\"advanced\"|\"resolved\"|\"uncertain\",\"excerpt\":string}],\"glossary\":[{\"term\":string,\"definition\":string,\"excerpt\":string}]}]}\n要求：chapters 必须覆盖上面全部章节，index 与章节序号一致；chapterNote.summary 概括本章关键进展（不超过 1500 字）；characters 最多 12 个，settings、threads、glossary 各最多 12 条；每条结论只写本章新增或发生变化的有效信息，简洁具体，不写流水账和无关描写；所有 excerpt 必须从对应章节原文逐字复制。");
+    let max_tokens = (2048 * chapters.len() as u32 + 1536).min(8192).max(2048);
+    (system, prompt, max_tokens)
+}
+
+fn process_chapter_batches(
+    db: &mut Connection,
+    root: &Path,
+    run_id: &str,
+    profile: &model::Profile,
+    project_id: &str,
+    payload: &Value,
+    units: &[Value],
+    progress: &mut Value,
+    usage: &mut Value,
+) -> Result<bool> {
+    let settings = crate::automation::analysis_settings(db)?;
+    let concurrency = payload["concurrency"]
+        .as_u64()
+        .unwrap_or_else(|| settings["concurrency"].as_u64().unwrap_or(2))
+        .clamp(1, 4) as usize;
+    let auto_accept = payload["autoAccept"] == true;
+    loop {
+        let state = one(
+            db,
+            "SELECT status FROM AnalysisRun WHERE id=?",
+            &[json!(run_id)],
+        )?;
+        if state["status"] == "canceled" {
+            return Ok(true);
+        }
+        let done = progress["doneIds"].as_array().cloned().unwrap_or_default();
+        let pending = units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| {
+                !unit["id"]
+                    .as_str()
+                    .is_some_and(|unit_id| done.iter().any(|value| value == unit_id))
+            })
+            .take(concurrency)
+            .map(|(index, unit)| (index, unit.clone()))
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            break;
+        }
+        let mut jobs: Vec<(
+            usize,
+            Value,
+            std::result::Result<Vec<Value>, String>,
+        )> = Vec::new();
+        for (index, unit) in &pending {
+            let ids = unit["chapterIds"].as_array().cloned().unwrap_or_default();
+            let loaded = ids
+                .iter()
+                .map(|chapter_id| {
+                    one(
+                        db,
+                        "SELECT * FROM Chapter WHERE id=? AND projectId=?",
+                        &[chapter_id.clone(), json!(project_id)],
+                    )
+                    .map_err(|error| error.to_string())
+                })
+                .collect::<std::result::Result<Vec<_>, String>>();
+            jobs.push((*index, unit.clone(), loaded));
+        }
+        progress["activeIds"] = json!(pending
+            .iter()
+            .map(|(_, unit)| unit["id"].clone())
+            .collect::<Vec<_>>());
+        progress["currentUnitId"] = pending
+            .first()
+            .map(|(_, unit)| unit["id"].clone())
+            .unwrap_or(Value::Null);
+        progress["currentLabel"] = pending
+            .first()
+            .map(|(_, unit)| unit["label"].clone())
+            .unwrap_or(Value::Null);
+        progress["batchIndex"] =
+            json!(pending.first().map(|(index, _)| index / 4 + 1).unwrap_or(0));
+        save_progress(db, run_id, progress)?;
+        for (_, _, loaded) in &jobs {
+            if let Ok(chapters) = loaded {
+                for chapter in chapters {
+                    execute(
+                        db,
+                        "UPDATE Chapter SET analysisStatus='analyzing' WHERE id=?",
+                        &[chapter["id"].clone()],
+                    )?;
+                }
+            }
+        }
+        let mut outcomes: Vec<Option<Result<(Value, Value)>>> = jobs.iter().map(|_| None).collect();
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (slot, (_, _, loaded)) in jobs.iter().enumerate() {
+                if let Ok(chapters) = loaded {
+                    let chapters = chapters.clone();
+                    let handle = scope.spawn(move || -> Result<(Value, Value)> {
+                        let worker_db = crate::database::open_worker(root)?;
+                        let (system, prompt, max_tokens) = chapter_batch_prompt(&chapters);
+                        model::request_tracked(
+                            &worker_db,
+                            run_id,
+                            profile,
+                            &system,
+                            &prompt,
+                            max_tokens,
+                            "chapter-extract-v2",
+                        )
+                    });
+                    handles.push((slot, handle));
+                }
+            }
+            for (slot, handle) in handles {
+                outcomes[slot] = Some(
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("分析线程异常终止。".into())),
+                );
+            }
+        });
+        let state = one(
+            db,
+            "SELECT status FROM AnalysisRun WHERE id=?",
+            &[json!(run_id)],
+        )?;
+        if state["status"] == "canceled" {
+            return Ok(true);
+        }
+        let mut accepted = false;
+        for ((_, unit, loaded), outcome) in jobs.into_iter().zip(outcomes) {
+            let unit_id = unit["id"].as_str().unwrap_or("").to_string();
+            let label = unit["label"].as_str().unwrap_or("").to_string();
+            let (chapters, outcome) = match loaded {
+                Ok(chapters) => (
+                    chapters,
+                    outcome.unwrap_or_else(|| Err("分析线程未返回结果。".into())),
+                ),
+                Err(error) => (Vec::new(), Err(error)),
+            };
+            let result = match outcome {
+                Ok((output, one_usage)) => apply_chapter_batch(db, run_id, &chapters, &output)
+                    .map(|count| (count, one_usage)),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok((produced, one_usage)) => {
+                    progress["produced"] =
+                        json!(progress["produced"].as_u64().unwrap_or(0) + produced as u64);
+                    for field in ["promptTokens", "completionTokens", "totalTokens"] {
+                        let total = usage[field].as_u64().unwrap_or(0)
+                            + one_usage[field].as_u64().unwrap_or(0);
+                        usage[field] = json!(total);
+                    }
+                    for chapter in &chapters {
+                        execute(
+                            db,
+                            "UPDATE Chapter SET analysisStatus='done' WHERE id=?",
+                            &[chapter["id"].clone()],
+                        )?;
+                    }
+                    accepted = true;
+                }
+                Err(error) => {
+                    progress["errors"]
+                        .as_array_mut()
+                        .ok_or("任务进度损坏。")?
+                        .push(json!(format!("《{label}》：{error}")));
+                    progress["failedIds"]
+                        .as_array_mut()
+                        .ok_or("任务进度损坏。")?
+                        .push(json!(unit_id.clone()));
+                    for chapter in &chapters {
+                        execute(
+                            db,
+                            "UPDATE Chapter SET analysisStatus='failed' WHERE id=?",
+                            &[chapter["id"].clone()],
+                        )?;
+                    }
+                }
+            }
+            progress["doneIds"]
+                .as_array_mut()
+                .ok_or("任务进度损坏。")?
+                .push(json!(unit_id));
+            progress["unitsDone"] = json!(progress["doneIds"].as_array().map_or(0, Vec::len));
+        }
+        if accepted && auto_accept {
+            crate::automation::accept_run(db, run_id)?;
+        }
+        progress["activeIds"] = json!([]);
+        progress["currentUnitId"] = Value::Null;
+        progress["currentLabel"] = Value::Null;
+        save_progress(db, run_id, progress)?;
+        execute(
+            db,
+            "UPDATE AnalysisRun SET usageJson=?,updatedAt=? WHERE id=?",
+            &[json!(usage.to_string()), json!(now()), json!(run_id)],
+        )?;
+    }
+    Ok(false)
+}
+
+fn apply_chapter_batch(
+    db: &mut Connection,
+    run_id: &str,
+    chapters: &[Value],
+    output: &Value,
+) -> Result<usize> {
+    let items = output["chapters"]
+        .as_array()
+        .ok_or("模型返回格式不正确。")?;
+    if items.len() != chapters.len() {
+        return Err("模型返回的章节数量与输入不一致。".into());
+    }
+    let mut ordered = Vec::with_capacity(chapters.len());
+    for (position, chapter) in chapters.iter().enumerate() {
+        let expected = (position + 1) as u64;
+        let item = items
+            .iter()
+            .find(|item| item["index"].as_u64() == Some(expected))
+            .ok_or("模型返回的章节序号不完整。")?;
+        let note = &item["chapterNote"];
+        note["summary"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("模型未生成章节笔记。")?;
+        note["excerpt"]
+            .as_str()
+            .filter(|excerpt| chapter["content"].as_str().unwrap_or("").contains(excerpt))
+            .ok_or("章节笔记缺少有效原文出处。")?;
+        ordered.push((chapter, item));
+    }
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    let relation = |value: &str| match value {
+        "known" => "已知",
+        "misbelieved" => "误信",
+        "unknown" => "未知",
+        _ => "未知",
+    };
+    for (chapter, item) in ordered {
+        let note = &item["chapterNote"];
+        let note_excerpt = note["excerpt"].as_str().unwrap_or("");
+        if proposal(
+            &tx,
+            run_id,
+            chapter,
+            "chapter-note",
+            &format!("ch:{}", chapter["id"].as_str().unwrap_or("")),
+            &format!("笔记：{}", chapter["rawTitle"].as_str().unwrap_or("")),
+            note["summary"].as_str().unwrap_or(""),
+            "confirmed",
+            &[note_excerpt.to_string()],
+        )? {
+            count += 1;
+        }
+        for item in item["characters"].as_array().into_iter().flatten().take(12) {
+            let Some(name) = item["name"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+            else {
+                continue;
+            };
+            let mut content = item["state"].as_str().unwrap_or("").trim().to_string();
+            let knowledge = item["knowledge"].as_array().cloned().unwrap_or_default();
+            if !knowledge.is_empty() {
+                content.push_str("\n\n认知：\n");
+                content.push_str(
+                    &knowledge
+                        .iter()
+                        .filter_map(|row| {
+                            Some(format!(
+                                "- {}（{}）",
+                                row["infoItem"].as_str()?,
+                                relation(row["relation"].as_str().unwrap_or(""))
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            if content.trim().is_empty() {
+                continue;
+            }
+            let mut excerpts = item["excerpt"]
+                .as_str()
+                .map(|excerpt| vec![excerpt.to_string()])
+                .unwrap_or_default();
+            excerpts.extend(
+                knowledge
+                    .iter()
+                    .filter_map(|row| row["excerpt"].as_str().map(str::to_string)),
+            );
+            if proposal(
+                &tx,
+                run_id,
+                chapter,
+                "character",
+                name,
+                name,
+                &content,
+                "confirmed",
+                &excerpts,
+            )? {
+                count += 1;
+            }
+        }
+        for item in item["settings"].as_array().into_iter().flatten().take(12) {
+            if let (Some(name), Some(detail)) = (item["name"].as_str(), item["detail"].as_str()) {
+                if proposal(
+                    &tx,
+                    run_id,
+                    chapter,
+                    "story-bible",
+                    name,
+                    name,
+                    detail,
+                    "confirmed",
+                    &item["excerpt"]
+                        .as_str()
+                        .map(|excerpt| vec![excerpt.to_string()])
+                        .unwrap_or_default(),
+                )? {
+                    count += 1;
+                }
+            }
+        }
+        for item in item["threads"].as_array().into_iter().flatten().take(12) {
+            if let (Some(title), Some(detail)) = (item["title"].as_str(), item["detail"].as_str()) {
+                let status = match item["state"].as_str() {
+                    Some("advanced") => "advanced",
+                    Some("resolved") => "resolved",
+                    Some("uncertain") => "uncertain",
+                    _ => "open",
+                };
+                if proposal(
+                    &tx,
+                    run_id,
+                    chapter,
+                    "thread",
+                    title,
+                    title,
+                    detail,
+                    status,
+                    &item["excerpt"]
+                        .as_str()
+                        .map(|excerpt| vec![excerpt.to_string()])
+                        .unwrap_or_default(),
+                )? {
+                    count += 1;
+                }
+            }
+        }
+        for item in item["glossary"].as_array().into_iter().flatten().take(12) {
+            if let (Some(term), Some(definition)) =
+                (item["term"].as_str(), item["definition"].as_str())
+            {
+                if proposal(
+                    &tx,
+                    run_id,
+                    chapter,
+                    "glossary",
+                    term,
+                    term,
+                    definition,
+                    "confirmed",
+                    &item["excerpt"]
+                        .as_str()
+                        .map(|excerpt| vec![excerpt.to_string()])
+                        .unwrap_or_default(),
+                )? {
+                    count += 1;
+                }
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
 fn citation(chapter: &Value, excerpt: &str) -> Option<Value> {
     let content = chapter["content"].as_str()?;
     let byte_start = content.find(excerpt)?;
@@ -900,13 +1474,24 @@ fn proposal(
     content: &str,
     status: &str,
     excerpts: &[String],
-) -> Result<()> {
+) -> Result<bool> {
     if content.trim().is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let project_id = chapter["projectId"].as_str().ok_or("章节项目无效。")?;
-    let existing=query(db,"SELECT id,isUserEdited FROM MemoryEntry WHERE projectId=? AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
+    let existing=query(db,"SELECT id,isUserEdited,content,status FROM MemoryEntry WHERE projectId=? AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
         &[json!(project_id),json!(category),json!(key)])?.into_iter().next();
+    if existing.as_ref().is_some_and(|row| {
+        row["content"].as_str().unwrap_or("").trim() == content.trim()
+            && row["status"].as_str() == Some(status)
+    }) {
+        return Ok(false);
+    }
+    let pending = query(db,"SELECT id FROM MemoryProposal WHERE projectId=? AND category=? AND key=? AND state='pending' AND draftId IS NULL AND TRIM(content)=? AND status=? LIMIT 1",
+        &[json!(project_id),json!(category),json!(key),json!(content.trim()),json!(status)])?;
+    if !pending.is_empty() {
+        return Ok(false);
+    }
     let target = existing
         .as_ref()
         .map(|row| row["id"].clone())
@@ -929,7 +1514,7 @@ fn proposal(
         &[json!(id()),json!(project_id),json!(run_id),chapter["id"].clone(),json!(kind),
             json!(category),json!(key),json!(title),json!(content),json!(status),json!(json!(citations).to_string()),
             target,json!(if kind=="conflict"{Some("目标条目已人工修改，需人工裁决。")}else{None}),json!(now()),json!(now())])?;
-    Ok(())
+    Ok(true)
 }
 
 fn run_chapter(

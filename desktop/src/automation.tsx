@@ -4,6 +4,9 @@ import { api } from "./bridge";
 import { notify } from "@/components/operation-prompt";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { CloudAuthorizeDialog } from "@/components/projects/cloud-authorize-dialog";
 import type { ProfileView } from "@/lib/ai/profiles";
 import type { RunPreview } from "@/lib/ai/preview";
@@ -11,6 +14,12 @@ import { taskLabels as labels, type Workflow } from "./workflow-progress";
 import { WorkflowProgressCard } from "./workflow-progress-card";
 
 type Settings = { autoAccept: boolean; autoSynthesis: boolean };
+type AnalysisSettings = {
+  modelProfileId: string | null;
+  batchSize: number;
+  concurrency: number;
+  skipAnalyzed: boolean;
+};
 const Context = createContext<Workflow[]>([]);
 export const useWorkflows = () => useContext(Context);
 let audio: AudioContext | undefined;
@@ -111,8 +120,23 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
 }
 export function AutomationSettings() {
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [analysis, setAnalysis] = useState<AnalysisSettings | null>(null);
+  const [profiles, setProfiles] = useState<ProfileView[]>([]);
   const [busy, setBusy] = useState(false); const [error, setError] = useState("");
-  useEffect(() => { let active = true; void api<Settings>("/api/settings/automation").then((s) => { if (active) setSettings(s); }).catch((e) => { if (active) setError(String(e)); }); return () => { active = false; }; }, []);
+  useEffect(() => {
+    let active = true;
+    void Promise.all([
+      api<Settings>("/api/settings/automation"),
+      api<AnalysisSettings>("/api/settings/analysis"),
+      api<{ profiles: ProfileView[] }>("/api/model-profiles"),
+    ]).then(([s, a, p]) => {
+      if (!active) return;
+      setSettings(s);
+      setAnalysis(a);
+      setProfiles(p.profiles);
+    }).catch((e) => { if (active) setError(String(e)); });
+    return () => { active = false; };
+  }, []);
   async function change(field: keyof Settings, value: boolean) {
     if (!settings) return;
     const previous = settings;
@@ -121,12 +145,81 @@ export function AutomationSettings() {
     try { setSettings(await api<Settings>("/api/settings/automation", "PATCH", { [field]: value })); setError(""); }
     catch (e) { setSettings(previous); setError(String(e)); } finally { setBusy(false); }
   }
+  async function changeAnalysis(patch: Partial<AnalysisSettings>) {
+    if (!analysis) return;
+    const previous = analysis;
+    setAnalysis({ ...analysis, ...patch });
+    setBusy(true);
+    try { setAnalysis(await api<AnalysisSettings>("/api/settings/analysis", "PATCH", patch)); setError(""); }
+    catch (e) { setAnalysis(previous); setError(String(e)); } finally { setBusy(false); }
+  }
+  function changeNumber(field: "batchSize" | "concurrency", raw: string, min: number, max: number) {
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < min || value > max) {
+      setError(field === "batchSize" ? "每批章节数需在 1 到 8 之间。" : "并发请求数需在 1 到 4 之间。");
+      return;
+    }
+    void changeAnalysis({ [field]: value });
+  }
   return <Card className="mb-4"><CardContent className="space-y-3 pt-5">
     <h2 className="font-medium">自动化配置</h2>
     <div className="flex flex-wrap gap-x-8 gap-y-3">
-      {([["autoAccept","自动全部采纳分析记忆"],["autoSynthesis","分析后自动统合全书"]] as const).map(([field,label]) => <label key={field} className="flex min-h-11 cursor-pointer items-center gap-2 text-sm"><input type="checkbox" checked={settings?.[field] ?? true} disabled={!settings || busy} onChange={(e) => void change(field,e.target.checked)} />{label}</label>)}
+      {([["autoAccept","自动全部采纳分析记忆"],["autoSynthesis","分析后自动统合全书"]] as const).map(([field,label]) => <label key={field} className="flex min-h-11 cursor-pointer items-center gap-2 text-sm"><input type="checkbox" checked={settings?.[field] ?? false} disabled={!settings || busy} onChange={(e) => void change(field,e.target.checked)} />{label}</label>)}
     </div>
     <p className="text-xs text-muted-foreground">配置自动保存，对所有项目的新任务生效。人工修改冲突留待处理。</p>
+    <div className="border-t pt-3">
+      <h2 className="font-medium">分析效率配置</h2>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="space-y-1.5">
+          <Label htmlFor="analysis-profile">分析模型档案</Label>
+          <Select
+            value={analysis?.modelProfileId ?? "task"}
+            disabled={!analysis || busy}
+            onValueChange={(value) => void changeAnalysis({ modelProfileId: value === "task" ? null : value })}
+          >
+            <SelectTrigger id="analysis-profile"><SelectValue placeholder="跟随任务所选" /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="task">跟随任务所选</SelectItem>
+              {profiles.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}（{p.model}）</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="analysis-batch">每批章节数（1–8）</Label>
+          <Input
+            id="analysis-batch"
+            type="number"
+            min={1}
+            max={8}
+            value={analysis?.batchSize ?? ""}
+            disabled={!analysis || busy}
+            onChange={(e) => changeNumber("batchSize", e.target.value, 1, 8)}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="analysis-concurrency">并发请求数（1–4）</Label>
+          <Input
+            id="analysis-concurrency"
+            type="number"
+            min={1}
+            max={4}
+            value={analysis?.concurrency ?? ""}
+            disabled={!analysis || busy}
+            onChange={(e) => changeNumber("concurrency", e.target.value, 1, 4)}
+          />
+        </div>
+        <label className="flex min-h-11 cursor-pointer items-center gap-2 self-end text-sm">
+          <input
+            type="checkbox"
+            checked={analysis?.skipAnalyzed ?? true}
+            disabled={!analysis || busy}
+            onChange={(e) => void changeAnalysis({ skipAnalyzed: e.target.checked })}
+          />
+          跳过已分析章节
+        </label>
+      </div>
+      <p className="mt-2 text-xs text-muted-foreground">逐章抽取会按每批章节数合并发送并跳过已分析章节；单独发起的统合与其他任务不受批次配置影响。修改在下一个任务生效。</p>
+    </div>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </CardContent></Card>;
 }

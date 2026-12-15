@@ -119,7 +119,11 @@ fn interrupted_run_resumes_and_canceled_request_does_not_write_proposals() {
                 entered_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(8)).unwrap();
             }
-            let output = json!({"chapterNote":{"summary":"主角归乡。","excerpt":"回到故乡"}});
+            let output = if attempt == 0 {
+                json!({"chapterNote":{"summary":"主角归乡。","excerpt":"回到故乡"}})
+            } else {
+                json!({"chapters":[{"index":1,"chapterNote":{"summary":"主角归乡。","excerpt":"回到故乡"},"characters":[],"settings":[],"threads":[],"glossary":[]}]})
+            };
             let payload =
                 json!({"choices":[{"message":{"content":output.to_string()}}]}).to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
@@ -172,6 +176,20 @@ fn interrupted_run_resumes_and_canceled_request_does_not_write_proposals() {
         assert!(Instant::now() < deadline, "resume timed out");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let skipped = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({"taskType":"chapter-extract","profileId":profile}),
+        )
+        .unwrap_err();
+    assert!(skipped.contains("跳过已分析"), "{skipped}");
+    f.request(
+        "PATCH",
+        "/api/settings/analysis",
+        json!({"skipAnalyzed":false}),
+    )
+    .unwrap();
     let canceled = f
         .request(
             "POST",
@@ -378,9 +396,9 @@ fn chapter_analysis_calls_local_model_and_creates_reviewable_proposal() {
             let count = stream.read(&mut input).unwrap();
             assert!(String::from_utf8_lossy(&input[..count]).contains("POST /v1/chat/completions"));
             let answer = if attempt == 0 {
-                json!({"chapterNote":{"summary":"","excerpt":""}})
+                json!({"chapters":[]})
             } else {
-                json!({"chapterNote":{"summary":"主角回到故乡。","excerpt":"回到故乡"},"events":[],"characters":[],"settings":[],"threads":[],"glossary":[]})
+                json!({"chapters":[{"index":1,"chapterNote":{"summary":"主角回到故乡。","excerpt":"回到故乡"},"characters":[],"settings":[],"threads":[],"glossary":[]}]})
             };
             let payload=json!({"choices":[{"message":{"content":answer.to_string()}}],"usage":{"prompt_tokens":20,"completion_tokens":30,"total_tokens":50}}).to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
@@ -399,6 +417,12 @@ fn chapter_analysis_calls_local_model_and_creates_reviewable_proposal() {
         "name":"Mock 模型","provider":"ollama","model":"mock","baseUrl":format!("http://{address}/v1"),"isLocal":true
     })).unwrap()["profile"]["id"].as_str().unwrap().to_string();
     let request = json!({"taskType":"chapter-extract","profileId":profile});
+    f.request(
+        "PATCH",
+        "/api/settings/analysis",
+        json!({"skipAnalyzed":false}),
+    )
+    .unwrap();
     let preview = f
         .request(
             "POST",
@@ -1606,7 +1630,7 @@ fn automation_draft(title: &str) -> Value {
 #[test]
 fn automatic_understanding_accepts_memory_then_synthesizes_with_one_overall_notice() {
     let (address, server) = automation_mock(vec![
-        json!({"chapterNote":{"summary":"主角回到故乡。","excerpt":"回到故乡"},"events":[],"characters":[],"settings":[],"threads":[],"glossary":[]}),
+        json!({"chapters":[{"index":1,"chapterNote":{"summary":"主角回到故乡。","excerpt":"回到故乡"},"characters":[],"settings":[],"threads":[],"glossary":[]}]}),
         json!({"overview":"主角已归乡。","endingState":"抵达故乡。","unresolved":[],"constraints":[],"choices":[],"ambiguities":[]}),
     ]);
     let mut f = Fixture::new();
@@ -1615,7 +1639,13 @@ fn automatic_understanding_accepts_memory_then_synthesizes_with_one_overall_noti
     let settings = f
         .request("GET", "/api/settings/automation", Value::Null)
         .unwrap();
-    assert_eq!(settings, json!({"autoAccept":true,"autoSynthesis":true}));
+    assert_eq!(settings, json!({"autoAccept":false,"autoSynthesis":true}));
+    f.request(
+        "PATCH",
+        "/api/settings/automation",
+        json!({"autoAccept":true}),
+    )
+    .unwrap();
     let profile = automation_profile(&mut f, &address);
     let started = f
         .request(
@@ -1872,7 +1902,7 @@ fn automatic_workflow_requires_cloud_authorization_and_protects_model_changes_on
 #[test]
 fn automatic_acceptance_protects_author_edits_and_does_not_accept_older_proposals() {
     let (address, server) = automation_mock(vec![
-        json!({"chapterNote":{"summary":"模型笔记。","excerpt":"回到故乡"},"events":[],"characters":[],"settings":[],"threads":[],"glossary":[]}),
+        json!({"chapters":[{"index":1,"chapterNote":{"summary":"模型笔记。","excerpt":"回到故乡"},"characters":[],"settings":[],"threads":[],"glossary":[]}]}),
     ]);
     let mut f = Fixture::new();
     let p = f.create();
@@ -1881,7 +1911,7 @@ fn automatic_acceptance_protects_author_edits_and_does_not_accept_older_proposal
     f.request(
         "PATCH",
         "/api/settings/automation",
-        json!({"autoSynthesis":false}),
+        json!({"autoAccept":true,"autoSynthesis":false}),
     )
     .unwrap();
     let entry=f.request("POST",&format!("/api/projects/{p}/memory"),json!({"category":"chapter-note","key":format!("ch:{chapter}"),"title":"作者笔记","content":"作者保留内容","status":"confirmed","citations":[]})).unwrap()["entry"]["id"].as_str().unwrap().to_string();
@@ -2483,4 +2513,290 @@ fn legacy_titles_are_cleaned_without_rewriting_source_or_losing_numbering() {
     let reopened = database::open(f.dir.path()).unwrap();
     assert_eq!(database::one(&reopened, "SELECT firstNumber FROM NativeWorkNumbering WHERE workId=?", &[json!(work)]).unwrap()["firstNumber"], 6);
     assert_eq!(f.request("GET", &format!("/api/works/{work}"), Value::Null).unwrap()["work"]["chapters"], first["work"]["chapters"]);
+}
+
+#[test]
+fn analysis_batches_skips_and_deduplicates_memory() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut batches = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                let mut chunk = [0u8; 8192];
+                let size = stream.read(&mut chunk).unwrap();
+                if size == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..size]);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&bytes[..end]).to_string();
+                    let length = header
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&bytes).into_owned();
+            let count = if request.contains("请分析以下 2 章的原文") {
+                2
+            } else if request.contains("请分析以下 1 章的原文") {
+                1
+            } else {
+                panic!("unexpected batch prompt: {request}");
+            };
+            batches.push(count);
+            let items = (1..=count)
+                .map(|index| {
+                    json!({
+                        "index": index,
+                        "chapterNote": {"summary":"主角回到故乡。","excerpt":"回到故乡"},
+                        "characters": [{
+                            "name":"主角",
+                            "state":"归乡",
+                            "excerpt":"回到故乡",
+                            "knowledge": [{"infoItem":"故乡在北","relation":"known","excerpt":"回到故乡"}]
+                        }],
+                        "settings": [],
+                        "threads": [],
+                        "glossary": []
+                    })
+                })
+                .collect::<Vec<_>>();
+            let answer = json!({"chapters": items});
+            let payload = json!({
+                "choices":[{"message":{"content":answer.to_string()}}],
+                "usage":{"prompt_tokens":20,"completion_tokens":30,"total_tokens":50}
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        }
+        batches.sort_unstable();
+        batches
+    });
+
+    let mut f = Fixture::new();
+    let project = f.create();
+    f.request(
+        "PATCH",
+        "/api/settings/automation",
+        json!({"autoAccept":false,"autoSynthesis":false}),
+    )
+    .unwrap();
+    let content = "他回到故乡。";
+    let body = json!({
+        "fileName":"三章.txt","format":"txt","encoding":"UTF-8",
+        "bytes":STANDARD.encode("他回到故乡。他回到故乡。他回到故乡。".as_bytes()),
+        "warnings":[],
+        "chapters":[
+            {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第一章 归乡","normalizedIndex":1,"content":content,"startOffset":0,"endOffset":6,"confidence":1.0,"flags":[]},
+            {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第二章 旧友","normalizedIndex":2,"content":content,"startOffset":0,"endOffset":6,"confidence":1.0,"flags":[]},
+            {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第三章 启程","normalizedIndex":3,"content":content,"startOffset":0,"endOffset":6,"confidence":1.0,"flags":[]}
+        ]
+    });
+    f.request(
+        "POST",
+        &format!("/api/projects/{project}/import"),
+        body,
+    )
+    .unwrap();
+    let profile = f
+        .request(
+            "POST",
+            "/api/model-profiles",
+            json!({
+                "name":"批量测试模型","provider":"ollama","model":"mock",
+                "baseUrl":format!("http://{address}/v1"),"isLocal":true
+            }),
+        )
+        .unwrap()["profile"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(f
+        .request(
+            "PATCH",
+            "/api/settings/analysis",
+            json!({"batchSize":9})
+        )
+        .is_err());
+    let settings = f
+        .request(
+            "PATCH",
+            "/api/settings/analysis",
+            json!({
+                "modelProfileId":profile,"batchSize":2,
+                "concurrency":2,"skipAnalyzed":true
+            }),
+        )
+        .unwrap();
+    assert_eq!(settings["modelProfileId"], profile);
+    assert_eq!(settings["batchSize"], 2);
+    assert_eq!(settings["concurrency"], 2);
+    let listed = f
+        .request("GET", "/api/settings/analysis", Value::Null)
+        .unwrap();
+    assert_eq!(listed["skipAnalyzed"], true);
+    let request = json!({"taskType":"chapter-extract"});
+    let preview = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis/preview"),
+            request.clone(),
+        )
+        .unwrap();
+    assert_eq!(preview["preview"]["unitCount"], 2);
+    assert_eq!(preview["preview"]["chapterCount"], 3);
+    assert_eq!(preview["preview"]["skippedCount"], 0);
+    assert_eq!(preview["preview"]["isLocal"], true);
+    assert_eq!(preview["preview"]["model"], "mock");
+    let run_id = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            request.clone(),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let run = f
+            .request("GET", &format!("/api/analysis/{run_id}"), Value::Null)
+            .unwrap()["run"]
+            .clone();
+        if run["status"] == "done" {
+            assert_eq!(run["progress"]["produced"], 4);
+            assert_eq!(run["progress"]["unitsTotal"], 2);
+            assert_eq!(run["usage"]["totalTokens"], 100);
+            break;
+        }
+        if run["status"] == "failed" {
+            panic!("analysis failed: {}", run["error"]);
+        }
+        assert!(Instant::now() < deadline, "analysis timed out");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(server.join().unwrap(), vec![1, 2]);
+    let proposals = f
+        .request(
+            "GET",
+            &format!("/api/projects/{project}/proposals"),
+            Value::Null,
+        )
+        .unwrap();
+    assert_eq!(proposals["counts"]["pending"], 4);
+    let rows = proposals["proposals"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["category"] == "chapter-note")
+            .count(),
+        3
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["category"] == "character")
+            .count(),
+        1
+    );
+    let chapters = f.chapters(&project);
+    database::execute(
+        &f.db,
+        "UPDATE Chapter SET analysisStatus='pending' WHERE id=?",
+        &[chapters[0]["id"].clone()],
+    )
+    .unwrap();
+    let preview = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis/preview"),
+            request.clone(),
+        )
+        .unwrap();
+    assert_eq!(preview["preview"]["unitCount"], 1);
+    assert_eq!(preview["preview"]["chapterCount"], 1);
+    assert_eq!(preview["preview"]["skippedCount"], 2);
+    database::execute(
+        &f.db,
+        "UPDATE Chapter SET analysisStatus='done' WHERE id=?",
+        &[chapters[0]["id"].clone()],
+    )
+    .unwrap();
+    assert!(f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            request
+        )
+        .unwrap_err()
+        .contains("跳过已分析"));
+    f.request(
+        "POST",
+        &format!("/api/projects/{project}/proposals/accept-all"),
+        Value::Null,
+    )
+    .unwrap();
+    let path = format!("/api/projects/{project}/memory");
+    let entries = f.request("GET", &path, Value::Null).unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(entries.len(), 4);
+    let character = entries
+        .iter()
+        .find(|entry| entry["category"] == "character")
+        .unwrap()
+        .clone();
+    let note = entries
+        .iter()
+        .find(|entry| entry["category"] == "chapter-note")
+        .unwrap()
+        .clone();
+    f.request(
+        "PATCH",
+        &format!("/api/memory/{}", character["id"].as_str().unwrap()),
+        json!({
+            "category":"character","key":"主角","title":"主角",
+            "content":"归乡后的新状态","status":"confirmed","citations":[]
+        }),
+    )
+    .unwrap();
+    let removed = f
+        .request(
+            "POST",
+            &format!("{path}/bulk-delete"),
+            json!({"ids":[character["id"], note["id"]]}),
+        )
+        .unwrap();
+    assert_eq!(removed["entries"], 2);
+    assert_eq!(removed["deleted"], 3);
+    assert_eq!(
+        f.request("GET", &path, Value::Null).unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }

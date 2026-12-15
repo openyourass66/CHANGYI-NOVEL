@@ -1,7 +1,7 @@
 use crate::database::{execute, id, now, one, query, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const CATEGORIES: &[&str] = &[
     "chapter-note",
@@ -44,6 +44,9 @@ pub fn route(
         }
         ("POST", ["api", "projects", project_id, "memory", "import"]) => {
             import_files(db, project_id, body)
+        }
+        ("POST", ["api", "projects", project_id, "memory", "bulk-delete"]) => {
+            bulk_delete(db, project_id, body)
         }
         ("GET", ["api", "projects", project_id, "memory", "export"]) => export(db, project_id),
         ("GET", ["api", "projects", project_id, "knowledge"]) => {
@@ -149,7 +152,7 @@ fn list(
     }
     let labels = labels(db, project_id)?;
     let entries: Vec<Value> = query(db,
-        "SELECT * FROM MemoryEntry WHERE projectId=? AND isCurrent=1 AND (?='' OR category=?) AND (?='' OR instr(content,?)>0 OR instr(coalesce(title,''),?)>0 OR instr(coalesce(key,''),?)>0) ORDER BY category,updatedAt DESC",
+        "SELECT * FROM MemoryEntry WHERE projectId=? AND isCurrent=1 AND (?='' OR category=?) AND (?='' OR instr(content,?)>0 OR instr(coalesce(title,''),?)>0 OR instr(coalesce(key,''),?)>0) ORDER BY CASE category WHEN 'summary' THEN 0 WHEN 'thread' THEN 1 WHEN 'character' THEN 2 WHEN 'story-bible' THEN 3 WHEN 'timeline' THEN 4 WHEN 'style' THEN 5 WHEN 'glossary' THEN 6 WHEN 'outline' THEN 7 WHEN 'chapter-note' THEN 8 ELSE 9 END,updatedAt DESC",
         &[json!(project_id),json!(category),json!(category),json!(search),json!(search),json!(search),json!(search)])?
         .into_iter().map(|row| to_view(row, &labels)).collect();
     let counts = query(db, "SELECT category,COUNT(*) AS count FROM MemoryEntry WHERE projectId=? AND isCurrent=1 GROUP BY category", &[json!(project_id)])?
@@ -380,6 +383,52 @@ fn delete(db: &mut Connection, entry_id: &str) -> Result<Value> {
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(json!({"ok":true}))
+}
+
+fn bulk_delete(db: &mut Connection, project_id: &str, body: &Value) -> Result<Value> {
+    exists_project(db, project_id)?;
+    let raw = body["ids"].as_array().ok_or("请选择要删除的记忆条目。")?;
+    if raw.is_empty() || raw.len() > 200 {
+        return Err("每次可选择 1 到 200 条记忆。".into());
+    }
+    let mut ids = Vec::new();
+    let mut dedupe = HashSet::new();
+    for raw_id in raw {
+        let entry_id = raw_id.as_str().ok_or("记忆条目编号无效。")?;
+        if dedupe.insert(entry_id.to_string()) {
+            ids.push(entry_id.to_string());
+        }
+    }
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let mut version_ids = HashSet::new();
+    for entry_id in &ids {
+        let row = one(
+            &tx,
+            "SELECT projectId FROM MemoryEntry WHERE id=?",
+            &[json!(entry_id)],
+        )?;
+        if row["projectId"] != json!(project_id) {
+            return Err("部分记忆条目不存在或不属于当前项目。".into());
+        }
+        for version in chain(&tx, entry_id)? {
+            if let Some(version_id) = version["id"].as_str() {
+                if version_ids.insert(version_id.to_string()) {
+                    execute(
+                        &tx,
+                        "DELETE FROM MemoryEntry WHERE id=?",
+                        &[json!(version_id)],
+                    )?;
+                    execute(
+                        &tx,
+                        "UPDATE MemoryProposal SET state='rejected',updatedAt=? WHERE targetEntryId=? AND state IN ('pending','conflicted')",
+                        &[json!(now()), json!(version_id)],
+                    )?;
+                }
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(json!({"ok":true,"deleted":version_ids.len(),"entries":ids.len()}))
 }
 
 fn knowledge(db: &Connection, project_id: &str) -> Result<Vec<Value>> {

@@ -21,3 +21,6 @@
 *.key.pub
 /desktop/src-tauri/target/
 /desktop/src-tauri/gen/schemas/
+
+# Local native test build workspace
+/.build-test/

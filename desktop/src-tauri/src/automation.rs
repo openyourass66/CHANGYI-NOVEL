@@ -47,6 +47,75 @@ pub fn global_settings(db: &Connection) -> Result<Value> {
     Ok(json!({"autoAccept":row["autoAccept"]==1,"autoSynthesis":row["autoSynthesis"]==1}))
 }
 
+pub fn analysis_settings(db: &Connection) -> Result<Value> {
+    let row = one(
+        db,
+        "SELECT modelProfileId,batchSize,concurrency,skipAnalyzed FROM NativeAnalysisSettings WHERE id=1",
+        &[],
+    )?;
+    let profile = row["modelProfileId"].as_str().map(str::to_string);
+    let profile = profile.filter(|id| {
+        query(db, "SELECT id FROM ModelProfile WHERE id=?", &[json!(id)])
+            .map(|rows| !rows.is_empty())
+            .unwrap_or(false)
+    });
+    Ok(json!({
+        "modelProfileId":profile,
+        "batchSize":row["batchSize"],
+        "concurrency":row["concurrency"],
+        "skipAnalyzed":row["skipAnalyzed"]==1
+    }))
+}
+
+fn patch_analysis_settings(db: &Connection, body: &Value) -> Result<Value> {
+    let mut value = analysis_settings(db)?;
+    if let Some(v) = body.get("modelProfileId") {
+        if v.is_null() {
+            value["modelProfileId"] = Value::Null;
+        } else {
+            let id = v.as_str().map(str::trim).ok_or("分析模型配置无效。")?;
+            if id.is_empty() {
+                value["modelProfileId"] = Value::Null;
+            } else {
+                one(db, "SELECT id FROM ModelProfile WHERE id=?", &[json!(id)])
+                    .map_err(|_| "模型档案不存在。".to_string())?;
+                value["modelProfileId"] = json!(id);
+            }
+        }
+    }
+    if let Some(v) = body.get("batchSize") {
+        let n = v.as_i64().ok_or("分析配置必须为整数。")?;
+        if !(1..=8).contains(&n) {
+            return Err("每批章节数需在 1 到 8 之间。".into());
+        }
+        value["batchSize"] = json!(n);
+    }
+    if let Some(v) = body.get("concurrency") {
+        let n = v.as_i64().ok_or("分析配置必须为整数。")?;
+        if !(1..=4).contains(&n) {
+            return Err("并发请求数需在 1 到 4 之间。".into());
+        }
+        value["concurrency"] = json!(n);
+    }
+    if let Some(v) = body.get("skipAnalyzed") {
+        if !v.is_boolean() {
+            return Err("配置必须为开关值。".into());
+        }
+        value["skipAnalyzed"] = v.clone();
+    }
+    execute(
+        db,
+        "UPDATE NativeAnalysisSettings SET modelProfileId=?,batchSize=?,concurrency=?,skipAnalyzed=? WHERE id=1",
+        &[
+            value["modelProfileId"].clone(),
+            value["batchSize"].clone(),
+            value["concurrency"].clone(),
+            json!(if value["skipAnalyzed"] == true { 1 } else { 0 }),
+        ],
+    )?;
+    Ok(value)
+}
+
 pub fn accept_run(db: &mut Connection, run: &str) -> Result<()> {
     for row in query(db,"SELECT id FROM MemoryProposal WHERE runId=? AND draftId IS NULL AND state='pending' ORDER BY createdAt,id", &[json!(run)])? {
         crate::proposals::accept(db,row["id"].as_str().ok_or("提案编号无效。")?)?;
@@ -67,6 +136,8 @@ pub fn route(
     Some(match (method, parts) {
         ("GET", ["api", "settings", "automation"]) => global_settings(db),
         ("GET", ["api", "projects", project, "automation"]) => settings(db, project),
+        ("GET", ["api", "settings", "analysis"]) => analysis_settings(db),
+        ("PATCH", ["api", "settings", "analysis"]) => patch_analysis_settings(db, body),
         ("PATCH", ["api", "settings", "automation"]) => (|| {
             let mut value = global_settings(db)?;
             for field in ["autoAccept", "autoSynthesis"] {
@@ -140,24 +211,42 @@ fn list_snapshot(db: &Connection) -> Result<Value> {
         row["steps"] = steps.clone();
         row["planId"] = decode(row, "configJson")["planId"].clone();
         let index = row["step"].as_u64().unwrap_or(0) as usize;
-        row["currentTask"] = steps.as_array().and_then(|items| items.get(index).or_else(|| items.last()))
-            .map(|step| step["taskType"].clone()).unwrap_or(Value::Null);
+        row["currentTask"] = steps
+            .as_array()
+            .and_then(|items| items.get(index).or_else(|| items.last()))
+            .map(|step| step["taskType"].clone())
+            .unwrap_or(Value::Null);
         let runs = query(db, "SELECT id,taskType FROM AnalysisRun WHERE projectId=? AND json_extract(inputRangeJson,'$.payload.workflowId')=? ORDER BY createdAt DESC",
             &[row["projectId"].clone(),row["id"].clone()])?;
         let mut task_runs = serde_json::Map::new();
         for run in runs {
             if let Some(task) = run["taskType"].as_str() {
                 if !task_runs.contains_key(task) {
-                    task_runs.insert(task.to_string(), analysis::status(db, run["id"].as_str().ok_or("任务不存在。")?)?);
+                    task_runs.insert(
+                        task.to_string(),
+                        analysis::status(db, run["id"].as_str().ok_or("任务不存在。")?)?,
+                    );
                 }
             }
         }
         row["taskRuns"] = Value::Object(task_runs);
-        row["plan"] = if let (Some(project), Some(plan)) = (row["projectId"].as_str(), row["planId"].as_str()) {
-            if query(db,"SELECT id FROM ContinuationPlan WHERE id=? AND projectId=?", &[json!(plan),json!(project)])?.is_empty() {
+        row["plan"] = if let (Some(project), Some(plan)) =
+            (row["projectId"].as_str(), row["planId"].as_str())
+        {
+            if query(
+                db,
+                "SELECT id FROM ContinuationPlan WHERE id=? AND projectId=?",
+                &[json!(plan), json!(project)],
+            )?
+            .is_empty()
+            {
                 Value::Null
-            } else { crate::continuation::plan(db, project, plan)? }
-        } else { Value::Null };
+            } else {
+                crate::continuation::plan(db, project, plan)?
+            }
+        } else {
+            Value::Null
+        };
         row["sound"] = json!(true);
         if row["status"] == "running" && !live(row["id"].as_str().unwrap_or("")) {
             row["status"] = json!("stalled");
@@ -218,15 +307,22 @@ pub fn start(db: &mut Connection, root: &Path, project: &str, body: &Value) -> R
             serde_json::from_str(plan["outlineJson"].as_str().unwrap_or("[]")).unwrap_or(json!([]));
         if outline.as_array().is_none_or(Vec::is_empty) {
             let automatic = body["outlineMode"] == "auto";
-            if !automatic && body.get("outlineCount").is_some_and(|value| !value.is_null() && value.as_u64().is_none()) {
+            if !automatic
+                && body
+                    .get("outlineCount")
+                    .is_some_and(|value| !value.is_null() && value.as_u64().is_none())
+            {
                 return Err("续写章数应为 1–30 的整数。".into());
             }
             let count = body["outlineCount"].as_u64().unwrap_or(5);
             if !(1..=30).contains(&count) {
                 return Err("续写章数应为 1–30。".into());
             }
-            steps.push(if automatic { json!({"taskType":"outline","payload":{"planId":plan_id,"outlineMode":"auto"}}) }
-                else { json!({"taskType":"outline","payload":{"planId":plan_id,"outlineCount":count}}) });
+            steps.push(if automatic {
+                json!({"taskType":"outline","payload":{"planId":plan_id,"outlineMode":"auto"}})
+            } else {
+                json!({"taskType":"outline","payload":{"planId":plan_id,"outlineCount":count}})
+            });
         }
         // Existing chapters are preserved; draft task only generates missing chapters.
         let count = query(

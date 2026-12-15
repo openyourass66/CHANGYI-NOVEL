@@ -2,11 +2,22 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { notify } from "@/components/operation-prompt";
-import { Download, Loader2, MapPin, Plus, Search, TriangleAlert } from "lucide-react";
+import { Download, Loader2, MapPin, Plus, Search, Trash2, TriangleAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import {
   MEMORY_CATEGORY,
   MEMORY_STATUS,
@@ -67,6 +78,9 @@ export function MemoryWorkbench({
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<"entries" | "knowledge" | "conflicts">("entries");
   const [loading, setLoading] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [deleting, setDeleting] = useState(false);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [flashEntryId, setFlashEntryId] = useState<string | null>(focusEntryId);
   const [editor, setEditor] = useState<{
     entry: MemoryEntryView | null;
@@ -125,6 +139,12 @@ export function MemoryWorkbench({
         setEntries(data.entries);
         setCounts(data.counts);
         setConflicts(data.conflicts);
+        setSelectedIds((prev) => {
+          if (prev.size === 0) return prev;
+          const valid = new Set(data.entries.map((e) => e.id));
+          const next = new Set([...prev].filter((id) => valid.has(id)));
+          return next.size === prev.size ? prev : next;
+        });
       } catch (err) {
         notify.error(err instanceof Error ? err.message : "加载失败");
       } finally {
@@ -158,8 +178,40 @@ export function MemoryWorkbench({
     void load(category, query);
   }
 
+  function toggleSelected(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function bulkDelete() {
+    if (selectedIds.size === 0) return;
+    setDeleting(true);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/memory/bulk-delete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [...selectedIds] }),
+      });
+      const data = (await res.json()) as { deleted?: number; entries?: number; error?: string };
+      if (!res.ok) throw new Error(data.error ?? "删除失败");
+      notify.success(`已删除 ${data.entries ?? selectedIds.size} 条记忆（含历史版本共 ${data.deleted ?? 0} 条）`);
+      setSelectedIds(new Set());
+      setConfirmBulkDelete(false);
+      await load(category, query);
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : "删除失败");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const currentCount = category === ALL ? total : (counts[category] ?? 0);
+  const allSelected = entries.length > 0 && entries.every((e) => selectedIds.has(e.id));
 
   return (
     <div ref={rootRef} className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 lg:px-6">
@@ -246,7 +298,31 @@ export function MemoryWorkbench({
             <section aria-label="记忆条目区域" aria-busy={loading} className="relative h-[420px] min-h-0 min-w-0 overflow-hidden rounded-lg border bg-card md:h-auto">
               <div className="absolute inset-0 flex min-h-0 flex-col">
                 <div className="flex shrink-0 items-center justify-between gap-3 border-b px-3 py-2.5 text-xs text-muted-foreground" role="status">
-                  <span>共 {currentCount} 条</span>
+                  <div className="flex items-center gap-3">
+                    <span>共 {currentCount} 条</span>
+                    {entries.length > 0 && (
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <Checkbox
+                          checked={allSelected}
+                          onCheckedChange={(checked) =>
+                            setSelectedIds(checked ? new Set(entries.map((e) => e.id)) : new Set())
+                          }
+                        />
+                        全选当前列表
+                      </label>
+                    )}
+                    {selectedIds.size > 0 && (
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        disabled={deleting}
+                        onClick={() => setConfirmBulkDelete(true)}
+                      >
+                        <Trash2 className="size-3.5" aria-hidden />
+                        删除所选（{selectedIds.size}）
+                      </Button>
+                    )}
+                  </div>
                   {loading ? <span className="flex items-center gap-1.5"><Loader2 className="size-3 animate-spin" aria-hidden />加载中…</span> : <span>条目列表</span>}
                 </div>
                 <div ref={entriesScrollRef} role="region" aria-label="记忆条目列表" tabIndex={0} className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3 [overflow-anchor:none] [scrollbar-gutter:stable] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
@@ -266,56 +342,64 @@ export function MemoryWorkbench({
                   <ul role="list" className="space-y-3">
                     {entries.map((e) => (
                       <li key={e.id} data-entry-id={e.id}>
-                        <button
-                          type="button"
-                          onClick={() => openEdit(e)}
-                          className={cn(
-                            "w-full rounded-lg border bg-card p-5 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                            flashEntryId === e.id && "ring-2 ring-warning",
-                          )}
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-medium">
-                                  {e.title || e.key || "（无标题）"}
-                                </span>
-                                <Badge
-                                  variant="outline"
-                                  className={toneClass(MEMORY_STATUS_TONE[e.status] ?? "muted")}
-                                >
-                                  {MEMORY_STATUS[e.status]}
-                                </Badge>
-                                <Badge variant="secondary" className="text-xs">
-                                  {MEMORY_CATEGORY[e.category]}
-                                </Badge>
-                                {e.revision > 1 && (
-                                  <span className="font-mono text-xs text-muted-foreground">
-                                    v{e.revision}
+                        <div className="flex items-start gap-3 rounded-lg border bg-card p-5">
+                          <Checkbox
+                            className="mt-1"
+                            aria-label={`选择 ${e.title || e.key || "记忆条目"}`}
+                            checked={selectedIds.has(e.id)}
+                            onCheckedChange={() => toggleSelected(e.id)}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => openEdit(e)}
+                            className={cn(
+                              "min-w-0 flex-1 rounded-md text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                              flashEntryId === e.id && "ring-2 ring-warning",
+                            )}
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-medium">
+                                    {e.title || e.key || "（无标题）"}
                                   </span>
+                                  <Badge
+                                    variant="outline"
+                                    className={toneClass(MEMORY_STATUS_TONE[e.status] ?? "muted")}
+                                  >
+                                    {MEMORY_STATUS[e.status]}
+                                  </Badge>
+                                  <Badge variant="secondary" className="text-xs">
+                                    {MEMORY_CATEGORY[e.category]}
+                                  </Badge>
+                                  {e.revision > 1 && (
+                                    <span className="font-mono text-xs text-muted-foreground">
+                                      v{e.revision}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="line-clamp-3 text-sm leading-relaxed text-muted-foreground">
+                                  {e.content}
+                                </p>
+                                {e.citations.length > 0 && (
+                                  <p className="flex flex-wrap items-center gap-1 pt-1">
+                                    {e.citations.map((c, i) => (
+                                      <span
+                                        key={i}
+                                        className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs text-muted-foreground"
+                                      >
+                                        <MapPin className="size-3" aria-hidden />第 {c.chapterIndex} 章
+                                      </span>
+                                    ))}
+                                  </p>
                                 )}
                               </div>
-                              <p className="line-clamp-3 text-sm leading-relaxed text-muted-foreground">
-                                {e.content}
-                              </p>
-                              {e.citations.length > 0 && (
-                                <p className="flex flex-wrap items-center gap-1 pt-1">
-                                  {e.citations.map((c, i) => (
-                                    <span
-                                      key={i}
-                                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs text-muted-foreground"
-                                    >
-                                      <MapPin className="size-3" aria-hidden />第 {c.chapterIndex} 章
-                                    </span>
-                                  ))}
-                                </p>
-                              )}
+                              <span className="shrink-0 text-xs text-muted-foreground">
+                                {dateFmt.format(new Date(e.updatedAt))}
+                              </span>
                             </div>
-                            <span className="shrink-0 text-xs text-muted-foreground">
-                              {dateFmt.format(new Date(e.updatedAt))}
-                            </span>
-                          </div>
-                        </button>
+                          </button>
+                        </div>
                       </li>
                     ))}
                   </ul>
@@ -393,6 +477,26 @@ export function MemoryWorkbench({
           onDeleted={afterMutate}
         />
       )}
+
+      <AlertDialog open={confirmBulkDelete} onOpenChange={setConfirmBulkDelete}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除所选的 {selectedIds.size} 条记忆？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将同时删除这些条目的全部历史版本；人工编辑版本也会一并删除，且无法恢复。相关待审阅提案会被标记为已忽略。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={deleting}
+              onClick={(e) => { e.preventDefault(); void bulkDelete(); }}
+            >
+              {deleting ? "删除中…" : "确认删除"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
