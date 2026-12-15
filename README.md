@@ -55,6 +55,8 @@ pnpm test
 pnpm test:native
 pnpm build
 pnpm test:e2e
+# 分析效率 A/B 验收（本地模拟模型）
+cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --test analysis_efficiency_acceptance -- --ignored --nocapture
 # 签名打包，更新说明路径按当前版本填写
 $env:TAURI_SIGNING_PRIVATE_KEY = "$env:USERPROFILE\.tauri\changyi-updater.key"
 pnpm release:build ./release-notes-0.2.14.txt
