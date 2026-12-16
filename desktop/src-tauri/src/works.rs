@@ -82,6 +82,7 @@ pub fn route(db: &mut Connection, root: &Path, method: &str, parts: &[&str], bod
         ("GET", ["api", "works"]) => list(db),
         ("GET", ["api", "works", work]) => detail(db, work).map(|work| json!({"work":work})),
         ("POST", ["api", "works", work, "merge"]) => if body["confirmed"] != true { Err("请先确认将正文和记忆并入原作。".into()) } else { crate::work_merge::merge(db, root, work) },
+        ("POST", ["api", "works", work, "fork-project"]) => if body["confirmed"] != true { Err("请先确认将分支合并为独立新项目。".into()) } else { crate::work_merge::fork_to_project(db, root, work, body["name"].as_str()) },
         ("DELETE", ["api", "works", work]) => (|| {
             let tx = db.transaction().map_err(|e| e.to_string())?;
             execute(
@@ -117,19 +118,21 @@ pub(crate) fn is_branch_work(db: &Connection, work: &Value) -> Result<bool> {
     ))
 }
 fn list(db: &Connection) -> Result<Value> {
-    let mut rows=query(db,"SELECT w.id,w.title,w.sourceProjectId,w.sourceProjectName,w.direction,w.generatedAt,w.startChapterId,w.startChapterNumber,m.mergedAt,COUNT(c.id) AS chapterCount,COALESCE(SUM(LENGTH(c.content)),0) AS charCount,(SELECT COUNT(*) FROM NativeWorkMemory n WHERE n.workId=w.id) AS memoryCount FROM NativeWork w LEFT JOIN NativeWorkChapter c ON c.workId=w.id LEFT JOIN NativeWorkMerge m ON m.workId=w.id WHERE w.deletedAt IS NULL GROUP BY w.id ORDER BY w.generatedAt DESC,w.id", &[])?;
+    let mut rows=query(db,"SELECT w.id,w.title,w.sourceProjectId,w.sourceProjectName,w.direction,w.generatedAt,w.startChapterId,w.startChapterNumber,m.mergedAt,m.projectId AS mergedProjectId,COUNT(c.id) AS chapterCount,COALESCE(SUM(LENGTH(c.content)),0) AS charCount,(SELECT COUNT(*) FROM NativeWorkMemory n WHERE n.workId=w.id) AS memoryCount FROM NativeWork w LEFT JOIN NativeWorkChapter c ON c.workId=w.id LEFT JOIN NativeWorkMerge m ON m.workId=w.id WHERE w.deletedAt IS NULL GROUP BY w.id ORDER BY w.generatedAt DESC,w.id", &[])?;
     for row in &mut rows {
         let branch = is_branch_work(db, row)?;
         row["isBranch"] = json!(branch);
         row["canMerge"] = json!(!branch && row["mergedAt"].is_null() && row["sourceProjectId"].is_string());
+        row["canFork"] = json!(branch && row["mergedProjectId"].is_null() && row["sourceProjectId"].is_string());
     }
     Ok(json!({"works":rows}))
 }
 fn detail(db: &Connection, id: &str) -> Result<Value> {
-    let mut work=one(db,"SELECT w.id,w.title,w.sourceProjectId,w.sourceProjectName,w.direction,w.generatedAt,w.startChapterId,w.startChapterNumber,m.mergedAt,(SELECT COUNT(*) FROM NativeWorkMemory n WHERE n.workId=w.id) AS memoryCount FROM NativeWork w LEFT JOIN NativeWorkMerge m ON m.workId=w.id WHERE w.id=? AND w.deletedAt IS NULL", &[json!(id)])?;
+    let mut work=one(db,"SELECT w.id,w.title,w.sourceProjectId,w.sourceProjectName,w.direction,w.generatedAt,w.startChapterId,w.startChapterNumber,m.mergedAt,m.projectId AS mergedProjectId,(SELECT COUNT(*) FROM NativeWorkMemory n WHERE n.workId=w.id) AS memoryCount FROM NativeWork w LEFT JOIN NativeWorkMerge m ON m.workId=w.id WHERE w.id=? AND w.deletedAt IS NULL", &[json!(id)])?;
     let branch = is_branch_work(db, &work)?;
     work["isBranch"] = json!(branch);
     work["canMerge"] = json!(!branch && work["mergedAt"].is_null() && work["sourceProjectId"].is_string());
+    work["canFork"] = json!(branch && work["mergedProjectId"].is_null() && work["sourceProjectId"].is_string());
     let first = crate::chapter_titles::work_first(db, id)?;
     let mut chapters = query(db,"SELECT id,\"index\",title,content,1 AS version FROM NativeWorkChapter WHERE workId=? ORDER BY \"index\"", &[json!(id)])?;
     for chapter in &mut chapters { chapter["chapterNumber"] = json!(first + chapter["index"].as_i64().unwrap_or(1) - 1); chapter["title"] = json!(crate::chapter_titles::display_title(&chapter["title"])); }

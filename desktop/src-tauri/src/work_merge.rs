@@ -252,3 +252,517 @@ fn merge_memories(
     }
     Ok((added, conflicts, skipped))
 }
+
+fn remap_citations(raw: &str, chapter_map: &HashMap<String, String>) -> (String, bool, bool) {
+    let items: Vec<Value> = serde_json::from_str(raw).unwrap_or_default();
+    let had_refs = items.iter().any(|item| item["chapterId"].as_str().is_some());
+    let mut mapped = Vec::new();
+    for mut item in items {
+        if let Some(cid) = item["chapterId"].as_str() {
+            if let Some(new_id) = chapter_map.get(cid) {
+                item["chapterId"] = json!(new_id);
+                mapped.push(item);
+            }
+        }
+    }
+    let has_allowed = !mapped.is_empty();
+    (json!(mapped).to_string(), had_refs, has_allowed)
+}
+
+fn remap_chapter_ids(raw: &str, chapter_map: &HashMap<String, String>) -> (String, bool, bool) {
+    let items: Vec<String> = serde_json::from_str(raw).unwrap_or_default();
+    let had_refs = !items.is_empty();
+    let mapped: Vec<String> = items
+        .into_iter()
+        .filter_map(|cid| chapter_map.get(&cid).cloned())
+        .collect();
+    let has_allowed = !mapped.is_empty();
+    (json!(mapped).to_string(), had_refs, has_allowed)
+}
+
+fn insert_or_supersede_memory(
+    db: &Connection,
+    project_id: &str,
+    category: &Value,
+    key: &Value,
+    title: &Value,
+    content: &Value,
+    status: &Value,
+    citations_json: &str,
+    source_chapters_json: &str,
+    is_user_edited: bool,
+    at: i64,
+) -> Result<bool> {
+    if !query(
+        db,
+        "SELECT id FROM MemoryEntry WHERE projectId=? AND layer='original' AND planId IS NULL AND isCurrent=1 AND category=? AND key IS ? AND title IS ? AND content=? AND status=? LIMIT 1",
+        &[
+            json!(project_id),
+            category.clone(),
+            key.clone(),
+            title.clone(),
+            content.clone(),
+            status.clone(),
+        ],
+    )?
+    .is_empty()
+    {
+        return Ok(false);
+    }
+    let existing = if key.as_str().is_some_and(|k| !k.trim().is_empty()) {
+        query(
+            db,
+            "SELECT id,revision FROM MemoryEntry WHERE projectId=? AND layer='original' AND planId IS NULL AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
+            &[json!(project_id), category.clone(), key.clone()],
+        )?
+        .into_iter()
+        .next()
+    } else {
+        None
+    };
+    let (revision, supersedes_id) = if let Some(head) = existing {
+        execute(
+            db,
+            "UPDATE MemoryEntry SET isCurrent=0 WHERE id=?",
+            &[head["id"].clone()],
+        )?;
+        (head["revision"].as_i64().unwrap_or(1) + 1, head["id"].clone())
+    } else {
+        (1, Value::Null)
+    };
+    execute(
+        db,
+        "INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,layer,planId,sourceChaptersJson,isUserEdited,revision,isCurrent,supersedesId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,'original',NULL,?,?,?,1,?,?,?)",
+        &[
+            json!(id()),
+            json!(project_id),
+            category.clone(),
+            key.clone(),
+            title.clone(),
+            content.clone(),
+            status.clone(),
+            json!(citations_json),
+            json!(source_chapters_json),
+            json!(is_user_edited),
+            json!(revision),
+            supersedes_id,
+            json!(at),
+            json!(at),
+        ],
+    )?;
+    Ok(true)
+}
+
+/// 将中间起点分支作品合并为独立新项目（原著前段 + 分支全部新章 + 起点前原著记忆 + 本分支创作记忆），不改动原项目任何数据。
+pub(crate) fn fork_to_project(
+    db: &mut Connection,
+    root: &Path,
+    work_id: &str,
+    custom_name: Option<&str>,
+) -> Result<Value> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let work = one(
+        &tx,
+        "SELECT * FROM NativeWork WHERE id=? AND deletedAt IS NULL",
+        &[json!(work_id)],
+    )?;
+    if let Some(previous) = query(
+        &tx,
+        "SELECT * FROM NativeWorkMerge WHERE workId=?",
+        &[json!(work_id)],
+    )?
+    .into_iter()
+    .next()
+    {
+        if let Some(existing_id) = previous["projectId"].as_str() {
+            if let Ok(existing_project) = one(
+                &tx,
+                "SELECT id,name,genre,createdAt,updatedAt FROM NovelProject WHERE id=?",
+                &[json!(existing_id)],
+            ) {
+                return Ok(json!({
+                    "project": existing_project,
+                    "merge": previous,
+                    "alreadyForked": true
+                }));
+            }
+        }
+        // 先前派生的新项目已被删除时，清理旧记录允许重新派生。
+        execute(
+            &tx,
+            "DELETE FROM NativeWorkMerge WHERE workId=?",
+            &[json!(work_id)],
+        )?;
+    }
+    let source_project_id = work["sourceProjectId"]
+        .as_str()
+        .ok_or("原作已删除，无法合并原著前段。")?;
+    let source_project = one(
+        &tx,
+        "SELECT * FROM NovelProject WHERE id=?",
+        &[json!(source_project_id)],
+    )?;
+    let work_chapters = query(
+        &tx,
+        "SELECT * FROM NativeWorkChapter WHERE workId=? ORDER BY \"index\"",
+        &[json!(work_id)],
+    )?;
+    if work_chapters.is_empty() {
+        return Err("作品没有可合并的正文。".into());
+    }
+    let original = query(
+        &tx,
+        "SELECT * FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        &[json!(source_project_id)],
+    )?;
+    let cutoff = if let Some(start_id) = work["startChapterId"].as_str() {
+        original
+            .iter()
+            .position(|c| c["id"].as_str() == Some(start_id))
+            .map(|pos| pos + 1)
+            .or_else(|| {
+                work["startChapterNumber"]
+                    .as_u64()
+                    .map(|n| (n as usize).min(original.len()))
+            })
+            .unwrap_or(original.len())
+    } else if let Some(start_num) = work["startChapterNumber"].as_u64() {
+        (start_num as usize).min(original.len())
+    } else {
+        original.len()
+    };
+    let prefix_chapters = &original[..cutoff];
+
+    let project_name = custom_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| work["title"].as_str().unwrap_or("分支新项目"));
+    if project_name.encode_utf16().count() > 120 {
+        return Err("新项目名称不能超过 120 字。".into());
+    }
+
+    let new_project_id = id();
+    let source_id = id();
+    let mut text = String::new();
+    let mut offset = 0i64;
+    let mut chapter_map = HashMap::<String, String>::new();
+    let mut prefix_rows = Vec::new();
+    for (idx, chapter) in prefix_chapters.iter().enumerate() {
+        let new_chapter_id = id();
+        if let Some(old_id) = chapter["id"].as_str() {
+            chapter_map.insert(old_id.to_string(), new_chapter_id.clone());
+        }
+        let heading = format!("{}\n", crate::chapter_titles::original_title(chapter));
+        text.push_str(&heading);
+        offset += heading.encode_utf16().count() as i64;
+        let start = offset;
+        let content = chapter["content"].as_str().unwrap_or("");
+        text.push_str(content);
+        offset += content.encode_utf16().count() as i64;
+        let end = offset;
+        text.push_str("\n\n");
+        offset += 2;
+        prefix_rows.push((new_chapter_id, chapter, idx as i64 + 1, start, end));
+    }
+    let last_prefix_number = prefix_chapters
+        .iter()
+        .filter_map(|c| c["normalizedIndex"].as_i64())
+        .max()
+        .unwrap_or(prefix_chapters.len() as i64);
+    let mut branch_rows = Vec::new();
+    let mut work_chapter_map = HashMap::<i64, String>::new();
+    for (idx, chapter) in work_chapters.iter().enumerate() {
+        let new_chapter_id = id();
+        let work_index = chapter["index"].as_i64().unwrap_or(idx as i64 + 1);
+        work_chapter_map.insert(work_index, new_chapter_id.clone());
+        let number = last_prefix_number + idx as i64 + 1;
+        let title = format!(
+            "第{number}章 {}",
+            crate::chapter_titles::display_title(&chapter["title"])
+        );
+        let heading = format!("{title}\n");
+        text.push_str(&heading);
+        offset += heading.encode_utf16().count() as i64;
+        let start = offset;
+        let content = chapter["content"].as_str().ok_or("作品正文无效。")?;
+        if content.trim().is_empty() {
+            return Err("作品含空白章节，无法合并。".into());
+        }
+        text.push_str(content);
+        offset += content.encode_utf16().count() as i64;
+        let end = offset;
+        text.push_str("\n\n");
+        offset += 2;
+        branch_rows.push((
+            new_chapter_id,
+            title,
+            number,
+            (prefix_chapters.len() + idx + 1) as i64,
+            start,
+            end,
+            content,
+        ));
+    }
+    if text.len() > 200 * 1024 * 1024 {
+        return Err("合并后的正文超过 200MB，请拆分后再操作。".into());
+    }
+    let stored = format!("projects/{new_project_id}/sources/fork-{source_id}.txt");
+    let absolute = database::safe_path(root, &stored)?;
+    fs::create_dir_all(absolute.parent().ok_or("新项目目录无效。")?).map_err(|e| e.to_string())?;
+    if let Err(error) = fs::write(&absolute, text.as_bytes()) {
+        let _ = fs::remove_file(&absolute);
+        return Err(error.to_string());
+    }
+
+    let outcome = (|| -> Result<Value> {
+        let at = now();
+        execute(
+            &tx,
+            "INSERT INTO NovelProject(id,name,genre,createdAt,updatedAt) VALUES(?,?,?,?,?)",
+            &[
+                json!(new_project_id),
+                json!(project_name),
+                source_project["genre"].clone(),
+                json!(at),
+                json!(at),
+            ],
+        )?;
+        execute(
+            &tx,
+            "INSERT INTO SourceDocument(id,projectId,fileName,format,storedPath,contentHash,encoding,byteSize,importedAt) VALUES(?,?,?,'txt',?,?,'UTF-8',?,?)",
+            &[
+                json!(source_id),
+                json!(new_project_id),
+                json!(format!("{project_name}.txt")),
+                json!(stored),
+                json!(format!("{:x}", Sha256::digest(text.as_bytes()))),
+                json!(text.len()),
+                json!(at),
+            ],
+        )?;
+        for (new_chapter_id, chapter, sort_order, start, end) in &prefix_rows {
+            execute(
+                &tx,
+                "INSERT INTO Chapter(id,projectId,sourceDocumentId,volumeNumber,volumeTitle,rawTitle,normalizedIndex,content,startOffset,endOffset,sortOrder,splitMethod,parseConfidence,flagsJson,analysisStatus,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                &[
+                    json!(new_chapter_id),
+                    json!(new_project_id),
+                    json!(source_id),
+                    chapter["volumeNumber"].clone(),
+                    chapter["volumeTitle"].clone(),
+                    chapter["rawTitle"].clone(),
+                    chapter["normalizedIndex"].clone(),
+                    chapter["content"].clone(),
+                    json!(start),
+                    json!(end),
+                    json!(sort_order),
+                    chapter["splitMethod"].clone(),
+                    chapter["parseConfidence"].clone(),
+                    chapter["flagsJson"].clone(),
+                    chapter["analysisStatus"].clone(),
+                    json!(at),
+                    json!(at),
+                ],
+            )?;
+        }
+        for (new_chapter_id, title, number, sort_order, start, end, content) in &branch_rows {
+            execute(
+                &tx,
+                "INSERT INTO Chapter(id,projectId,sourceDocumentId,rawTitle,normalizedIndex,content,startOffset,endOffset,sortOrder,splitMethod,parseConfidence,flagsJson,analysisStatus,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,'manual',1,'[]','done',?,?)",
+                &[
+                    json!(new_chapter_id),
+                    json!(new_project_id),
+                    json!(source_id),
+                    json!(title),
+                    json!(number),
+                    json!(content),
+                    json!(start),
+                    json!(end),
+                    json!(sort_order),
+                    json!(at),
+                    json!(at),
+                ],
+            )?;
+        }
+
+        let mut memory_added = 0usize;
+        // 1. 复制起点及之前的原著记忆
+        let prefix_memories = query(
+            &tx,
+            "SELECT * FROM MemoryEntry WHERE projectId=? AND layer='original' AND isCurrent=1 ORDER BY createdAt ASC",
+            &[json!(source_project_id)],
+        )?;
+        for mem in prefix_memories {
+            let (mapped_cits, had_cit_refs, has_allowed_cit) = remap_citations(
+                mem["sourceCitationsJson"].as_str().unwrap_or("[]"),
+                &chapter_map,
+            );
+            let (mapped_srcs, had_src_refs, has_allowed_src) = remap_chapter_ids(
+                mem["sourceChaptersJson"].as_str().unwrap_or("[]"),
+                &chapter_map,
+            );
+            // 仅引用了起点之后章节的记忆不带入新项目，避免污染分支世界线。
+            if (had_cit_refs || had_src_refs) && !(has_allowed_cit || has_allowed_src) {
+                continue;
+            }
+            if insert_or_supersede_memory(
+                &tx,
+                &new_project_id,
+                &mem["category"],
+                &mem["key"],
+                &mem["title"],
+                &mem["content"],
+                &mem["status"],
+                &mapped_cits,
+                &mapped_srcs,
+                mem["isUserEdited"] == true || mem["isUserEdited"] == 1,
+                at,
+            )? {
+                memory_added += 1;
+            }
+        }
+
+        // 2. 复制本分支已写入的创作记忆（若同键已存在则覆盖为新版本）
+        let workflow_plan_id = query(
+            &tx,
+            "SELECT json_extract(configJson,'$.planId') AS planId FROM NativeWorkflow WHERE id=?",
+            &[work["workflowId"].clone()],
+        )?
+        .into_iter()
+        .next()
+        .and_then(|row| row["planId"].as_str().map(str::to_string));
+
+        if let Some(plan_id) = workflow_plan_id.as_deref() {
+            let branch_memories = query(
+                &tx,
+                "SELECT * FROM MemoryEntry WHERE projectId=? AND layer='creation' AND planId=? AND isCurrent=1 ORDER BY createdAt ASC",
+                &[json!(source_project_id), json!(plan_id)],
+            )?;
+            for mem in branch_memories {
+                if insert_or_supersede_memory(
+                    &tx,
+                    &new_project_id,
+                    &mem["category"],
+                    &mem["key"],
+                    &mem["title"],
+                    &mem["content"],
+                    &mem["status"],
+                    "[]",
+                    "[]",
+                    mem["isUserEdited"] == true || mem["isUserEdited"] == 1,
+                    at,
+                )? {
+                    memory_added += 1;
+                }
+            }
+        }
+
+        // 3. 补充作品快照中尚未写入的非拒绝记忆（例如关闭自动采纳时留下的待处理提案）
+        for snapshot in query(
+            &tx,
+            "SELECT * FROM NativeWorkMemory WHERE workId=? ORDER BY chapterIndex,id",
+            &[json!(work_id)],
+        )? {
+            let memory: Value =
+                serde_json::from_str(snapshot["payloadJson"].as_str().unwrap_or("{}"))
+                    .unwrap_or(json!({}));
+            if memory["state"] == "rejected" {
+                continue;
+            }
+            let chapter_id = snapshot["chapterIndex"]
+                .as_i64()
+                .and_then(|idx| work_chapter_map.get(&idx))
+                .cloned();
+            let cits = chapter_id
+                .as_ref()
+                .map(|cid| json!([{"chapterId":cid,"startOffset":0,"endOffset":0,"excerpt":""}]).to_string())
+                .unwrap_or_else(|| "[]".into());
+            let srcs = chapter_id
+                .as_ref()
+                .map(|cid| json!([cid]).to_string())
+                .unwrap_or_else(|| "[]".into());
+            if insert_or_supersede_memory(
+                &tx,
+                &new_project_id,
+                &memory["category"],
+                &memory["key"],
+                &memory["title"],
+                &memory["content"],
+                &memory["status"],
+                &cits,
+                &srcs,
+                false,
+                at,
+            )? {
+                memory_added += 1;
+            }
+        }
+
+        // 4. 复制人物认知（过滤仅来自起点之后章节的认知记录）
+        for kn in query(
+            &tx,
+            "SELECT * FROM CharacterKnowledge WHERE projectId=? ORDER BY createdAt ASC",
+            &[json!(source_project_id)],
+        )? {
+            let (mapped_src, had_refs, has_allowed) = remap_citations(
+                kn["sourceJson"].as_str().unwrap_or("[]"),
+                &chapter_map,
+            );
+            if had_refs && !has_allowed {
+                continue;
+            }
+            execute(
+                &tx,
+                "INSERT INTO CharacterKnowledge(id,projectId,characterName,infoItem,relation,sourceJson,createdAt) VALUES(?,?,?,?,?,?,?)",
+                &[
+                    json!(id()),
+                    json!(new_project_id),
+                    kn["characterName"].clone(),
+                    kn["infoItem"].clone(),
+                    kn["relation"].clone(),
+                    json!(mapped_src),
+                    json!(at),
+                ],
+            )?;
+        }
+
+        let total_chapters = prefix_rows.len() + branch_rows.len();
+        execute(
+            &tx,
+            "INSERT INTO NativeWorkMerge(workId,projectId,mergedAt,chapterCount,memoryAdded,memoryConflicts,memorySkipped) VALUES(?,?,?,?,?,0,0)",
+            &[
+                json!(work_id),
+                json!(new_project_id),
+                json!(at),
+                json!(total_chapters),
+                json!(memory_added),
+            ],
+        )?;
+        let created = one(
+            &tx,
+            "SELECT id,name,genre,createdAt,updatedAt FROM NovelProject WHERE id=?",
+            &[json!(new_project_id)],
+        )?;
+        Ok(json!({
+            "project": created,
+            "merge": one(&tx, "SELECT * FROM NativeWorkMerge WHERE workId=?", &[json!(work_id)])?,
+            "alreadyForked": false
+        }))
+    })();
+
+    match outcome {
+        Ok(result) => match tx.commit() {
+            Ok(()) => Ok(result),
+            Err(error) => {
+                let _ = fs::remove_file(&absolute);
+                Err(error.to_string())
+            }
+        },
+        Err(error) => {
+            let _ = fs::remove_file(&absolute);
+            Err(error)
+        }
+    }
+}
