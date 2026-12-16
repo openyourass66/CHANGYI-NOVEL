@@ -69,6 +69,34 @@ export function summarizeRequirement(text: string | null | undefined, maxChars =
   return clean.length > maxChars ? `${clean.slice(0, maxChars)}…` : clean;
 }
 
+export function resolveChapterByNumber<
+  T extends { id: string; normalizedIndex: number; rawTitle: string },
+>(
+  chapters: T[],
+  byNumber: ReadonlyMap<number, T>,
+  rawInput: string,
+): { chapter: T | null; error: string | null } {
+  const last = chapters[chapters.length - 1] ?? null;
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return { chapter: last, error: last ? null : "项目尚无章节。" };
+  }
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num <= 0) {
+    return { chapter: null, error: "请输入正整数章号。" };
+  }
+  const matched = byNumber.get(num) ?? null;
+  if (!matched) {
+    const min = chapters[0]?.normalizedIndex ?? 1;
+    const max = last?.normalizedIndex ?? chapters.length;
+    return {
+      chapter: null,
+      error: `未找到第 ${num} 章（当前共 ${chapters.length} 章，范围第 ${min}–${max} 章）。`,
+    };
+  }
+  return { chapter: matched, error: null };
+}
+
 export type MemoryUpdateStatus = "none" | "proposed" | "applied";
 
 export type DraftChapterView = {

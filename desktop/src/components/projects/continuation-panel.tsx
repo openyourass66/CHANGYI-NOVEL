@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { notify } from "@/components/operation-prompt";
 import {
   AlertTriangle,
@@ -44,6 +44,7 @@ import {
   PLAN_STATUS_LABEL,
   PLAN_STATUS_TONE,
   formatPlanStartLabel,
+  resolveChapterByNumber,
   summarizeRequirement,
 } from "@/lib/continuation-view";
 import type {
@@ -98,24 +99,48 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
   hasMemory: boolean;
   runActive: boolean;
 }) {
-  const lastChapterId = chapters[chapters.length - 1]?.id ?? "";
-  const [startChapterId, setStartChapterId] = useState(
-    () => initialCreation?.startChapterId ?? lastChapterId,
+  const lastChapter = chapters[chapters.length - 1] ?? null;
+  const lastChapterId = lastChapter?.id ?? "";
+  const chapterByNumber = useMemo(() => {
+    const map = new Map<number, ChapterSummary>();
+    for (const ch of chapters) {
+      if (!map.has(ch.normalizedIndex)) map.set(ch.normalizedIndex, ch);
+    }
+    return map;
+  }, [chapters]);
+  const initialChapter = useMemo(
+    () =>
+      chapters.find((c) => c.id === initialCreation?.startChapterId) ??
+      lastChapter,
+    [chapters, initialCreation?.startChapterId, lastChapter],
+  );
+  const [chapterInput, setChapterInput] = useState(
+    () => (initialChapter ? String(initialChapter.normalizedIndex) : ""),
   );
   const [requirement, setRequirement] = useState(
     () => initialCreation?.requirement ?? "",
   );
   const [savingCreation, setSavingCreation] = useState(false);
   const [savedCreation, setSavedCreation] = useState({
-    startChapterId: initialCreation?.startChapterId ?? lastChapterId,
+    startChapterId: initialChapter?.id ?? lastChapterId,
     requirement: initialCreation?.requirement ?? "",
   });
 
+  const { chapter: matchedChapter, error: chapterError } = useMemo(
+    () => resolveChapterByNumber(chapters, chapterByNumber, chapterInput),
+    [chapters, chapterByNumber, chapterInput],
+  );
+
+  const effectiveStartId = matchedChapter?.id ?? "";
   const creationDirty =
-    startChapterId !== savedCreation.startChapterId ||
+    effectiveStartId !== savedCreation.startChapterId ||
     requirement !== savedCreation.requirement;
 
   async function saveCreationSettings() {
+    if (!matchedChapter) {
+      notify.error(chapterError ?? "请输入有效的创作起点章号。");
+      return;
+    }
     if (requirement.length > 10000) {
       notify.error("创作要求最多 10,000 字。");
       return;
@@ -126,15 +151,17 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          startChapterId: startChapterId || null,
+          startChapterId:
+            matchedChapter.id === lastChapterId ? null : matchedChapter.id,
           requirement,
         }),
       });
       const data = (await res.json()) as { creation?: CreationSettingsView; error?: string };
       if (!res.ok || !data.creation) throw new Error(data.error ?? "保存创作配置失败");
       const nextStart = data.creation.startChapterId ?? lastChapterId;
+      const nextChapter = chapters.find((c) => c.id === nextStart) ?? lastChapter;
       const nextReq = data.creation.requirement ?? "";
-      setStartChapterId(nextStart);
+      setChapterInput(nextChapter ? String(nextChapter.normalizedIndex) : "");
       setRequirement(nextReq);
       setSavedCreation({ startChapterId: nextStart, requirement: nextReq });
       notify.success("已保存创作起点与创作要求（将应用于之后新建的方向）");
@@ -158,7 +185,12 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
           <Button
             size="sm"
             variant={creationDirty ? "default" : "outline"}
-            disabled={savingCreation || runActive || requirement.length > 10000}
+            disabled={
+              savingCreation ||
+              runActive ||
+              !matchedChapter ||
+              requirement.length > 10000
+            }
             onClick={() => void saveCreationSettings()}
           >
             {savingCreation ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />}
@@ -172,27 +204,59 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
         )}
         <div className="grid gap-4 md:grid-cols-[minmax(0,300px)_minmax(0,1fr)]">
           <div className="min-w-0 space-y-1.5">
-            <Label htmlFor="cn-start-chapter">创作起点</Label>
-            <select
-              id="cn-start-chapter"
-              value={startChapterId}
-              disabled={runActive || savingCreation}
-              onChange={(e) => setStartChapterId(e.target.value)}
-              className="h-9 w-full min-w-0 max-w-full truncate rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30"
-            >
-              {chapters.map((ch) => {
-                const title = ch.rawTitle.trim();
-                const label = title.startsWith("第")
-                  ? title
-                  : `第 ${ch.normalizedIndex} 章 · ${title}`;
-                return (
-                  <option key={ch.id} value={ch.id}>
-                    {label}
-                    {ch.id === lastChapterId ? "（默认末章）" : ""}
-                  </option>
-                );
-              })}
-            </select>
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="cn-start-chapter">创作起点（输入章号）</Label>
+              <span className="shrink-0 text-xs text-muted-foreground">
+                共 {chapters.length} 章
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Input
+                id="cn-start-chapter"
+                type="number"
+                min={chapters[0]?.normalizedIndex ?? 1}
+                max={lastChapter?.normalizedIndex ?? chapters.length}
+                step={1}
+                value={chapterInput}
+                disabled={runActive || savingCreation}
+                onChange={(e) => setChapterInput(e.target.value)}
+                placeholder={lastChapter ? `默认第 ${lastChapter.normalizedIndex} 章` : "输入章号"}
+                className="min-w-0 flex-1"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                disabled={
+                  runActive ||
+                  savingCreation ||
+                  !lastChapter ||
+                  matchedChapter?.id === lastChapterId
+                }
+                onClick={() => {
+                  if (lastChapter) setChapterInput(String(lastChapter.normalizedIndex));
+                }}
+              >
+                末章
+              </Button>
+            </div>
+            {matchedChapter ? (
+              <p
+                className="truncate text-xs text-muted-foreground"
+                title={matchedChapter.rawTitle}
+              >
+                对应章节：
+                <span className="font-medium text-foreground">
+                  {matchedChapter.rawTitle}
+                </span>
+                {matchedChapter.id === lastChapterId ? "（默认末章）" : ""}
+              </p>
+            ) : (
+              <p role="alert" className="text-xs text-destructive">
+                {chapterError}
+              </p>
+            )}
             <p className="text-xs text-muted-foreground">
               从中间章节起步时，新章从起点下一章起编号，作为独立创作分支。
             </p>

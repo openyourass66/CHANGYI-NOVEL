@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatPlanStartLabel,
+  resolveChapterByNumber,
   summarizeRequirement,
 } from "@/lib/continuation-view";
 import { formatMemoryScopeLabel } from "@/lib/memory-view";
@@ -39,5 +40,20 @@ describe("anywhere continuation view helpers", () => {
     expect(formatMemoryScopeLabel({ layer: "creation", planTitle: null })).toBe(
       "创作记忆",
     );
+  });
+
+  it("resolves chapter by number with fallback to last chapter and clear errors", () => {
+    const chapters = [
+      { id: "c1", normalizedIndex: 1, rawTitle: "第一章 山门" },
+      { id: "c2", normalizedIndex: 2, rawTitle: "第二章 令牌" },
+      { id: "c3", normalizedIndex: 3, rawTitle: "第三章 远行" },
+    ];
+    const map = new Map(chapters.map((c) => [c.normalizedIndex, c]));
+    expect(resolveChapterByNumber(chapters, map, "").chapter?.id).toBe("c3");
+    expect(resolveChapterByNumber(chapters, map, "2").chapter?.rawTitle).toBe(
+      "第二章 令牌",
+    );
+    expect(resolveChapterByNumber(chapters, map, "0").error).toContain("正整数");
+    expect(resolveChapterByNumber(chapters, map, "99").error).toContain("未找到第 99 章");
   });
 });
