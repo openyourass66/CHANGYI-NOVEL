@@ -1053,3 +1053,154 @@ fn targeted_understanding_retrieves_budgeted_chapters_and_feeds_scoped_facts() {
     assert!(!facts_before.contains("玄铁令只能由青山掌门开启"));
     assert!(ref_before.contains("玄铁令只能由青山掌门开启"));
 }
+
+#[test]
+fn on_demand_understanding_defaults_off_and_respects_budget_and_ledger() {
+    let mut f = Fixture::new();
+    let (project, ch) = import_novel(
+        &mut f,
+        "按需补充测试",
+        &[
+            ("第1章 初入青山", "林舟拜入青山门。"),
+            ("第2章 玄铁令", "掌门告知林舟：玄铁令只能由掌门开启，背面有水纹暗记。"),
+            ("第3章 远赴京城", "起点后第3章：林舟在京城封侯。"),
+        ],
+    );
+
+    // 默认关闭且校验参数边界
+    let settings = f
+        .request("GET", "/api/settings/analysis", Value::Null)
+        .unwrap();
+    assert_eq!(settings["onDemandUnderstanding"], false);
+    assert_eq!(settings["onDemandMaxCalls"], 1);
+    assert_eq!(settings["onDemandMaxChars"], 8000);
+    assert!(f
+        .request("PATCH", "/api/settings/analysis", json!({"onDemandMaxCalls": 4}))
+        .is_err());
+    assert!(f
+        .request("PATCH", "/api/settings/analysis", json!({"onDemandMaxChars": 500}))
+        .is_err());
+
+    f.request(
+        "PATCH",
+        &format!("/api/projects/{project}/creation"),
+        json!({"startChapterId": ch[1], "requirement": "追查玄铁令与水纹暗记"}),
+    )
+    .unwrap();
+
+    // 1. 默认关闭时，direction 只发 1 次请求，不触发额外补充理解
+    let (base_url_off, prompts_off) = spawn_mock(vec![json!({
+        "candidates": [{"direction": "不补充方向", "summary": "直接生成", "relatedThreads": []}]
+    })]);
+    let profile_off = f
+        .request(
+            "POST",
+            "/api/model-profiles",
+            json!({
+                "name": "本地关",
+                "provider": "openai-compatible",
+                "model": "mock-off",
+                "baseUrl": base_url_off,
+                "isLocal": true
+            }),
+        )
+        .unwrap()["profile"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run_off = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({"taskType": "direction", "profileId": profile_off}),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(wait_run(&mut f, &run_off)["status"], "done");
+    assert_eq!(prompts_off.lock().unwrap().len(), 1);
+
+    // 2. 显式开启后，因起点前记忆为 0（< 3），自动触发 1 次起点前针对性补充理解并计入用量台账
+    f.request(
+        "PATCH",
+        "/api/settings/analysis",
+        json!({"onDemandUnderstanding": true, "onDemandMaxCalls": 1, "onDemandMaxChars": 4000}),
+    )
+    .unwrap();
+    let (base_url_on, prompts_on) = spawn_mock(vec![
+        // 请求 1：按需补充理解
+        json!({
+            "items": [{
+                "category": "glossary",
+                "key": "玄铁令",
+                "title": "玄铁令",
+                "content": "玄铁令只能由掌门开启，背面有水纹暗记。",
+                "status": "confirmed",
+                "chapterId": ch[1],
+                "excerpt": "玄铁令只能由掌门开启"
+            }]
+        }),
+        // 请求 2：生成方向
+        json!({
+            "candidates": [{"direction": "江南寻令", "summary": "依据水纹暗记南下", "relatedThreads": []}]
+        }),
+    ]);
+    let profile_on = f
+        .request(
+            "POST",
+            "/api/model-profiles",
+            json!({
+                "name": "本地开",
+                "provider": "openai-compatible",
+                "model": "mock-on",
+                "baseUrl": base_url_on,
+                "isLocal": true
+            }),
+        )
+        .unwrap()["profile"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run_on = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({"taskType": "direction", "profileId": profile_on}),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(wait_run(&mut f, &run_on)["status"], "done");
+
+    let captured = prompts_on.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+    // 补充理解只发送起点前章节，绝不发送起点后第3章
+    assert!(captured[0].contains("玄铁令只能由掌门开启"));
+    assert!(!captured[0].contains("林舟在京城封侯"));
+    // 方向生成已注入按需补充结果
+    assert!(captured[1].contains("按需补充检索到的起点前原著事实"));
+    assert!(captured[1].contains("背面有水纹暗记"));
+
+    // 补充结果落为原著层待审阅提案，且用量台账记录了本次全部 2 次请求
+    let proposals = f
+        .request("GET", &format!("/api/projects/{project}/proposals"), Value::Null)
+        .unwrap()["proposals"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0]["layer"], "original");
+    assert_eq!(proposals[0]["state"], "pending");
+
+    let usage = f
+        .request(
+            "GET",
+            &format!("/api/token-usage?projectId={project}&model=mock-on"),
+            Value::Null,
+        )
+        .unwrap();
+    assert_eq!(usage["project"]["requests"], 2);
+    assert_eq!(usage["project"]["total"], 300);
+}

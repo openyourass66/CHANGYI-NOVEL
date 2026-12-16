@@ -112,6 +112,24 @@ fn migrate_creation_scope(db: &Connection) -> Result<()> {
     )?;
     ensure_column(db, "NativeWork", "startChapterId", "TEXT")?;
     ensure_column(db, "NativeWork", "startChapterNumber", "INTEGER")?;
+    ensure_column(
+        db,
+        "NativeAnalysisSettings",
+        "onDemandUnderstanding",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        db,
+        "NativeAnalysisSettings",
+        "onDemandMaxCalls",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    ensure_column(
+        db,
+        "NativeAnalysisSettings",
+        "onDemandMaxChars",
+        "INTEGER NOT NULL DEFAULT 8000",
+    )?;
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS \"MemoryEntry_scope_idx\" ON \"MemoryEntry\"(\"projectId\", \"layer\", \"planId\", \"category\", \"isCurrent\");
          CREATE INDEX IF NOT EXISTS \"MemoryProposal_scope_idx\" ON \"MemoryProposal\"(\"projectId\", \"layer\", \"planId\", \"state\");

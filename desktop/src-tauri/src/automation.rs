@@ -50,7 +50,7 @@ pub fn global_settings(db: &Connection) -> Result<Value> {
 pub fn analysis_settings(db: &Connection) -> Result<Value> {
     let row = one(
         db,
-        "SELECT modelProfileId,batchSize,concurrency,skipAnalyzed FROM NativeAnalysisSettings WHERE id=1",
+        "SELECT modelProfileId,batchSize,concurrency,skipAnalyzed,onDemandUnderstanding,onDemandMaxCalls,onDemandMaxChars FROM NativeAnalysisSettings WHERE id=1",
         &[],
     )?;
     let profile = row["modelProfileId"].as_str().map(str::to_string);
@@ -63,7 +63,10 @@ pub fn analysis_settings(db: &Connection) -> Result<Value> {
         "modelProfileId":profile,
         "batchSize":row["batchSize"],
         "concurrency":row["concurrency"],
-        "skipAnalyzed":row["skipAnalyzed"]==1
+        "skipAnalyzed":row["skipAnalyzed"]==1,
+        "onDemandUnderstanding":row["onDemandUnderstanding"]==1,
+        "onDemandMaxCalls":row["onDemandMaxCalls"],
+        "onDemandMaxChars":row["onDemandMaxChars"]
     }))
 }
 
@@ -103,14 +106,37 @@ fn patch_analysis_settings(db: &Connection, body: &Value) -> Result<Value> {
         }
         value["skipAnalyzed"] = v.clone();
     }
+    if let Some(v) = body.get("onDemandUnderstanding") {
+        if !v.is_boolean() {
+            return Err("按需补充理解必须为开关值。".into());
+        }
+        value["onDemandUnderstanding"] = v.clone();
+    }
+    if let Some(v) = body.get("onDemandMaxCalls") {
+        let n = v.as_i64().ok_or("按需补充次数上限必须为整数。")?;
+        if !(1..=3).contains(&n) {
+            return Err("按需补充次数上限需在 1 到 3 之间。".into());
+        }
+        value["onDemandMaxCalls"] = json!(n);
+    }
+    if let Some(v) = body.get("onDemandMaxChars") {
+        let n = v.as_i64().ok_or("按需补充字符预算必须为整数。")?;
+        if !(2000..=14000).contains(&n) {
+            return Err("按需补充字符预算需在 2000 到 14000 之间。".into());
+        }
+        value["onDemandMaxChars"] = json!(n);
+    }
     execute(
         db,
-        "UPDATE NativeAnalysisSettings SET modelProfileId=?,batchSize=?,concurrency=?,skipAnalyzed=? WHERE id=1",
+        "UPDATE NativeAnalysisSettings SET modelProfileId=?,batchSize=?,concurrency=?,skipAnalyzed=?,onDemandUnderstanding=?,onDemandMaxCalls=?,onDemandMaxChars=? WHERE id=1",
         &[
             value["modelProfileId"].clone(),
             value["batchSize"].clone(),
             value["concurrency"].clone(),
             json!(if value["skipAnalyzed"] == true { 1 } else { 0 }),
+            json!(if value["onDemandUnderstanding"] == true { 1 } else { 0 }),
+            value["onDemandMaxCalls"].clone(),
+            value["onDemandMaxChars"].clone(),
         ],
     )?;
     Ok(value)

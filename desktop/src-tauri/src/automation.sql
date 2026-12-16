@@ -42,7 +42,10 @@ CREATE TABLE IF NOT EXISTS NativeAnalysisSettings (
  modelProfileId TEXT,
  batchSize INTEGER NOT NULL DEFAULT 3,
  concurrency INTEGER NOT NULL DEFAULT 2,
- skipAnalyzed INTEGER NOT NULL DEFAULT 1
+ skipAnalyzed INTEGER NOT NULL DEFAULT 1,
+ onDemandUnderstanding INTEGER NOT NULL DEFAULT 0,
+ onDemandMaxCalls INTEGER NOT NULL DEFAULT 1,
+ onDemandMaxChars INTEGER NOT NULL DEFAULT 8000
 );
 INSERT OR IGNORE INTO NativeAnalysisSettings(id,modelProfileId,batchSize,concurrency,skipAnalyzed)
  VALUES(1,NULL,3,2,1);

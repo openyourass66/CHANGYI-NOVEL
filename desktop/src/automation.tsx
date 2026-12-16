@@ -19,6 +19,9 @@ type AnalysisSettings = {
   batchSize: number;
   concurrency: number;
   skipAnalyzed: boolean;
+  onDemandUnderstanding: boolean;
+  onDemandMaxCalls: number;
+  onDemandMaxChars: number;
 };
 const Context = createContext<Workflow[]>([]);
 export const useWorkflows = () => useContext(Context);
@@ -153,10 +156,23 @@ export function AutomationSettings() {
     try { setAnalysis(await api<AnalysisSettings>("/api/settings/analysis", "PATCH", patch)); setError(""); }
     catch (e) { setAnalysis(previous); setError(String(e)); } finally { setBusy(false); }
   }
-  function changeNumber(field: "batchSize" | "concurrency", raw: string, min: number, max: number) {
+  function changeNumber(
+    field: "batchSize" | "concurrency" | "onDemandMaxCalls" | "onDemandMaxChars",
+    raw: string,
+    min: number,
+    max: number,
+  ) {
     const value = Number(raw);
     if (!Number.isInteger(value) || value < min || value > max) {
-      setError(field === "batchSize" ? "每批章节数需在 1 到 8 之间。" : "并发请求数需在 1 到 4 之间。");
+      setError(
+        field === "batchSize"
+          ? "每批章节数需在 1 到 8 之间。"
+          : field === "concurrency"
+            ? "并发请求数需在 1 到 4 之间。"
+            : field === "onDemandMaxCalls"
+              ? "按需补充次数上限需在 1 到 3 之间。"
+              : "按需补充字符预算需在 2000 到 14000 之间。",
+      );
       return;
     }
     void changeAnalysis({ [field]: value });
@@ -219,6 +235,50 @@ export function AutomationSettings() {
         </label>
       </div>
       <p className="mt-2 text-xs text-muted-foreground">逐章抽取会按每批章节数合并发送并跳过已分析章节；单独发起的统合与其他任务不受批次配置影响。修改在下一个任务生效。</p>
+      <div className="mt-3 space-y-3 border-t pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="flex min-h-9 cursor-pointer items-center gap-2 text-sm font-medium">
+            <input
+              type="checkbox"
+              checked={analysis?.onDemandUnderstanding ?? false}
+              disabled={!analysis || busy}
+              onChange={(e) => void changeAnalysis({ onDemandUnderstanding: e.target.checked })}
+            />
+            允许创作中按需补充理解（默认关闭）
+          </label>
+          <span className="text-xs text-muted-foreground">仅在起点前记忆不足时触发，额外调用计入用量台账</span>
+        </div>
+        {analysis?.onDemandUnderstanding && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="ondemand-max-calls">单次任务补充次数上限（1–3）</Label>
+              <Input
+                id="ondemand-max-calls"
+                type="number"
+                min={1}
+                max={3}
+                value={analysis.onDemandMaxCalls}
+                disabled={busy}
+                onChange={(e) => changeNumber("onDemandMaxCalls", e.target.value, 1, 3)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="ondemand-max-chars">补充检索字符预算（2000–14000）</Label>
+              <Input
+                id="ondemand-max-chars"
+                type="number"
+                min={2000}
+                max={14000}
+                step={1000}
+                value={analysis.onDemandMaxChars}
+                disabled={busy}
+                onChange={(e) => changeNumber("onDemandMaxChars", e.target.value, 2000, 14000)}
+              />
+            </div>
+          </div>
+        )}
+        <p className="text-xs text-muted-foreground">开启后，当方向、章纲或草稿生成缺少起点前事实时，系统会自动检索起点前相关原著片段并生成待审阅原著提案，不覆盖人工已修改条目。</p>
+      </div>
     </div>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </CardContent></Card>;

@@ -1097,6 +1097,7 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
             return Ok(());
         }
     } else {
+        let mut supplement_calls = 0usize;
         for (index, unit) in units.iter().enumerate() {
             let state = one(
                 db,
@@ -1145,8 +1146,17 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
                     run_targeted_understanding(db, &profile, run_id, project_id, unit)
                 }
                 "book-synthesis" => run_book(db, &profile, run_id, project_id),
-                "direction" => run_direction(db, &profile, run_id, project_id),
-                "outline" => run_outline(db, &profile, run_id, project_id, &stored["payload"]),
+                "direction" => {
+                    run_direction(db, &profile, run_id, project_id, &mut supplement_calls)
+                }
+                "outline" => run_outline(
+                    db,
+                    &profile,
+                    run_id,
+                    project_id,
+                    &stored["payload"],
+                    &mut supplement_calls,
+                ),
                 "draft" => run_draft(
                     db,
                     &profile,
@@ -1154,6 +1164,7 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
                     project_id,
                     unit_id,
                     &stored["payload"],
+                    &mut supplement_calls,
                 ),
                 "continuity-check" => {
                     crate::draft_tasks::run(db, &profile, run_id, project_id, unit_id, true)
@@ -2118,11 +2129,123 @@ fn run_book(
     Ok((count, usage))
 }
 
+/// 仅在用户显式开启「按需补充理解」且起点前记忆不足时，保守触发一次带预算的起点前针对性理解。
+/// 额外请求记入同一 runId 的用量台账；结果先落为原著层提案，不自动改写人工已确认条目。
+fn maybe_supplement_understanding(
+    db: &mut Connection,
+    profile: &model::Profile,
+    run_id: &str,
+    project_id: &str,
+    scope: &context::CreationScope,
+    focus: &str,
+    ctx: &context::Context,
+    supplement_calls: &mut usize,
+) -> Result<Option<String>> {
+    let settings = crate::automation::analysis_settings(db)?;
+    if settings["onDemandUnderstanding"] != true {
+        return Ok(None);
+    }
+    let max_calls = settings["onDemandMaxCalls"].as_u64().unwrap_or(1).clamp(1, 3) as usize;
+    if *supplement_calls >= max_calls {
+        return Ok(None);
+    }
+    // 保守触发条件：起点前可用记忆偏少（< 3 条）且存在起点前原著章节和明确检索目标。
+    if ctx.memory_count >= 3 || ctx.before_chapter_count == 0 {
+        return Ok(None);
+    }
+    let query_text = focus.trim();
+    if query_text.is_empty() {
+        return Ok(None);
+    }
+    if one(
+        db,
+        "SELECT status FROM AnalysisRun WHERE id=?",
+        &[json!(run_id)],
+    )?["status"]
+        == "canceled"
+    {
+        return Err("任务已取消。".into());
+    }
+    let all_chapters = query(
+        db,
+        "SELECT id,rawTitle,normalizedIndex,content,splitMethod,flagsJson FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        &[json!(project_id)],
+    )?;
+    let before_chapters: Vec<Value> = all_chapters
+        .into_iter()
+        .take(ctx.before_chapter_count)
+        .enumerate()
+        .map(|(i, mut row)| {
+            row["ordinal"] = json!(i + 1);
+            row
+        })
+        .collect();
+    let max_chars = settings["onDemandMaxChars"]
+        .as_u64()
+        .unwrap_or(8000)
+        .clamp(2000, 14000) as usize;
+    let per_chapter = (max_chars / 2).clamp(1000, 2400);
+    let matched = context::retrieve_targeted_chapters(
+        &before_chapters,
+        query_text,
+        4,
+        per_chapter,
+        max_chars,
+    );
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    let excerpts: Vec<Value> = matched
+        .iter()
+        .map(|m| {
+            json!({
+                "chapterId": m.chapter_id,
+                "ordinal": m.ordinal,
+                "title": m.title,
+                "excerpt": m.excerpt
+            })
+        })
+        .collect();
+    let unit = json!({
+        "query": query_text.chars().take(600).collect::<String>(),
+        "excerpts": excerpts,
+    });
+    *supplement_calls += 1;
+    let _ = scope;
+    let (produced, _) = run_targeted_understanding(db, profile, run_id, project_id, &unit)?;
+    if produced == 0 {
+        return Ok(None);
+    }
+    let new_proposals = query(
+        db,
+        "SELECT title,key,content FROM MemoryProposal WHERE runId=? AND layer='original' AND state='pending' ORDER BY createdAt DESC LIMIT 12",
+        &[json!(run_id)],
+    )?;
+    if new_proposals.is_empty() {
+        return Ok(None);
+    }
+    let lines: Vec<String> = new_proposals
+        .iter()
+        .map(|row| {
+            let title = row["title"]
+                .as_str()
+                .or_else(|| row["key"].as_str())
+                .unwrap_or("补充事实");
+            format!("- {title}：{}", row["content"].as_str().unwrap_or(""))
+        })
+        .collect();
+    Ok(Some(format!(
+        "【按需补充检索到的起点前原著事实（已生成待审阅原著提案，未覆盖人工修改）】\n{}",
+        lines.join("\n")
+    )))
+}
+
 fn run_direction(
     db: &mut Connection,
     profile: &model::Profile,
     run_id: &str,
     project_id: &str,
+    supplement_calls: &mut usize,
 ) -> Result<(usize, Value)> {
     let snap = crate::continuation::creation_snapshot(db, project_id)?;
     let scope = context::CreationScope {
@@ -2135,12 +2258,26 @@ fn run_direction(
     if ctx.memory_count == 0 && ctx.before_chapter_count == 0 {
         return Err("还没有可供参考的章节或记忆条目。".into());
     }
+    let supplement = maybe_supplement_understanding(
+        db,
+        profile,
+        run_id,
+        project_id,
+        &scope,
+        &scope.requirement,
+        &ctx,
+        supplement_calls,
+    )?;
+    let ctx_text = match supplement {
+        Some(extra) => format!("{}\n\n{extra}", ctx.text),
+        None => ctx.text.clone(),
+    };
     let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
         "你是一名小说策划，负责在指定创作起点之上提出可选创作方向。起点及之前的原著剧情与记忆是已经发生的硬事实，不得推翻；若作者给出创作要求，在起点之后范围内必须优先遵循创作要求；起点之后的原著仅作参考，不再强制续写或继承，可按创作要求修改或改写。方向之间应有显著差异；只提出方向，不写正文或章纲，不替作者拍板。"
     } else {
         "你是一名小说策划，负责在既有故事之上提出可选续写方向。每个方向必须扎根于记忆与最近原文，不得凭空引入新设定。方向之间应有显著差异；只提出方向，不写正文或章纲，不替作者拍板。"
     };
-    let prompt=format!("{}\n\n请提出 3 个差异明显的续写方向，只返回 JSON：{{\"candidates\":[{{\"direction\":string,\"summary\":string,\"relatedThreads\":[string]}}]}}。direction 用一句话命名；summary 说明核心冲突、人物选择与既有悬念关系；relatedThreads 使用已有记忆中的线索标题。",ctx.text);
+    let prompt=format!("{}\n\n请提出 3 个差异明显的续写方向，只返回 JSON：{{\"candidates\":[{{\"direction\":string,\"summary\":string,\"relatedThreads\":[string]}}]}}。direction 用一句话命名；summary 说明核心冲突、人物选择与既有悬念关系；relatedThreads 使用已有记忆中的线索标题。",ctx_text);
     let (output, usage) =
         model::request_tracked(db, run_id, profile, system, &prompt, 8192, "direction")?;
     if one(
@@ -2203,6 +2340,7 @@ fn run_outline(
     run_id: &str,
     project_id: &str,
     payload: &Value,
+    supplement_calls: &mut usize,
 ) -> Result<(usize, Value)> {
     let plan_id = resolve_plan_id(db, project_id, payload)?;
     let plan = one(
@@ -2239,6 +2377,20 @@ fn run_outline(
         scope.requirement, plan["direction"], plan["summary"], plan["relatedThreadsJson"]
     );
     let ctx = context::build_scoped(db, project_id, 2, &focus, &scope)?;
+    let supplement = maybe_supplement_understanding(
+        db,
+        profile,
+        run_id,
+        project_id,
+        &scope,
+        &focus,
+        &ctx,
+        supplement_calls,
+    )?;
+    let ctx_text = match supplement {
+        Some(extra) => format!("{}\n\n{extra}", ctx.text),
+        None => ctx.text.clone(),
+    };
     let direction = plan["direction"].as_str().unwrap_or("");
     let summary = plan["summary"].as_str().unwrap_or("");
     let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
@@ -2251,7 +2403,7 @@ fn run_outline(
     } else {
         format!("请为这个方向排出接下来 {count} 章的章纲")
     };
-    let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n方向说明与创作要求中的剧情目标、人物选择、节奏和禁用情节均需遵循；未来构思不能当作已经发生的故事事实。\n\n{}（从第 {} 章起排），只返回 JSON：{{\"chapters\":[{{\"title\":string,\"summary\":string,\"beats\":[string],\"relatedThreads\":[string]}}],\"notes\":string,\"conflicts\":[string]}}。仅当与起点及之前的既有硬事实明确冲突时，请在 conflicts 逐条指出，并令 chapters 为空。",ctx.text,direction,summary,length_instruction,first_number);
+    let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n方向说明与创作要求中的剧情目标、人物选择、节奏和禁用情节均需遵循；未来构思不能当作已经发生的故事事实。\n\n{}（从第 {} 章起排），只返回 JSON：{{\"chapters\":[{{\"title\":string,\"summary\":string,\"beats\":[string],\"relatedThreads\":[string]}}],\"notes\":string,\"conflicts\":[string]}}。仅当与起点及之前的既有硬事实明确冲突时，请在 conflicts 逐条指出，并令 chapters 为空。",ctx_text,direction,summary,length_instruction,first_number);
     let (output, usage) =
         model::request_tracked(db, run_id, profile, system, &prompt, 8192, "outline")?;
     if one(
@@ -2324,6 +2476,7 @@ fn run_draft(
     project_id: &str,
     unit_id: &str,
     payload: &Value,
+    supplement_calls: &mut usize,
 ) -> Result<(usize, Value)> {
     let index = unit_id
         .strip_prefix("draft-")
@@ -2351,6 +2504,20 @@ fn run_draft(
         scope.requirement, plan["direction"], plan["summary"], item
     );
     let ctx = context::build_scoped(db, project_id, 3, &focus, &scope)?;
+    let supplement = maybe_supplement_understanding(
+        db,
+        profile,
+        run_id,
+        project_id,
+        &scope,
+        &focus,
+        &ctx,
+        supplement_calls,
+    )?;
+    let ctx_text = match supplement {
+        Some(extra) => format!("{}\n\n{extra}", ctx.text),
+        None => ctx.text.clone(),
+    };
     let history = context::draft_history(db, project_id, &plan_id, index, false, &focus)?;
     let beats = max_strings(&item, "beats", 20)
         .into_iter()
@@ -2368,7 +2535,7 @@ fn run_draft(
         "你是一名小说续写者，负责按既定章纲写出这一章的正文。严格承接已确认的故事事实，与前情保持连贯；只写本章，不提前写后章，不写总结或作者按；title 只填写纯章名，不含章号；content 不要重复章节标题或章号；遵循方向说明中的目标、节奏和禁用情节。"
     };
     let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n【本章章纲（第 {} 章）】\n标题：{}\n走向：{}\n关键节拍：\n{}\n承接线索：{}\n{}\n请写出本章正文，只返回 JSON：{{\"title\":string,\"content\":string}}。content 为 1800–3500 字（不含空白）的自然段正文，不含元信息或 Markdown 标记。",
-        ctx.text,plan["direction"].as_str().unwrap_or(""),plan["summary"].as_str().unwrap_or(""),
+        ctx_text,plan["direction"].as_str().unwrap_or(""),plan["summary"].as_str().unwrap_or(""),
         crate::chapter_titles::plan_first(db, &plan_id)? + index - 1,crate::chapter_titles::display_title(&item["title"]),item["summary"].as_str().unwrap_or(""),beats,related,previous_text);
     let (output, usage) =
         model::request_tracked(db, run_id, profile, system, &prompt, 8000, "draft")?;
