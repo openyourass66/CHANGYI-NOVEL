@@ -2540,7 +2540,7 @@ fn run_draft(
         ctx_text,plan["direction"].as_str().unwrap_or(""),plan["summary"].as_str().unwrap_or(""),
         crate::chapter_titles::plan_first(db, &plan_id)? + index - 1,crate::chapter_titles::display_title(&item["title"]),item["summary"].as_str().unwrap_or(""),beats,related,previous_text);
     let (output, usage) =
-        model::request_tracked(db, run_id, profile, system, &prompt, 8000, "draft")?;
+        model::request_tracked(db, run_id, profile, system, &prompt, 8192, "draft")?;
     if one(
         db,
         "SELECT status FROM AnalysisRun WHERE id=?",
