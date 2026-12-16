@@ -113,7 +113,13 @@ type AnalysisData = Workspace & {
 function Analysis() {
   const data = useLoaderData() as AnalysisData;
   const chapters = data.chapters.map((chapter, index) => ({
-    id: chapter.id, index: index + 1, title: chapter.rawTitle, charCount: chapter.charCount,
+    id: chapter.id,
+    index: index + 1,
+    normalizedIndex: chapter.normalizedIndex,
+    volumeTitle: chapter.volumeTitle,
+    title: chapter.rawTitle,
+    rawTitle: chapter.rawTitle,
+    charCount: chapter.charCount,
   }));
   const tasks: import("@/lib/ai/tasks/registry").TaskSummary[] = [{
     type: "chapter-extract", label: "逐章抽取", scope: "chapter" as const, unitLabel: "批",

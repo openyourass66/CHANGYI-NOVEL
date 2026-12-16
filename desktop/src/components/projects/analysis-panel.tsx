@@ -17,10 +17,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
 import type { RunPreview } from "@/lib/ai/preview";
+import { resolveChapterInput } from "@/lib/continuation-view";
 import {
   Select,
   SelectContent,
@@ -47,7 +47,15 @@ import { StageRail, type Stage } from "@/components/projects/stage-rail";
 import { RunStatusPanel } from "@/components/projects/run-status";
 import { useAnalysisRun } from "@/components/projects/use-analysis-run";
 
-type ChapterOption = { id: string; index: number; title: string; charCount: number };
+type ChapterOption = {
+  id: string;
+  index: number;
+  normalizedIndex?: number;
+  volumeTitle?: string | null;
+  title: string;
+  rawTitle?: string;
+  charCount: number;
+};
 
 const PROPOSAL_KIND_LABEL: Record<ProposalKind, string> = {
   add: "新增",
@@ -109,14 +117,8 @@ export function AnalysisPanel({
     () => initialStage ?? tasks[0]?.type ?? "chapter-extract",
   );
   const [mode, setMode] = useState<"all" | "range">("all");
-  const [selected, setSelected] = useState<Set<string>>(
-    () => new Set(chapters.map((c) => c.id)),
-  );
-  const [rangeStart, setRangeStart] = useState("1");
-  const [rangeEnd, setRangeEnd] = useState(() => String(chapters.length || 1));
-  const [chapterFilter, setChapterFilter] = useState("");
-  const [onlySelected, setOnlySelected] = useState(false);
-  const [visibleLimit, setVisibleLimit] = useState(80);
+  const [rangeStartInput, setRangeStartInput] = useState("1");
+  const [rangeEndInput, setRangeEndInput] = useState(() => String(chapters.length || 1));
   const [targetQuery, setTargetQuery] = useState("");
   const [targetPreview, setTargetPreview] = useState<RunPreview | null>(null);
   const [previewingTarget, setPreviewingTarget] = useState(false);
@@ -206,66 +208,61 @@ export function AnalysisPanel({
       ? { busy, onCancel: () => void cancel(), onResume: () => void resume() }
       : null;
 
-  const selectedChapters = useMemo(
-    () => chapters.filter((c) => selected.has(c.id)),
-    [chapters, selected],
+  const normalizedChapters = useMemo(
+    () =>
+      chapters.map((c) => ({
+        ...c,
+        normalizedIndex: c.normalizedIndex ?? c.index,
+        rawTitle: c.rawTitle ?? c.title,
+      })),
+    [chapters],
   );
-  const selectedChars = selectedChapters.reduce((sum, c) => sum + c.charCount, 0);
 
-  const filteredChapters = useMemo(() => {
-    const q = chapterFilter.trim().toLowerCase();
-    return chapters.filter((c) => {
-      if (onlySelected && !selected.has(c.id)) return false;
-      if (!q) return true;
-      return (
-        String(c.index).includes(q) ||
-        c.title.toLowerCase().includes(q)
-      );
-    });
-  }, [chapters, chapterFilter, onlySelected, selected]);
+  const startResolved = useMemo(
+    () => resolveChapterInput(normalizedChapters, rangeStartInput),
+    [normalizedChapters, rangeStartInput],
+  );
+  const endResolved = useMemo(
+    () => resolveChapterInput(normalizedChapters, rangeEndInput),
+    [normalizedChapters, rangeEndInput],
+  );
 
-  function applyRange(replace: boolean) {
-    const total = chapters.length;
-    if (total === 0) return;
-    const start = Number(rangeStart.trim());
-    const end = Number(rangeEnd.trim());
+  const rangeError = useMemo(() => {
+    if (chapters.length === 0) return "项目尚无章节。";
+    if (startResolved.error) return `起始章节：${startResolved.error}`;
+    if (endResolved.error) return `结束章节：${endResolved.error}`;
     if (
-      !Number.isInteger(start) ||
-      !Number.isInteger(end) ||
-      start < 1 ||
-      end > total ||
-      start > end
+      startResolved.ordinal !== null &&
+      endResolved.ordinal !== null &&
+      startResolved.ordinal > endResolved.ordinal
     ) {
-      notify.error(`请输入有效的全书顺序号区间（1–${total}，且起始不大于结束）。`);
-      return;
+      return `起始章节（第 ${startResolved.ordinal} 章）不能晚于结束章节（第 ${endResolved.ordinal} 章）。`;
     }
-    setSelected((prev) => {
-      const next = replace ? new Set<string>() : new Set(prev);
-      for (let i = start - 1; i < end; i++) {
-        next.add(chapters[i].id);
-      }
-      return next;
-    });
-    notify.success(
-      `${replace ? "已仅选" : "已追加选中"}全书第 ${start}–${end} 章（共 ${end - start + 1} 章）`,
-    );
-  }
+    return null;
+  }, [chapters.length, startResolved, endResolved]);
 
-  function toggleChapter(id: string) {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }
+  const selectedChapters = useMemo(() => {
+    if (
+      rangeError ||
+      startResolved.ordinal === null ||
+      endResolved.ordinal === null
+    ) {
+      return [];
+    }
+    return chapters.slice(startResolved.ordinal - 1, endResolved.ordinal);
+  }, [chapters, rangeError, startResolved.ordinal, endResolved.ordinal]);
 
-  /** 逐章任务才带章节范围；范围理解必须显式传入选中章节。 */
+  const selectedChars = useMemo(
+    () => selectedChapters.reduce((sum, c) => sum + c.charCount, 0),
+    [selectedChapters],
+  );
+
+  /** 逐章任务才带章节范围；范围理解必须显式传入选中区间。 */
   function scopeIds(): string[] | undefined {
     if (!isChapterScope) return undefined;
-    if (isRangeTask) return chapters.filter((c) => selected.has(c.id)).map((c) => c.id);
+    if (isRangeTask) return selectedChapters.map((c) => c.id);
     if (mode === "all") return undefined;
-    return chapters.filter((c) => selected.has(c.id)).map((c) => c.id);
+    return selectedChapters.map((c) => c.id);
   }
 
   async function previewTargeted() {
@@ -307,8 +304,8 @@ export function AnalysisPanel({
       return;
     }
     const ids = scopeIds();
-    if ((isRangeTask || (isChapterScope && mode === "range")) && (!ids || ids.length === 0)) {
-      notify.error("请选择至少一个章节。");
+    if ((isRangeTask || (isChapterScope && mode === "range")) && (rangeError || !ids || ids.length === 0)) {
+      notify.error(rangeError ?? "请选择有效的起止章节范围。");
       return;
     }
     await startRun({ taskType, profileId, chapterIds: ids });
@@ -444,139 +441,127 @@ export function AnalysisPanel({
           )}
 
           {isChapterScope && (isRangeTask || mode === "range") && (
-            <div className="space-y-2.5 rounded-lg border bg-muted/20 p-3">
+            <div className="space-y-3 rounded-lg border bg-muted/20 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-sm font-medium">
-                  选择章节（已选 {selectedChapters.length} / {chapters.length} 章，约 {selectedChars.toLocaleString()} 字）
+                  章节范围（共 {chapters.length} 章）
                 </span>
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  {!rangeError && startResolved.ordinal !== null && endResolved.ordinal !== null && (
+                    <span>
+                      已选全书第 {startResolved.ordinal}–{endResolved.ordinal} 章 · 共{" "}
+                      {selectedChapters.length} 章 · 约 {selectedChars.toLocaleString()} 字
+                    </span>
+                  )}
                   <Button
                     type="button"
-                    variant={onlySelected ? "secondary" : "ghost"}
+                    variant="ghost"
                     size="sm"
                     onClick={() => {
-                      setOnlySelected((v) => !v);
-                      setVisibleLimit(80);
+                      setRangeStartInput("1");
+                      setRangeEndInput(String(chapters.length || 1));
                     }}
                   >
-                    仅看已选
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setSelected(new Set(chapters.map((c) => c.id)))}
-                  >
-                    全选
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setSelected(new Set())}
-                  >
-                    清空
+                    全书
                   </Button>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs text-muted-foreground">按全书序号快选：第</span>
-                <Input
-                  aria-label="起始全书序号"
-                  type="number"
-                  min={1}
-                  max={chapters.length}
-                  value={rangeStart}
-                  onChange={(e) => setRangeStart(e.target.value)}
-                  className="h-8 w-20"
-                />
-                <span className="text-xs text-muted-foreground">至</span>
-                <Input
-                  aria-label="结束全书序号"
-                  type="number"
-                  min={1}
-                  max={chapters.length}
-                  value={rangeEnd}
-                  onChange={(e) => setRangeEnd(e.target.value)}
-                  className="h-8 w-20"
-                />
-                <span className="text-xs text-muted-foreground">章</span>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => applyRange(true)}
-                >
-                  仅选该区间
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => applyRange(false)}
-                >
-                  追加该区间
-                </Button>
-                <Input
-                  aria-label="筛选章名或序号"
-                  type="text"
-                  value={chapterFilter}
-                  onChange={(e) => {
-                    setChapterFilter(e.target.value);
-                    setVisibleLimit(80);
-                  }}
-                  placeholder="搜序号或章名（如：细雨）"
-                  className="h-8 min-w-[160px] flex-1"
-                />
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="min-w-0 space-y-1.5">
+                  <Label htmlFor="an-range-start">起始章节（全书序号或章名）</Label>
+                  <Input
+                    id="an-range-start"
+                    type="text"
+                    value={rangeStartInput}
+                    disabled={runActive || busy}
+                    onChange={(e) => setRangeStartInput(e.target.value)}
+                    placeholder={`1–${chapters.length} 或输入卷名/章名`}
+                  />
+                  {startResolved.chapter && startResolved.ordinal !== null ? (
+                    <p
+                      className="truncate text-xs text-muted-foreground"
+                      title={startResolved.chapter.rawTitle}
+                    >
+                      全书第 {startResolved.ordinal} 章 ·{" "}
+                      {startResolved.chapter.volumeTitle ? `${startResolved.chapter.volumeTitle} · ` : ""}
+                      <span className="font-medium text-foreground">
+                        {startResolved.chapter.rawTitle}
+                      </span>
+                    </p>
+                  ) : (
+                    <p role="alert" className="text-xs text-destructive">
+                      {startResolved.error}
+                    </p>
+                  )}
+                  {startResolved.matches.length > 1 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {startResolved.matches.map((item) => (
+                        <button
+                          key={item.chapter.id}
+                          type="button"
+                          onClick={() => setRangeStartInput(String(item.ordinal))}
+                          className="max-w-full truncate rounded border bg-background px-1.5 py-0.5 text-xs hover:bg-muted"
+                        >
+                          #{item.ordinal}{" "}
+                          {item.chapter.volumeTitle ? `${item.chapter.volumeTitle}·` : ""}
+                          {item.chapter.rawTitle}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="min-w-0 space-y-1.5">
+                  <Label htmlFor="an-range-end">结束章节（全书序号或章名）</Label>
+                  <Input
+                    id="an-range-end"
+                    type="text"
+                    value={rangeEndInput}
+                    disabled={runActive || busy}
+                    onChange={(e) => setRangeEndInput(e.target.value)}
+                    placeholder={`1–${chapters.length} 或输入卷名/章名`}
+                  />
+                  {endResolved.chapter && endResolved.ordinal !== null ? (
+                    <p
+                      className="truncate text-xs text-muted-foreground"
+                      title={endResolved.chapter.rawTitle}
+                    >
+                      全书第 {endResolved.ordinal} 章 ·{" "}
+                      {endResolved.chapter.volumeTitle ? `${endResolved.chapter.volumeTitle} · ` : ""}
+                      <span className="font-medium text-foreground">
+                        {endResolved.chapter.rawTitle}
+                      </span>
+                    </p>
+                  ) : (
+                    <p role="alert" className="text-xs text-destructive">
+                      {endResolved.error}
+                    </p>
+                  )}
+                  {endResolved.matches.length > 1 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {endResolved.matches.map((item) => (
+                        <button
+                          key={item.chapter.id}
+                          type="button"
+                          onClick={() => setRangeEndInput(String(item.ordinal))}
+                          className="max-w-full truncate rounded border bg-background px-1.5 py-0.5 text-xs hover:bg-muted"
+                        >
+                          #{item.ordinal}{" "}
+                          {item.chapter.volumeTitle ? `${item.chapter.volumeTitle}·` : ""}
+                          {item.chapter.rawTitle}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
 
-              <ScrollArea className="h-56 rounded-md border bg-background">
-                {filteredChapters.length === 0 ? (
-                  <p className="p-6 text-center text-xs text-muted-foreground">
-                    没有匹配的章节。
-                  </p>
-                ) : (
-                  <>
-                    <ul className="divide-y">
-                      {filteredChapters.slice(0, visibleLimit).map((c) => (
-                        <li key={c.id} className="flex items-center gap-3 px-3 py-2">
-                          <input
-                            type="checkbox"
-                            id={`ch-${c.id}`}
-                            checked={selected.has(c.id)}
-                            onChange={() => toggleChapter(c.id)}
-                            className="size-4 shrink-0 cursor-pointer accent-primary"
-                          />
-                          <label
-                            htmlFor={`ch-${c.id}`}
-                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-sm"
-                          >
-                            <span className="truncate">
-                              全书第 {c.index} 章 · {c.title}
-                            </span>
-                            <span className="shrink-0 text-xs text-muted-foreground">
-                              {c.charCount} 字
-                            </span>
-                          </label>
-                        </li>
-                      ))}
-                    </ul>
-                    {filteredChapters.length > visibleLimit && (
-                      <div className="border-t p-2 text-center">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setVisibleLimit((n) => n + 100)}
-                        >
-                          显示更多（剩余 {filteredChapters.length - visibleLimit} 章，建议使用上方区间快选或搜索）
-                        </Button>
-                      </div>
-                    )}
-                  </>
-                )}
-              </ScrollArea>
+              {rangeError && (
+                <p role="alert" className="text-xs text-destructive">
+                  {rangeError}
+                </p>
+              )}
             </div>
           )}
 
