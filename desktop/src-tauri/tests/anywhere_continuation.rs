@@ -432,11 +432,11 @@ fn scoped_context_enforces_fact_boundary_version_rollback_and_plan_isolation() {
     assert!(ctx.is_middle_start);
     assert_eq!(ctx.before_chapter_count, 2);
 
-    // 拆分事实段与参考段验证边界
+    // 拆分事实段与起点后主线/参考段验证边界
     let (facts_part, ref_part) = ctx
         .text
-        .split_once("【起点之后的原著（仅供参考")
-        .expect("should contain reference section");
+        .split_once("【起点之后的原著")
+        .expect("should contain post-start section");
 
     assert!(facts_part.contains("改道江南，不赴京城封侯"));
     // D7：跨起点原著记忆应沿版本链回溯到 v1 进入事实段，而不是把 v2 放进事实段
@@ -1028,6 +1028,8 @@ fn targeted_understanding_retrieves_budgeted_chapters_and_feeds_scoped_facts() {
         start_chapter_number: Some(3),
         requirement: "追查玄铁令".into(),
         plan_id: None,
+        branch_mode: "free".into(),
+        ref_range: None,
     };
     let ctx_after =
         context::build_scoped(&f.db, &project, 1, "玄铁令", &scope_after).unwrap();
@@ -1043,6 +1045,8 @@ fn targeted_understanding_retrieves_budgeted_chapters_and_feeds_scoped_facts() {
         start_chapter_number: Some(1),
         requirement: "追查玄铁令".into(),
         plan_id: None,
+        branch_mode: "free".into(),
+        ref_range: None,
     };
     let ctx_before =
         context::build_scoped(&f.db, &project, 1, "玄铁令", &scope_before).unwrap();
@@ -1203,4 +1207,253 @@ fn on_demand_understanding_defaults_off_and_respects_budget_and_ledger() {
         .unwrap();
     assert_eq!(usage["project"]["requests"], 2);
     assert_eq!(usage["project"]["total"], 300);
+}
+
+#[test]
+fn follow_mainline_mode_sequential_window_and_same_branch_append_outline() {
+    let mut f = Fixture::new();
+    let (project, ch) = import_novel(
+        &mut f,
+        "故人如月测试",
+        &[
+            ("第一章 初入道门", "陈承一拜姜立淳为师，在山村习道。"),
+            ("第二章 细雨离别", "饿鬼墓历险后，陈承一在细雨中与如月分别。"),
+            ("第三章 孤村鬼市", "离别后师徒北上经过孤村鬼市，遇见古怪行商。"),
+            ("第四章 古井异声", "夜宿破庙，井底传出哭声，揭开旧年冤案。"),
+            ("第五章 南下苗疆", "师徒收到凌青来信，启程前往苗疆探查古蛊。"),
+            ("第六章 雨夜怪灯", "苗疆山村雨夜亮起无主红灯，众人合力化解执念。"),
+        ],
+    );
+
+    // 1. 保存中间起点（第2章）并验证默认分支模式为 follow_mainline
+    let saved = f
+        .request(
+            "PATCH",
+            &format!("/api/projects/{project}/creation"),
+            json!({
+                "startChapterId": ch[1],
+                "requirement": "保留原著主线事件，在间隙穿插陈承一与如月的书信与重逢",
+                "branchMode": "follow_mainline"
+            }),
+        )
+        .unwrap()["creation"]
+        .clone();
+    assert_eq!(saved["branchMode"], "follow_mainline");
+
+    let plan_id = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/plans"),
+            json!({
+                "direction": "沿主线推进并穿插如月线",
+                "summary": "承接细雨离别，先沿用孤村鬼市主线并加入书信铺垫。",
+                "select": true
+            }),
+        )
+        .unwrap()["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. 验证 follow_mainline 上下文包含按顺序节选的后续原著主线窗口（无需关键词命中）
+    let scope = CreationScope::from_plan(&f.db, &project, &plan_id).unwrap();
+    assert!(scope.is_follow_mainline());
+    let ctx = context::build_scoped(&f.db, &project, 1, "无相关词", &scope).unwrap();
+    assert!(ctx.text.contains("【起点之后的原著主线（当前对照：第 3–6 章"));
+    assert!(ctx.text.contains("孤村鬼市"));
+    assert!(ctx.text.contains("古井异声"));
+
+    // 3. 完整流程：第一篇章纲（带 sourceRelation / originalChapterRef）-> 生成草稿 -> 阻止覆盖重排 -> 追加第二篇章纲并推进对照进度
+    let body_ch1 = "夜雨落在青石阶上，陈承一跟着师父踏入孤村鬼市。".repeat(85);
+    let body_ch2 = "山风吹过苗疆吊脚楼，雨夜怪灯在雾色中忽明忽暗。".repeat(85);
+    let (base_url, prompts) = spawn_mock(vec![
+        json!({
+            "chapters": [
+                {
+                    "title": "北上孤村",
+                    "summary": "师徒经过孤村鬼市，途中陈承一惦记如月近况。",
+                    "beats": ["踏入鬼市", "收寄书信"],
+                    "relatedThreads": ["如月去向"],
+                    "sourceRelation": "adapt",
+                    "originalChapterRef": "原著第3章"
+                }
+            ],
+            "notes": "先排第一篇",
+            "conflicts": []
+        }),
+        json!({
+            "title": "北上孤村",
+            "content": body_ch1
+        }),
+        json!({
+            "chapters": [
+                {
+                    "title": "苗寨重逢",
+                    "summary": "承接凌青来信前往苗疆，与如月重逢共探怪灯。",
+                    "beats": ["抵达苗寨", "雨夜查灯"],
+                    "relatedThreads": ["如月去向"],
+                    "sourceRelation": "original",
+                    "originalChapterRef": ""
+                }
+            ],
+            "notes": "追加第二篇",
+            "conflicts": []
+        }),
+        json!({
+            "title": "苗寨重逢",
+            "content": body_ch2
+        }),
+    ]);
+
+    let profile_id = f
+        .request(
+            "POST",
+            "/api/model-profiles",
+            json!({
+                "name": "主线测试模型",
+                "provider": "ollama",
+                "baseUrl": base_url,
+                "model": "mock-mainline",
+                "apiKey": ""
+            }),
+        )
+        .unwrap()["profile"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 生成第一篇章纲（对照原著第 3–4 章）
+    let r_out1 = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType": "outline",
+                "profileId": profile_id,
+                "payload": {
+                    "planId": plan_id,
+                    "outlineMode": "manual",
+                    "outlineCount": 1,
+                    "refStartChapter": 3,
+                    "refEndChapter": 4
+                }
+            }),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(wait_run(&mut f, &r_out1)["status"], "done");
+
+    let plan_after_out1 = f
+        .request("GET", &format!("/api/projects/{project}/plans/{plan_id}"), Value::Null)
+        .unwrap()["plan"]
+        .clone();
+    assert_eq!(plan_after_out1["refEndChapterNumber"], 4);
+    assert_eq!(plan_after_out1["outline"][0]["sourceRelation"], "adapt");
+    assert_eq!(plan_after_out1["outline"][0]["originalChapterRef"], "原著第3章");
+
+    // 生成第一章草稿
+    let r_draft1 = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType": "draft",
+                "profileId": profile_id,
+                "payload": { "planId": plan_id }
+            }),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(wait_run(&mut f, &r_draft1)["status"], "done");
+
+    // 非追加模式下，已有草稿仍拒绝覆盖重排
+    let overwrite_err = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType": "outline",
+                "profileId": profile_id,
+                "payload": { "planId": plan_id, "outlineMode": "manual", "outlineCount": 1 }
+            }),
+        )
+        .unwrap_err();
+    assert!(overwrite_err.contains("追加下一篇章纲"));
+
+    // 同分支追加第二篇章纲（不传区间，自动顺延到第 5–6 章）
+    let r_out2 = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType": "outline",
+                "profileId": profile_id,
+                "payload": {
+                    "planId": plan_id,
+                    "outlineMode": "manual",
+                    "outlineCount": 1,
+                    "appendOutline": true,
+                    "arcInstruction": "第二篇安排苗疆重逢"
+                }
+            }),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(wait_run(&mut f, &r_out2)["status"], "done");
+
+    let plan_after_out2 = f
+        .request("GET", &format!("/api/projects/{project}/plans/{plan_id}"), Value::Null)
+        .unwrap()["plan"]
+        .clone();
+    assert_eq!(plan_after_out2["refEndChapterNumber"], 6);
+    assert_eq!(plan_after_out2["outline"].as_array().unwrap().len(), 2);
+    assert_eq!(plan_after_out2["outline"][0]["title"], "北上孤村");
+    assert_eq!(plan_after_out2["outline"][1]["title"], "苗寨重逢");
+    assert_eq!(plan_after_out2["outline"][1]["chapterNumber"], 4);
+    assert_eq!(plan_after_out2["outline"][1]["sourceRelation"], "original");
+
+    // 再次生成草稿：仅生成新增的第 2 章草稿，保留第 1 章草稿
+    let r_draft2 = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType": "draft",
+                "profileId": profile_id,
+                "payload": { "planId": plan_id }
+            }),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(wait_run(&mut f, &r_draft2)["status"], "done");
+
+    let drafts = f
+        .request(
+            "GET",
+            &format!("/api/projects/{project}/plans/{plan_id}/drafts"),
+            Value::Null,
+        )
+        .unwrap()["drafts"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(drafts.len(), 2);
+
+    let captured = prompts.lock().unwrap().clone();
+    assert_eq!(captured.len(), 4);
+    // 第二篇章纲提示词应包含已有章纲、追加要求，以及顺延后的第 5–6 章主线窗口
+    assert!(captured[2].contains("本分支已有章纲"));
+    assert!(captured[2].contains("第二篇安排苗疆重逢"));
+    assert!(captured[2].contains("当前对照：第 5–6 章"));
+    // 草稿提示词应包含与原著关系标注
+    assert!(captured[1].contains("与原著关系：在原著主线上局部微调（原著第3章）"));
+    assert!(captured[3].contains("与原著关系：间隙原创"));
 }

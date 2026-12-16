@@ -12,6 +12,27 @@ export type EvidenceRef = {
   excerpt?: string;
 };
 
+export type BranchMode = "follow_mainline" | "free";
+
+export type OutlineSourceRelation = "follow" | "adapt" | "original";
+
+export const BRANCH_MODE_LABEL: Record<BranchMode, string> = {
+  follow_mainline: "参照原著主线",
+  free: "自由分支",
+};
+
+export const SOURCE_RELATION_LABEL: Record<OutlineSourceRelation, string> = {
+  follow: "沿用原著",
+  adapt: "微调原著",
+  original: "间隙原创",
+};
+
+export const SOURCE_RELATION_TONE: Record<OutlineSourceRelation, Tone> = {
+  follow: "info",
+  adapt: "warning",
+  original: "success",
+};
+
 export type OutlineItem = {
   index: number;
   chapterNumber?: number;
@@ -19,6 +40,8 @@ export type OutlineItem = {
   summary: string;
   beats: string[];
   relatedThreads: string[];
+  sourceRelation?: OutlineSourceRelation;
+  originalChapterRef?: string;
 };
 
 export type PlanStatus = "draft" | "active" | "done";
@@ -31,6 +54,7 @@ export type CreationSettingsView = {
   isDefaultLastChapter: boolean;
   startChapterMissing?: boolean;
   requirement: string;
+  branchMode?: BranchMode;
   updatedAt: string | null;
 };
 
@@ -49,6 +73,8 @@ export type ContinuationPlanView = {
   startChapterNumber?: number | null;
   startChapterTitle?: string | null;
   creationRequirement?: string;
+  branchMode?: BranchMode;
+  refEndChapterNumber?: number | null;
   isBranch?: boolean;
   createdAt: string;
   updatedAt: string;
@@ -260,12 +286,24 @@ function toOutlineItem(value: unknown, fallbackIndex: number): OutlineItem | nul
   const title = typeof value.title === "string" ? value.title : "";
   if (!title.trim()) return null;
   const rawIndex = value.index;
+  const sourceRelation =
+    value.sourceRelation === "follow" ||
+    value.sourceRelation === "adapt" ||
+    value.sourceRelation === "original"
+      ? value.sourceRelation
+      : undefined;
+  const originalChapterRef =
+    typeof value.originalChapterRef === "string" && value.originalChapterRef.trim()
+      ? value.originalChapterRef.trim()
+      : undefined;
   return {
     index: typeof rawIndex === "number" && Number.isFinite(rawIndex) ? rawIndex : fallbackIndex,
     title,
     summary: typeof value.summary === "string" ? value.summary : "",
     beats: toStringArray(value.beats),
     relatedThreads: toStringArray(value.relatedThreads),
+    ...(sourceRelation ? { sourceRelation } : {}),
+    ...(originalChapterRef ? { originalChapterRef } : {}),
   };
 }
 

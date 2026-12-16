@@ -266,10 +266,13 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                 .chars()
                 .take(10000)
                 .collect::<String>();
+            let branch_mode = crate::continuation::normalize_branch_mode(
+                creation["branchMode"].as_str(),
+            );
             execute(
                 &tx,
-                "INSERT INTO NativeCreationSettings(projectId,startChapterId,requirement,updatedAt) VALUES(?,?,?,?)",
-                &[json!(project_id), start_id, json!(req), json!(now())],
+                "INSERT INTO NativeCreationSettings(projectId,startChapterId,requirement,branchMode,updatedAt) VALUES(?,?,?,?,?)",
+                &[json!(project_id), start_id, json!(req), json!(branch_mode), json!(now())],
             )?;
         }
         for row in array(input, "continuationPlans") {
@@ -286,6 +289,15 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                 .chars()
                 .take(10000)
                 .collect::<String>();
+            let branch_mode = crate::continuation::normalize_branch_mode(
+                row["branchMode"].as_str(),
+            );
+            let ref_end_chapter = row
+                .get("refEndChapterNumber")
+                .and_then(Value::as_i64)
+                .filter(|n| *n > 0)
+                .map(|n| json!(n))
+                .unwrap_or(Value::Null);
             let new_id = insert(
                 &tx,
                 "ContinuationPlan",
@@ -306,6 +318,8 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                     ("startChapterId", start_chapter_id),
                     ("startChapterNumber", start_chapter_number),
                     ("creationRequirement", json!(creation_req)),
+                    ("branchMode", json!(branch_mode)),
+                    ("refEndChapterNumber", ref_end_chapter),
                 ],
             )?;
             if let Some(first) = row["firstChapterNumber"].as_i64().filter(|n| *n > 0) {

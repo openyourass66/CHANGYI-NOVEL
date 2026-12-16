@@ -509,7 +509,7 @@ fn export_project(db: &Connection, project_id: &str, path: &str) -> Result<Value
     let mut out = json!({"app":"novel-continuation","exportVersion":2,"backupScope":{"kind":"project","excludes":["works","workflows","globalSettings","modelProfiles","readerPreferences"],"fullBackup":"关闭应用后复制整个工作区，包括隐藏的 .changyi-storage.json；阅读进度与样式需保留当前设备数据。"},"exportedAt":chrono::Utc::now().to_rfc3339(),"project":p});
     if let Some(creation) = query(
         db,
-        "SELECT startChapterId,requirement,updatedAt FROM NativeCreationSettings WHERE projectId=?",
+        "SELECT startChapterId,requirement,branchMode,updatedAt FROM NativeCreationSettings WHERE projectId=?",
         &[json!(project_id)],
     )?
     .into_iter()

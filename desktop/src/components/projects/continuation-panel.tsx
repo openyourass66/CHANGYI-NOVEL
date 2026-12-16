@@ -41,17 +41,22 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  BRANCH_MODE_LABEL,
   PLAN_STATUS_LABEL,
   PLAN_STATUS_TONE,
+  SOURCE_RELATION_LABEL,
+  SOURCE_RELATION_TONE,
   formatPlanStartLabel,
   resolveChapterInput,
   summarizeRequirement,
 } from "@/lib/continuation-view";
 import type {
+  BranchMode,
   ContinuationPlanView,
   CreationSettingsView,
   DraftChapterView,
   OutlineItem,
+  OutlineSourceRelation,
   AutomaticContinuationProgress,
 } from "@/lib/continuation-view";
 import type { ChapterSummary } from "@/lib/chapters-view";
@@ -114,10 +119,14 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
   const [requirement, setRequirement] = useState(
     () => initialCreation?.requirement ?? "",
   );
+  const [branchMode, setBranchMode] = useState<BranchMode>(
+    () => initialCreation?.branchMode ?? "follow_mainline",
+  );
   const [savingCreation, setSavingCreation] = useState(false);
   const [savedCreation, setSavedCreation] = useState({
     startChapterId: initialChapter?.id ?? lastChapterId,
     requirement: initialCreation?.requirement ?? "",
+    branchMode: (initialCreation?.branchMode ?? "follow_mainline") as BranchMode,
   });
 
   const {
@@ -133,7 +142,8 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
   const effectiveStartId = matchedChapter?.id ?? "";
   const creationDirty =
     effectiveStartId !== savedCreation.startChapterId ||
-    requirement !== savedCreation.requirement;
+    requirement !== savedCreation.requirement ||
+    branchMode !== savedCreation.branchMode;
 
   async function saveCreationSettings() {
     if (!matchedChapter) {
@@ -153,6 +163,7 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
           startChapterId:
             matchedChapter.id === lastChapterId ? null : matchedChapter.id,
           requirement,
+          branchMode,
         }),
       });
       const data = (await res.json()) as { creation?: CreationSettingsView; error?: string };
@@ -160,10 +171,12 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
       const nextStart = data.creation.startChapterId ?? lastChapterId;
       const nextIdx = chapters.findIndex((c) => c.id === nextStart);
       const nextReq = data.creation.requirement ?? "";
+      const nextMode: BranchMode = data.creation.branchMode === "free" ? "free" : "follow_mainline";
       setChapterInput(nextIdx >= 0 ? String(nextIdx + 1) : String(totalChapters));
       setRequirement(nextReq);
-      setSavedCreation({ startChapterId: nextStart, requirement: nextReq });
-      notify.success("已保存创作起点与创作要求（将应用于之后新建的方向）");
+      setBranchMode(nextMode);
+      setSavedCreation({ startChapterId: nextStart, requirement: nextReq, branchMode: nextMode });
+      notify.success("已保存创作起点、分支模式与创作要求（将应用于之后新建的方向）");
     } catch (error) {
       notify.error(error instanceof Error ? error.message : "保存创作配置失败");
     } finally {
@@ -178,7 +191,9 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
           <div className="space-y-1">
             <h2 className="text-sm font-medium">创作起点与创作要求</h2>
             <p className="text-xs text-muted-foreground">
-              起点及之前的原著剧情视为已发生硬事实（不可推翻）；起点之后原著仅供参考，优先遵循创作要求与本分支新剧情。修改只影响之后新建的方向，不影响已有方向。
+              {branchMode === "follow_mainline"
+                ? "起点及之前的原著剧情为不可推翻的硬事实；起点之后将尽量参照原著主线骨架与时间线推进，允许按创作要求局部微调或在间隙穿插原创。修改只影响之后新建的方向。"
+                : "起点及之前的原著剧情为不可推翻的硬事实；起点之后原著仅供参考，可按创作要求自由改写或另起炉灶。修改只影响之后新建的方向。"}
             </p>
           </div>
           <Button
@@ -271,6 +286,34 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
             <p className="text-xs text-muted-foreground">
               多卷小说请按全书顺序（1–{totalChapters}）或直接搜卷名/章名定位。
             </p>
+            <div className="space-y-1.5 pt-2">
+              <Label>分支模式（中间起点生效）</Label>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={branchMode === "follow_mainline" ? "default" : "outline"}
+                  disabled={runActive || savingCreation}
+                  onClick={() => setBranchMode("follow_mainline")}
+                >
+                  参照原著主线
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={branchMode === "free" ? "default" : "outline"}
+                  disabled={runActive || savingCreation}
+                  onClick={() => setBranchMode("free")}
+                >
+                  自由分支
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {branchMode === "follow_mainline"
+                  ? "按原著主线骨架推进，允许局部微调与间隙原创。"
+                  : "起点后原著仅作参考，允许大幅改写或另起炉灶。"}
+              </p>
+            </div>
           </div>
           <div className="min-w-0 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
@@ -339,6 +382,10 @@ export function ContinuationPanel({
   const [taskType, setTaskType] = useState(() => initialStage ?? tasks[0]?.type ?? "direction");
   const [outlineCount, setOutlineCount] = useState(5);
   const [outlineMode, setOutlineMode] = useState<"auto" | "manual">("auto");
+  const [appendOutlineChoice, setAppendOutlineChoice] = useState(false);
+  const [arcInstruction, setArcInstruction] = useState("");
+  const [refStartInput, setRefStartInput] = useState("");
+  const [refEndInput, setRefEndInput] = useState("");
   const [taskRuns, setTaskRuns] = useState(initialTaskRuns);
 
   const [plans, setPlans] = useState(initialPlans);
@@ -506,16 +553,80 @@ export function ContinuationPanel({
       ? { busy, onCancel: () => void cancel(), onResume: () => void resume() }
       : null;
 
+  const effectiveAppendOutline = Boolean(
+    showOutlineCount &&
+      targetPlan &&
+      (targetPlan.draftCount > 0 || (targetPlan.outline.length > 0 && appendOutlineChoice)),
+  );
+  const isFollowMainlinePlan = Boolean(
+    targetPlan?.isBranch && (targetPlan.branchMode ?? "follow_mainline") === "follow_mainline",
+  );
+  const autoRefRange = useMemo(() => {
+    if (!targetPlan || !isFollowMainlinePlan || chapters.length === 0) return null;
+    const startOrd = targetPlan.startChapterId
+      ? chapters.findIndex((c) => c.id === targetPlan.startChapterId) + 1
+      : targetPlan.startChapterNumber ?? 0;
+    if (startOrd <= 0 || startOrd >= chapters.length) return null;
+    const minAfter = startOrd + 1;
+    const base =
+      effectiveAppendOutline && targetPlan.refEndChapterNumber
+        ? targetPlan.refEndChapterNumber + 1
+        : minAfter;
+    const s = Math.min(Math.max(base, minAfter), chapters.length);
+    const e = Math.min(s + 14, chapters.length);
+    return { start: s, end: e, minAfter, maxAfter: chapters.length };
+  }, [chapters, effectiveAppendOutline, isFollowMainlinePlan, targetPlan]);
+
   async function start() {
     if (needsPlan && !targetPlan) {
       notify.error("请先添加或生成一个续写方向。");
+      return;
+    }
+    const parsedRefStart = refStartInput.trim() ? Number(refStartInput.trim()) : undefined;
+    const parsedRefEnd = refEndInput.trim() ? Number(refEndInput.trim()) : undefined;
+    if (
+      showOutlineCount &&
+      isFollowMainlinePlan &&
+      ((parsedRefStart !== undefined && (!Number.isInteger(parsedRefStart) || parsedRefStart < 1)) ||
+        (parsedRefEnd !== undefined && (!Number.isInteger(parsedRefEnd) || parsedRefEnd < 1)))
+    ) {
+      notify.error("对照原著起止章必须为正整数。");
+      return;
+    }
+    if (
+      showOutlineCount &&
+      isFollowMainlinePlan &&
+      parsedRefStart !== undefined &&
+      parsedRefEnd !== undefined &&
+      parsedRefEnd < parsedRefStart
+    ) {
+      notify.error("对照原著结束章不能小于起始章。");
       return;
     }
     await startRun({
       taskType,
       profileId,
       payload: needsPlan
-        ? { planId: targetPlan!.id, ...(showOutlineCount ? outlineMode === "auto" ? { outlineMode: "auto" } : { outlineCount, outlineMode: "manual" } : {}) }
+        ? {
+            planId: targetPlan!.id,
+            ...(showOutlineCount
+              ? {
+                  ...(outlineMode === "auto"
+                    ? { outlineMode: "auto" as const }
+                    : { outlineCount, outlineMode: "manual" as const }),
+                  ...(effectiveAppendOutline ? { appendOutline: true } : {}),
+                  ...(effectiveAppendOutline && arcInstruction.trim()
+                    ? { arcInstruction: arcInstruction.trim() }
+                    : {}),
+                  ...(isFollowMainlinePlan && parsedRefStart
+                    ? { refStartChapter: parsedRefStart }
+                    : {}),
+                  ...(isFollowMainlinePlan && parsedRefEnd
+                    ? { refEndChapter: parsedRefEnd }
+                    : {}),
+                }
+              : {}),
+          }
         : undefined,
     });
   }
@@ -641,9 +752,9 @@ export function ContinuationPanel({
   }
 
   const blocked =
-    showOutlineCount && targetPlan && targetPlan.draftCount > 0
-      ? `当前方向已有 ${targetPlan.draftCount} 章草稿。为避免旧草稿错配新章纲，请先导出需要保留的草稿并删除该方向的现有草稿。`
-      : needsPlan && !hasMemory && chapters.length === 0 ? REQUIREMENT_HINT.memory : activeStage?.hint ?? null;
+    needsPlan && !hasMemory && chapters.length === 0
+      ? REQUIREMENT_HINT.memory
+      : activeStage?.hint ?? null;
 
   return (
     <div className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 lg:px-6">
@@ -740,18 +851,42 @@ export function ContinuationPanel({
                   <p className="text-xs text-muted-foreground">
                     {showOutlineCount
                       ? targetPlan?.draftCount
-                        ? "该方向已有草稿，需先导出并删除现有草稿，才能重新生成章纲。"
-                        : `章纲会覆盖写入该方向，并把它的版本号 +1${
-                            targetPlan && targetPlan.outline.length > 0
-                              ? `（当前已有 ${targetPlan.outline.length} 章，将被覆盖）`
-                              : ""
-                          }`
+                        ? `该方向已有 ${targetPlan.draftCount} 章草稿，将自动采用「追加下一篇章纲」模式，保留已有章纲与草稿并向后继续排章。`
+                        : effectiveAppendOutline
+                          ? `将保留已有 ${targetPlan?.outline.length ?? 0} 章章纲，并在其后追加新一篇章纲。`
+                          : `章纲会覆盖写入该方向，并把它的版本号 +1${
+                              targetPlan && targetPlan.outline.length > 0
+                                ? `（当前已有 ${targetPlan.outline.length} 章，将被覆盖）`
+                                : ""
+                            }`
                       : isContinuityTask
                         ? "逐章核对这个方向的草稿，产出「待核对」的问题；重新检查会替换上一次的结果。"
                         : isDraftMemoryTask
                           ? "逐章对照记忆，提取草稿带来的新事件、人物变化与悬念进展，产出待确认的记忆提案。"
                           : "只生成还没有草稿的章；已有草稿的章请到下方草稿列表里单独重新生成。"}
                   </p>
+                  {showOutlineCount && targetPlan && targetPlan.outline.length > 0 && targetPlan.draftCount === 0 && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={!appendOutlineChoice ? "default" : "outline"}
+                        disabled={runActive}
+                        onClick={() => setAppendOutlineChoice(false)}
+                      >
+                        覆盖重排
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={appendOutlineChoice ? "default" : "outline"}
+                        disabled={runActive}
+                        onClick={() => setAppendOutlineChoice(true)}
+                      >
+                        追加下一篇
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -779,6 +914,66 @@ export function ContinuationPanel({
             </div>
           )}
 
+          {showOutlineCount && (isFollowMainlinePlan || effectiveAppendOutline) && (
+            <div className="grid gap-4 rounded-lg border bg-muted/20 p-3.5 md:grid-cols-2">
+              {isFollowMainlinePlan && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label>对照原著区间（全书序号，可选）</Label>
+                    {targetPlan?.refEndChapterNumber && (
+                      <span className="text-xs text-muted-foreground">
+                        上次已对照至第 {targetPlan.refEndChapterNumber} 章
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      aria-label="对照原著起始章"
+                      type="number"
+                      min={autoRefRange?.minAfter ?? 1}
+                      max={autoRefRange?.maxAfter ?? chapters.length}
+                      value={refStartInput}
+                      disabled={runActive}
+                      onChange={(e) => setRefStartInput(e.target.value)}
+                      placeholder={autoRefRange ? String(autoRefRange.start) : "起始章"}
+                      className="min-w-0 flex-1"
+                    />
+                    <span className="text-xs text-muted-foreground">至</span>
+                    <Input
+                      aria-label="对照原著结束章"
+                      type="number"
+                      min={autoRefRange?.minAfter ?? 1}
+                      max={autoRefRange?.maxAfter ?? chapters.length}
+                      value={refEndInput}
+                      disabled={runActive}
+                      onChange={(e) => setRefEndInput(e.target.value)}
+                      placeholder={autoRefRange ? String(autoRefRange.end) : "结束章"}
+                      className="min-w-0 flex-1"
+                    />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {autoRefRange
+                      ? `留空则自动按顺序对照原著第 ${autoRefRange.start}–${autoRefRange.end} 章主线。`
+                      : "指定本阶段主要参照的原著章节区间。"}
+                  </p>
+                </div>
+              )}
+              {effectiveAppendOutline && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="cn-arc-instruction">本篇追加要求（可选）</Label>
+                  <Textarea
+                    id="cn-arc-instruction"
+                    rows={2}
+                    value={arcInstruction}
+                    disabled={runActive}
+                    onChange={(e) => setArcInstruction(e.target.value)}
+                    placeholder="填写下一篇的阶段目标（例如：第二篇《少年旧梦》，承接重逢后回到原著下一卷主线并穿插通信过渡）。"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
           {blocked && (
             <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/5 p-3 text-sm text-warning">
               <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />
@@ -793,8 +988,7 @@ export function ContinuationPanel({
                 busy ||
                 runActive ||
                 profiles.length === 0 ||
-                (showOutlineCount && outlineMode === "manual" && (!Number.isInteger(outlineCount) || outlineCount < 1 || outlineCount > 30)) ||
-                (showOutlineCount && Boolean(targetPlan?.draftCount))
+                (showOutlineCount && outlineMode === "manual" && (!Number.isInteger(outlineCount) || outlineCount < 1 || outlineCount > 30))
               }
             >
               {busy ? (
@@ -802,7 +996,11 @@ export function ContinuationPanel({
               ) : (
                 <Play className="size-4" />
               )}
-              {taskType === "direction" ? "AI 生成候选方向" : `开始${activeTask?.label ?? "续写任务"}`}
+              {taskType === "direction"
+                ? "AI 生成候选方向"
+                : effectiveAppendOutline
+                  ? "追加下一篇章纲"
+                  : `开始${activeTask?.label ?? "续写任务"}`}
             </Button>
           </div>
         </CardContent>
@@ -875,6 +1073,19 @@ export function ContinuationPanel({
                         >
                           {formatPlanStartLabel(plan)}
                         </Badge>
+                        {plan.isBranch && (
+                          <Badge
+                            variant="outline"
+                            className={toneClass((plan.branchMode ?? "follow_mainline") === "follow_mainline" ? "success" : "muted")}
+                          >
+                            {BRANCH_MODE_LABEL[plan.branchMode ?? "follow_mainline"]}
+                          </Badge>
+                        )}
+                        {plan.isBranch && plan.refEndChapterNumber && (
+                          <Badge variant="secondary" className="text-xs">
+                            已对照原著至第 {plan.refEndChapterNumber} 章
+                          </Badge>
+                        )}
                       </div>
 
                       <p className="font-medium">{plan.direction}</p>
@@ -943,7 +1154,12 @@ export function ContinuationPanel({
         <h2 className="font-medium">所选方向的章纲</h2>
         {targetPlan?.isBranch && targetPlan.startChapterNumber && (
           <p className="rounded-md border border-primary/25 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
-            当前为从第 {targetPlan.startChapterNumber} 章起步的创作分支，新章从第 {targetPlan.firstChapterNumber ?? targetPlan.startChapterNumber + 1} 章起编号（与原著后续章节编号重合属于独立分支的正常显示）。
+            当前为从第 {targetPlan.startChapterNumber} 章起步的创作分支（
+            {BRANCH_MODE_LABEL[targetPlan.branchMode ?? "follow_mainline"]}
+            {targetPlan.refEndChapterNumber
+              ? ` · 已对照原著至第 ${targetPlan.refEndChapterNumber} 章`
+              : ""}
+            ），新章从第 {targetPlan.firstChapterNumber ?? targetPlan.startChapterNumber + 1} 章起编号（与原著后续章节编号重合属于独立分支的正常显示）。
           </p>
         )}
         {targetPlan ? (() => {
@@ -984,6 +1200,41 @@ export function ContinuationPanel({
                         <X className="size-4" />
                       </Button>
                     </div>
+                    {plan.isBranch && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Select
+                          value={item.sourceRelation ?? "none"}
+                          onValueChange={(v) =>
+                            updateItem(i, {
+                              sourceRelation:
+                                v === "none" ? undefined : (v as OutlineSourceRelation),
+                            })
+                          }
+                        >
+                          <SelectTrigger
+                            aria-label={`第 ${(plan.firstChapterNumber ?? 1) + i} 章与原著关系`}
+                            className="w-36"
+                          >
+                            <SelectValue placeholder="与原著关系" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="none">未标注</SelectItem>
+                            <SelectItem value="follow">沿用原著</SelectItem>
+                            <SelectItem value="adapt">微调原著</SelectItem>
+                            <SelectItem value="original">间隙原创</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <Input
+                          value={item.originalChapterRef ?? ""}
+                          onChange={(e) =>
+                            updateItem(i, { originalChapterRef: e.target.value })
+                          }
+                          placeholder="对照原著章号（如 原著第144章，原创可留空）"
+                          aria-label={`第 ${(plan.firstChapterNumber ?? 1) + i} 章对照原著`}
+                          className="min-w-0 flex-1"
+                        />
+                      </div>
+                    )}
                     <Textarea
                       value={item.summary}
                       onChange={(e) => updateItem(i, { summary: e.target.value })}
@@ -1045,9 +1296,25 @@ export function ContinuationPanel({
               <ol className="space-y-2">
                 {plan.outline.map((item) => (
                   <li key={item.index} className="rounded-md border bg-card p-3">
-                    <p className="text-sm font-medium">
-                      第 {item.chapterNumber ?? item.index} 章 · {item.title}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-sm font-medium">
+                        第 {item.chapterNumber ?? item.index} 章 · {item.title}
+                      </p>
+                      {item.sourceRelation && (
+                        <Badge
+                          variant="outline"
+                          className={toneClass(SOURCE_RELATION_TONE[item.sourceRelation])}
+                        >
+                          {SOURCE_RELATION_LABEL[item.sourceRelation]}
+                          {item.originalChapterRef ? ` · ${item.originalChapterRef}` : ""}
+                        </Badge>
+                      )}
+                      {!item.sourceRelation && item.originalChapterRef && (
+                        <Badge variant="outline" className="text-xs font-normal">
+                          {item.originalChapterRef}
+                        </Badge>
+                      )}
+                    </div>
                     {item.summary && (
                       <p className="mt-1 text-sm whitespace-pre-wrap text-muted-foreground">
                         {item.summary}

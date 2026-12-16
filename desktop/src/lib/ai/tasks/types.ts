@@ -20,6 +20,13 @@ export type RunPayload = {
   /** 章纲规划的目标章节数（缺省由任务决定）。 */
   outlineCount?: number;
   outlineMode?: "auto" | "manual";
+  /** 在已有章纲/草稿基础上向后追加下一篇章纲。 */
+  appendOutline?: boolean;
+  /** 追加下一篇章纲时的本篇补充要求。 */
+  arcInstruction?: string;
+  /** 参照原著主线时的对照原著起止章（全书 1-based 序号）。 */
+  refStartChapter?: number;
+  refEndChapter?: number;
   /** 针对性理解的检索目标（人物、事件或创作要求）。 */
   query?: string;
 };

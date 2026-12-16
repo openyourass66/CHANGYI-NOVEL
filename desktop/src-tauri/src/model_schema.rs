@@ -193,6 +193,13 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
                 text(row, "summary", 1, 1200, true)?;
                 strings(row, "beats", 20, 300)?;
                 strings(row, "relatedThreads", 20, 120)?;
+                choice(
+                    row,
+                    "sourceRelation",
+                    &["follow", "adapt", "original"],
+                    false,
+                )?;
+                text(row, "originalChapterRef", 0, 120, false)?;
             }
             text(value, "notes", 0, 1000, false)?;
             strings(value, "conflicts", 10, 1000)?;

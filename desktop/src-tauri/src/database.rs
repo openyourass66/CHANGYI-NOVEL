@@ -89,6 +89,19 @@ fn migrate_creation_scope(db: &Connection) -> Result<()> {
         "creationRequirement",
         "TEXT NOT NULL DEFAULT ''",
     )?;
+    ensure_column(
+        db,
+        "ContinuationPlan",
+        "branchMode",
+        "TEXT NOT NULL DEFAULT 'follow_mainline'",
+    )?;
+    ensure_column(db, "ContinuationPlan", "refEndChapterNumber", "INTEGER")?;
+    ensure_column(
+        db,
+        "NativeCreationSettings",
+        "branchMode",
+        "TEXT NOT NULL DEFAULT 'follow_mainline'",
+    )?;
     ensure_column(db, "MemoryEntry", "layer", "TEXT NOT NULL DEFAULT 'original'")?;
     ensure_column(db, "MemoryEntry", "planId", "TEXT")?;
     ensure_column(

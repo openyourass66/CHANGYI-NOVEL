@@ -552,14 +552,16 @@ fn task_units(
         }
         if task == "outline" {
             let plan_id = resolve_plan_id(db, project_id, &body["payload"])?;
-            if !query(
-                db,
-                "SELECT id FROM DraftChapter WHERE planId=? LIMIT 1",
-                &[json!(plan_id)],
-            )?
-            .is_empty()
+            let append_mode = body["payload"]["appendOutline"] == true;
+            if !append_mode
+                && !query(
+                    db,
+                    "SELECT id FROM DraftChapter WHERE planId=? LIMIT 1",
+                    &[json!(plan_id)],
+                )?
+                .is_empty()
             {
-                return Err("这个方向已有草稿，不能直接重生成章纲。请先导出需要保留的草稿，再删除该方向的草稿后重试。".into());
+                return Err("这个方向已有草稿，不能直接重生成章纲。请改用「追加下一篇章纲」，或先导出并删除现有草稿后重试。".into());
             }
         }
         let (unit_id, label) = match task {
@@ -2255,6 +2257,8 @@ fn run_direction(
         start_chapter_number: snap.start_chapter_number,
         requirement: snap.requirement.clone(),
         plan_id: None,
+        branch_mode: snap.branch_mode.clone(),
+        ref_range: None,
     };
     let ctx = context::build_scoped(db, project_id, 2, &scope.requirement, &scope)?;
     if ctx.memory_count == 0 && ctx.before_chapter_count == 0 {
@@ -2274,7 +2278,9 @@ fn run_direction(
         Some(extra) => format!("{}\n\n{extra}", ctx.text),
         None => ctx.text.clone(),
     };
-    let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
+    let system = if ctx.is_middle_start && scope.is_follow_mainline() {
+        "你是一名小说策划，负责在指定创作起点之上提出可选创作方向。起点及之前的原著剧情与记忆是不可推翻的硬事实；起点之后必须尽量参照原著主线剧情、核心事件与时间线推进，仅在与创作要求冲突处做合理微调，或在合适间隙穿插原创情节，不得无故另起炉灶或推翻原著整体主线。方向之间应有显著差异；只提出方向，不写正文或章纲，不替作者拍板。"
+    } else if ctx.is_middle_start || !scope.requirement.is_empty() {
         "你是一名小说策划，负责在指定创作起点之上提出可选创作方向。起点及之前的原著剧情与记忆是已经发生的硬事实，不得推翻；若作者给出创作要求，在起点之后范围内必须优先遵循创作要求；起点之后的原著仅作参考，不再强制续写或继承，可按创作要求修改或改写。方向之间应有显著差异；只提出方向，不写正文或章纲，不替作者拍板。"
     } else {
         "你是一名小说策划，负责在既有故事之上提出可选续写方向。每个方向必须扎根于记忆与最近原文，不得凭空引入新设定。方向之间应有显著差异；只提出方向，不写正文或章纲，不替作者拍板。"
@@ -2325,9 +2331,9 @@ fn run_direction(
     let tx = db.transaction().map_err(|e| e.to_string())?;
     for (direction, summary, related) in &clean {
         let plan_id = id();
-        execute(&tx,"INSERT INTO ContinuationPlan(id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,createdAt,updatedAt) VALUES(?,?,?,?,'[]',?,'draft',1,?,?,?,?,?)",
+        execute(&tx,"INSERT INTO ContinuationPlan(id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,branchMode,createdAt,updatedAt) VALUES(?,?,?,?,'[]',?,'draft',1,?,?,?,?,?,?)",
             &[json!(plan_id),json!(project_id),json!(direction),json!(summary),json!(related),
-                json!(snap.start_chapter_id),json!(snap.start_chapter_number),json!(snap.requirement),json!(now()),json!(now())])?;
+                json!(snap.start_chapter_id),json!(snap.start_chapter_number),json!(snap.requirement),json!(snap.branch_mode),json!(now()),json!(now())])?;
         if let Some(start_num) = snap.start_chapter_number.filter(|n| *n > 0) {
             crate::chapter_titles::save_plan(&tx, &plan_id, start_num + 1)?;
         }
@@ -2350,15 +2356,24 @@ fn run_outline(
         "SELECT * FROM ContinuationPlan WHERE id=? AND projectId=?",
         &[json!(plan_id), json!(project_id)],
     )?;
-    if !query(
+    let append_mode = payload["appendOutline"] == true;
+    let has_drafts = !query(
         db,
         "SELECT id FROM DraftChapter WHERE planId=? LIMIT 1",
         &[json!(plan_id)],
     )?
-    .is_empty()
-    {
-        return Err("这个方向已有草稿，不能直接重生成章纲。".into());
+    .is_empty();
+    if !append_mode && has_drafts {
+        return Err("这个方向已有草稿，不能直接重生成章纲。请改用「追加下一篇章纲」。".into());
     }
+    let existing_outline: Vec<Value> = if append_mode {
+        serde_json::from_str::<Value>(plan["outlineJson"].as_str().unwrap_or("[]"))
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let first_number = crate::chapter_titles::plan_first(db, &plan_id)?;
     crate::chapter_titles::save_plan(db, &plan_id, first_number)?;
     let automatic = payload["outlineMode"] == "auto";
@@ -2373,10 +2388,75 @@ fn run_outline(
     if !(1..=30).contains(&count) {
         return Err("章纲目标数量无效。".into());
     }
-    let scope = context::CreationScope::from_plan(db, project_id, &plan_id)?;
+    let arc_instruction = payload["arcInstruction"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("");
+    let mut scope = context::CreationScope::from_plan(db, project_id, &plan_id)?;
+    let total_chapters = query(
+        db,
+        "SELECT id FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        &[json!(project_id)],
+    )?;
+    let start_ordinal = scope
+        .start_chapter_id
+        .as_deref()
+        .and_then(|cid| {
+            total_chapters
+                .iter()
+                .position(|r| r["id"].as_str() == Some(cid))
+                .map(|p| p + 1)
+        })
+        .or_else(|| {
+            scope
+                .start_chapter_number
+                .filter(|n| *n > 0)
+                .map(|n| n as usize)
+        })
+        .unwrap_or(total_chapters.len());
+    let req_ref_start = payload["refStartChapter"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .map(|n| n as usize);
+    let req_ref_end = payload["refEndChapter"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .map(|n| n as usize);
+    let mut resolved_ref_end: Option<i64> = plan["refEndChapterNumber"].as_i64().filter(|n| *n > 0);
+    if start_ordinal < total_chapters.len() {
+        let min_after = start_ordinal + 1;
+        let max_after = total_chapters.len();
+        if let (Some(rs), Some(re)) = (req_ref_start, req_ref_end) {
+            let s = rs.max(min_after).min(max_after);
+            let e = re.max(s).min(max_after);
+            scope.ref_range = Some((s, e));
+            resolved_ref_end = Some(resolved_ref_end.map_or(e as i64, |prev| prev.max(e as i64)));
+        } else if let Some(rs) = req_ref_start {
+            let s = rs.max(min_after).min(max_after);
+            let e = (s + 14).min(max_after);
+            scope.ref_range = Some((s, e));
+            resolved_ref_end = Some(resolved_ref_end.map_or(e as i64, |prev| prev.max(e as i64)));
+        } else if scope.is_follow_mainline() {
+            let base = if append_mode {
+                resolved_ref_end
+                    .map(|n| (n as usize) + 1)
+                    .unwrap_or(min_after)
+            } else {
+                min_after
+            };
+            let s = base.max(min_after).min(max_after);
+            let e = (s + 14).min(max_after);
+            scope.ref_range = Some((s, e));
+            resolved_ref_end = Some(resolved_ref_end.map_or(e as i64, |prev| prev.max(e as i64)));
+        }
+    }
     let focus = format!(
-        "{}\n{}\n{}\n{}",
-        scope.requirement, plan["direction"], plan["summary"], plan["relatedThreadsJson"]
+        "{}\n{}\n{}\n{}\n{}",
+        scope.requirement,
+        plan["direction"],
+        plan["summary"],
+        plan["relatedThreadsJson"],
+        arc_instruction
     );
     let ctx = context::build_scoped(db, project_id, 2, &focus, &scope)?;
     let supplement = maybe_supplement_understanding(
@@ -2395,17 +2475,74 @@ fn run_outline(
     };
     let direction = plan["direction"].as_str().unwrap_or("");
     let summary = plan["summary"].as_str().unwrap_or("");
-    let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
+    let follow_mainline = ctx.is_middle_start && scope.is_follow_mainline();
+    let system = if follow_mainline {
+        "你是一名小说结构师，负责为已选定方向从指定起点排出接下来若干章的章纲。起点及之前的原著剧情与记忆是不可推翻的硬事实；起点之后必须尽量沿用原著主线剧情、核心事件与时间线骨架，仅在与创作要求冲突处做局部微调，或在合理间隙穿插原创情节，不得无故偏离原著主线。每章请标注 sourceRelation（\"follow\" 表示沿用原著主线、\"adapt\" 表示在原著事件上局部微调、\"original\" 表示间隙原创）以及 originalChapterRef（如 \"原著第144章\" 或 \"原著第144–145章\"，间隙原创可留空）。只排章纲，不写正文。title 只填写纯章名，不要包含“第几章”、序号或 Markdown 标记。仅当作者要求与起点及之前的原著硬事实存在明确冲突时，返回 conflicts 并令 chapters 为空。"
+    } else if ctx.is_middle_start || !scope.requirement.is_empty() {
         "你是一名小说结构师，负责为已选定方向从指定起点排出接下来若干章的章纲。起点及之前的原著剧情与记忆是不可推翻的硬事实；起点之后的原著仅作参考，允许按创作要求修改、删除或改写，不视为冲突。严格服务于创作要求与方向，每章推进核心冲突；只排章纲，不写正文。title 只填写纯章名，不要包含“第几章”、序号或 Markdown 标记。仅当作者要求与起点及之前的原著硬事实存在明确冲突时，返回 conflicts 并令 chapters 为空。"
     } else {
         "你是一名小说结构师，负责为已选定方向排出接下来若干章的章纲。严格服务于方向，每章推进核心冲突；不得推翻既有事实。只排章纲，不写正文。title 只填写纯章名，不要包含“第几章”、序号或 Markdown 标记。若作者要求与既有事实存在明确冲突，返回 conflicts 并令 chapters 为空。"
     };
+    let start_chapter_num = first_number + existing_outline.len() as i64;
     let length_instruction = if automatic {
         "请根据方向、故事记忆和本段剧情目标智能安排章数，通常 3–8 章，最多 30 章；以自然完成本段剧情为准，不凑章数，并在 notes 中说明篇幅安排理由".to_string()
     } else {
         format!("请为这个方向排出接下来 {count} 章的章纲")
     };
-    let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n方向说明与创作要求中的剧情目标、人物选择、节奏和禁用情节均需遵循；未来构思不能当作已经发生的故事事实。\n\n{}（从第 {} 章起排），只返回 JSON：{{\"chapters\":[{{\"title\":string,\"summary\":string,\"beats\":[string],\"relatedThreads\":[string]}}],\"notes\":string,\"conflicts\":[string]}}。仅当与起点及之前的既有硬事实明确冲突时，请在 conflicts 逐条指出，并令 chapters 为空。",ctx_text,direction,summary,length_instruction,first_number);
+    let mut extra_sections = Vec::new();
+    if append_mode && !existing_outline.is_empty() {
+        let prev_lines = existing_outline
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let num = first_number + idx as i64;
+                let t = crate::chapter_titles::display_title(&item["title"]);
+                let s = item["summary"].as_str().unwrap_or("").trim();
+                let rel = match item["sourceRelation"].as_str() {
+                    Some("follow") => "【沿用原著】",
+                    Some("adapt") => "【微调原著】",
+                    Some("original") => "【间隙原创】",
+                    _ => "",
+                };
+                let oref = item["originalChapterRef"].as_str().unwrap_or("").trim();
+                let tag = if !oref.is_empty() {
+                    format!("{rel}（{oref}）")
+                } else {
+                    rel.to_string()
+                };
+                format!("- 第 {num} 章《{t}》{tag}：{s}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let history = context::draft_history(
+            db,
+            project_id,
+            &plan_id,
+            (existing_outline.len() + 1) as i64,
+            false,
+            &focus,
+        )?;
+        extra_sections.push(format!(
+            "【本分支已有章纲（请紧接其后继续排下一阶段，不要重复已排章节）】\n{prev_lines}\n\n【本分支最近已写正文节选】\n{}",
+            history.text
+        ));
+    }
+    if !arc_instruction.is_empty() {
+        extra_sections.push(format!("【本篇追加要求】\n{arc_instruction}"));
+    }
+    let extra_block = if extra_sections.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", extra_sections.join("\n\n"))
+    };
+    let json_schema_hint = if follow_mainline {
+        r#"{"chapters":[{"title":string,"summary":string,"beats":[string],"relatedThreads":[string],"sourceRelation":"follow|adapt|original","originalChapterRef":string}],"notes":string,"conflicts":[string]}"#
+    } else {
+        r#"{"chapters":[{"title":string,"summary":string,"beats":[string],"relatedThreads":[string]}],"notes":string,"conflicts":[string]}"#
+    };
+    let prompt = format!(
+        "{ctx_text}\n\n【已选定的续写方向】\n{direction}\n【方向说明与作者要求】\n{summary}\n方向说明与创作要求中的剧情目标、人物选择、节奏和禁用情节均需遵循；未来构思不能当作已经发生的故事事实。{extra_block}\n\n{length_instruction}（从第 {start_chapter_num} 章起排），只返回 JSON：{json_schema_hint}。仅当与起点及之前的既有硬事实明确冲突时，请在 conflicts 逐条指出，并令 chapters 为空。"
+    );
     let (output, usage) =
         model::request_tracked(db, run_id, profile, system, &prompt, 8192, "outline")?;
     if one(
@@ -2433,8 +2570,9 @@ fn run_outline(
         .as_array()
         .filter(|rows| !rows.is_empty() && rows.len() <= 30)
         .ok_or("未生成有效章纲，请重试。")?;
-    let mut clean = Vec::new();
-    for (i, item) in chapters.iter().enumerate() {
+    let mut clean = existing_outline;
+    let added_count = chapters.len();
+    for item in chapters {
         let title = item["title"]
             .as_str()
             .map(str::trim)
@@ -2446,16 +2584,35 @@ fn run_outline(
             .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 1200)
             .ok_or("章纲内容无效。")?;
         let strings = |field: &str| max_strings(item, field, 20);
-        clean.push(json!({"index":i+1,"title":title,"summary":summary,
-            "beats":strings("beats"),"relatedThreads":strings("relatedThreads")}));
+        let mut entry = json!({
+            "index": clean.len() + 1,
+            "title": title,
+            "summary": summary,
+            "beats": strings("beats"),
+            "relatedThreads": strings("relatedThreads"),
+        });
+        if let Some(rel) = item["sourceRelation"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "follow" | "adapt" | "original"))
+        {
+            entry["sourceRelation"] = json!(rel);
+        }
+        if let Some(oref) = item["originalChapterRef"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry["originalChapterRef"] = json!(oref.chars().take(120).collect::<String>());
+        }
+        clean.push(entry);
     }
-    crate::continuation::update_plan(
-        db,
-        project_id,
-        &plan_id,
-        &json!({"outline":clean,"expectedVersion":plan["version"]}),
-    )?;
-    Ok((clean.len(), usage))
+    let mut patch = json!({"outline": clean, "expectedVersion": plan["version"]});
+    if let Some(end_num) = resolved_ref_end {
+        patch["refEndChapterNumber"] = json!(end_num);
+    }
+    crate::continuation::update_plan(db, project_id, &plan_id, &patch)?;
+    Ok((added_count, usage))
 }
 
 fn max_strings(item: &Value, field: &str, limit: usize) -> Vec<String> {
@@ -2531,14 +2688,36 @@ fn run_draft(
         "【本方向此前正文（按章序节选，未发生的章纲不是事实）】\n{}",
         history.text
     );
-    let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
+    let source_relation_line = match item["sourceRelation"].as_str() {
+        Some("follow") => {
+            let oref = item["originalChapterRef"].as_str().unwrap_or("").trim();
+            if oref.is_empty() {
+                "与原著关系：沿用原著主线\n".to_string()
+            } else {
+                format!("与原著关系：沿用原著主线（{oref}）\n")
+            }
+        }
+        Some("adapt") => {
+            let oref = item["originalChapterRef"].as_str().unwrap_or("").trim();
+            if oref.is_empty() {
+                "与原著关系：在原著主线上局部微调\n".to_string()
+            } else {
+                format!("与原著关系：在原著主线上局部微调（{oref}）\n")
+            }
+        }
+        Some("original") => "与原著关系：间隙原创（需自然承前启后，不破坏原著后续主线衔接）\n".to_string(),
+        _ => String::new(),
+    };
+    let system = if ctx.is_middle_start && scope.is_follow_mainline() {
+        "你是一名小说续写者，负责按既定章纲写出这一章的正文。起点及之前的原著事实不可推翻；在起点之后范围内，请以原著后续主线骨架为基础，同时优先落实创作要求和本分支已生成正文与创作记忆；若本章标注为沿用或微调原著，请贴合对应原著事件推进并自然融入分支变化；若标注为间隙原创，请自然承前启后且不破坏原著后续主线衔接。只写本章，不提前写后章，不写总结或作者按；title 只填写纯章名，不含章号；content 不要重复章节标题或章号。"
+    } else if ctx.is_middle_start || !scope.requirement.is_empty() {
         "你是一名小说续写者，负责按既定章纲写出这一章的正文。起点及之前的原著事实不可推翻；在起点之后范围内，优先遵循创作要求和本分支已生成正文与创作记忆，起点之后的原著仅作参考。只写本章，不提前写后章，不写总结或作者按；title 只填写纯章名，不含章号；content 不要重复章节标题或章号。"
     } else {
         "你是一名小说续写者，负责按既定章纲写出这一章的正文。严格承接已确认的故事事实，与前情保持连贯；只写本章，不提前写后章，不写总结或作者按；title 只填写纯章名，不含章号；content 不要重复章节标题或章号；遵循方向说明中的目标、节奏和禁用情节。"
     };
-    let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n【本章章纲（第 {} 章）】\n标题：{}\n走向：{}\n关键节拍：\n{}\n承接线索：{}\n{}\n请写出本章正文，只返回 JSON：{{\"title\":string,\"content\":string}}。content 为 1800–3500 字（不含空白）的自然段正文，不含元信息或 Markdown 标记。",
+    let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n【本章章纲（第 {} 章）】\n标题：{}\n{}走向：{}\n关键节拍：\n{}\n承接线索：{}\n{}\n请写出本章正文，只返回 JSON：{{\"title\":string,\"content\":string}}。content 为 1800–3500 字（不含空白）的自然段正文，不含元信息或 Markdown 标记。",
         ctx_text,plan["direction"].as_str().unwrap_or(""),plan["summary"].as_str().unwrap_or(""),
-        crate::chapter_titles::plan_first(db, &plan_id)? + index - 1,crate::chapter_titles::display_title(&item["title"]),item["summary"].as_str().unwrap_or(""),beats,related,previous_text);
+        crate::chapter_titles::plan_first(db, &plan_id)? + index - 1,crate::chapter_titles::display_title(&item["title"]),source_relation_line,item["summary"].as_str().unwrap_or(""),beats,related,previous_text);
     let (output, usage) =
         model::request_tracked(db, run_id, profile, system, &prompt, 8192, "draft")?;
     if one(

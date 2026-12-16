@@ -21,9 +21,15 @@ pub struct CreationScope {
     pub start_chapter_number: Option<i64>,
     pub requirement: String,
     pub plan_id: Option<String>,
+    pub branch_mode: String,
+    pub ref_range: Option<(usize, usize)>,
 }
 
 impl CreationScope {
+    pub fn is_follow_mainline(&self) -> bool {
+        self.branch_mode.trim() != "free"
+    }
+
     pub fn from_project(db: &Connection, project_id: &str) -> Result<Self> {
         let snap = crate::continuation::creation_snapshot(db, project_id)?;
         Ok(Self {
@@ -31,15 +37,31 @@ impl CreationScope {
             start_chapter_number: snap.start_chapter_number,
             requirement: snap.requirement,
             plan_id: None,
+            branch_mode: snap.branch_mode,
+            ref_range: None,
         })
     }
 
     pub fn from_plan(db: &Connection, project_id: &str, plan_id: &str) -> Result<Self> {
         let plan = one(
             db,
-            "SELECT startChapterId,startChapterNumber,creationRequirement FROM ContinuationPlan WHERE id=? AND projectId=?",
+            "SELECT startChapterId,startChapterNumber,creationRequirement,branchMode,refEndChapterNumber FROM ContinuationPlan WHERE id=? AND projectId=?",
             &[json!(plan_id), json!(project_id)],
         )?;
+        let branch_mode =
+            crate::continuation::normalize_branch_mode(plan["branchMode"].as_str()).to_string();
+        let ref_end = plan["refEndChapterNumber"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .map(|n| n as usize);
+        let start_num = plan["startChapterNumber"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .map(|n| n as usize);
+        let ref_range = match (start_num, ref_end) {
+            (Some(s), Some(e)) if e > s => Some((s + 1, e)),
+            _ => None,
+        };
         Ok(Self {
             start_chapter_id: plan["startChapterId"].as_str().map(str::to_string),
             start_chapter_number: plan["startChapterNumber"].as_i64().filter(|n| *n > 0),
@@ -49,6 +71,8 @@ impl CreationScope {
                 .trim()
                 .to_string(),
             plan_id: Some(plan_id.to_string()),
+            branch_mode,
+            ref_range,
         })
     }
 }
@@ -242,7 +266,7 @@ pub fn build_scoped(
     )?;
     let chapters = query(
         db,
-        "SELECT id,rawTitle,normalizedIndex,sortOrder,content,splitMethod,flagsJson FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        "SELECT id,volumeTitle,rawTitle,normalizedIndex,sortOrder,content,splitMethod,flagsJson FROM Chapter WHERE projectId=? ORDER BY sortOrder",
         &[json!(project_id)],
     )?;
     let start_pos = if chapters.is_empty() {
@@ -350,7 +374,75 @@ pub fn build_scoped(
     } else {
         select_memories(&creation_pool, &combined_focus, 4000)
     };
-    let reference_memories = if is_middle_start {
+    let follow_mainline = is_middle_start && scope.is_follow_mainline();
+    let mainline_window: Option<(usize, usize)> = if is_middle_start {
+        let after_start = start_pos.map(|p| p + 1).unwrap_or(0);
+        if after_start < chapters.len() {
+            let last_idx = chapters.len() - 1;
+            let (win_start, win_end) = if let Some((r_start, r_end)) = scope.ref_range {
+                let s = r_start.saturating_sub(1).max(after_start).min(last_idx);
+                let e = r_end.saturating_sub(1).max(s).min(last_idx);
+                (s, e)
+            } else {
+                (after_start, (after_start + 14).min(last_idx))
+            };
+            Some((win_start, win_end))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let reference_memories = if follow_mainline {
+        if let Some((win_start, win_end)) = mainline_window {
+            let mut in_window: Vec<(usize, Value)> = Vec::new();
+            let mut outside_window: Vec<Value> = Vec::new();
+            for row in &reference_pool {
+                let sources = source_chapters(row);
+                let first_in_win = sources
+                    .iter()
+                    .filter_map(|cid| chapter_order.get(cid).copied())
+                    .filter(|pos| *pos >= win_start && *pos <= win_end)
+                    .min();
+                if let Some(pos) = first_in_win {
+                    in_window.push((pos, row.clone()));
+                } else {
+                    outside_window.push(row.clone());
+                }
+            }
+            in_window.sort_by_key(|(pos, _)| *pos);
+            let mut chosen = Vec::new();
+            let mut used = 0usize;
+            for (_, mut row) in in_window {
+                if used >= 5000 {
+                    break;
+                }
+                let content = row["content"].as_str().unwrap_or("");
+                let len = content.encode_utf16().count();
+                let remaining = 5000usize.saturating_sub(used);
+                if len > remaining {
+                    if remaining < 120 {
+                        break;
+                    }
+                    row["content"] = json!(excerpt(content, &query_focus, remaining));
+                }
+                used += row["content"].as_str().unwrap_or("").encode_utf16().count();
+                chosen.push(row);
+            }
+            let extra_budget = 6500usize.saturating_sub(used);
+            if extra_budget >= 400 && !outside_window.is_empty() {
+                chosen.extend(select_relevant_memories(
+                    &outside_window,
+                    &query_focus,
+                    extra_budget,
+                ));
+            }
+            chosen
+        } else {
+            select_relevant_memories(&reference_pool, &query_focus, 4000)
+        }
+    } else if is_middle_start {
         select_relevant_memories(&reference_pool, &query_focus, 3000)
     } else {
         Vec::new()
@@ -361,29 +453,82 @@ pub fn build_scoped(
         project["name"].as_str().unwrap_or("未命名作品")
     )];
     if !scope.requirement.trim().is_empty() {
-        blocks.push(format!(
-            "【创作要求（起点之后最高优先级；不得推翻起点之前的原著事实）】\n{}",
-            scope.requirement.trim()
-        ));
+        let req_heading = if follow_mainline {
+            "【创作要求（起点之后优先遵循；请在尽量沿用原著主线骨架的基础上落实本要求，不得推翻起点之前的原著事实）】"
+        } else {
+            "【创作要求（起点之后最高优先级；不得推翻起点之前的原著事实）】"
+        };
+        blocks.push(format!("{req_heading}\n{}", scope.requirement.trim()));
     }
     if !chapters.is_empty() {
-        let titles = chapters
-            .iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let num = row["normalizedIndex"]
-                    .as_i64()
-                    .filter(|n| *n > 0)
-                    .unwrap_or(i as i64 + 1);
-                let title = crate::chapter_titles::original_title(row);
-                if start_pos.is_some_and(|pos| i > pos) {
-                    format!("{num}. {title}（起点之后，仅供检索参考）")
+        let format_dir_row = |i: usize, row: &Value| -> String {
+            let num = row["normalizedIndex"]
+                .as_i64()
+                .filter(|n| *n > 0)
+                .unwrap_or(i as i64 + 1);
+            let title = crate::chapter_titles::original_title(row);
+            if start_pos.is_some_and(|pos| i > pos) {
+                if follow_mainline
+                    && mainline_window.is_some_and(|(ws, we)| i >= ws && i <= we)
+                {
+                    format!("{num}. {title}（起点之后，当前对照主线）")
                 } else {
-                    format!("{num}. {title}")
+                    format!("{num}. {title}（起点之后，仅供检索参考）")
                 }
-            })
-            .collect::<Vec<_>>();
-        blocks.push(format!("【章节目录】\n{}", titles.join("\n")));
+            } else {
+                format!("{num}. {title}")
+            }
+        };
+        if chapters.len() <= 80 {
+            let titles = chapters
+                .iter()
+                .enumerate()
+                .map(|(i, row)| format_dir_row(i, row))
+                .collect::<Vec<_>>();
+            blocks.push(format!("【章节目录】\n{}", titles.join("\n")));
+        } else {
+            let mut lines = Vec::new();
+            let mut seen_volumes = HashSet::new();
+            let mut vol_lines = Vec::new();
+            for (i, row) in chapters.iter().enumerate() {
+                if let Some(vt) = row["volumeTitle"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if seen_volumes.insert(vt.to_string()) {
+                        vol_lines.push(format!("- {vt}（起于全书第 {} 章）", i + 1));
+                    }
+                }
+            }
+            if !vol_lines.is_empty() {
+                lines.push("【卷级结构】".to_string());
+                lines.extend(vol_lines.into_iter().take(20));
+            }
+            let pos = start_pos.unwrap_or(chapters.len().saturating_sub(1));
+            let before_from = pos.saturating_sub(14);
+            let (after_from, after_to) = mainline_window.unwrap_or_else(|| {
+                let s = (pos + 1).min(chapters.len().saturating_sub(1));
+                let e = (pos + 25).min(chapters.len().saturating_sub(1));
+                (s, e)
+            });
+            lines.push(format!(
+                "【当前窗口目录（全书共 {} 章，已精简展示起点前后与对照区间）】",
+                chapters.len()
+            ));
+            for i in before_from..=pos {
+                lines.push(format_dir_row(i, &chapters[i]));
+            }
+            if is_middle_start && after_from > pos {
+                if after_from > pos + 1 {
+                    lines.push(format!("……（略去第 {}–{} 章）", pos + 2, after_from));
+                }
+                for i in after_from..=after_to.min(chapters.len().saturating_sub(1)) {
+                    lines.push(format_dir_row(i, &chapters[i]));
+                }
+            }
+            blocks.push(format!("【章节目录】\n{}", lines.join("\n")));
+        }
     }
 
     let (fact_text, fact_included) = format_memories(&fact_memories);
@@ -459,15 +604,58 @@ pub fn build_scoped(
         if !ref_mem_text.is_empty() {
             ref_parts.push(ref_mem_text);
         }
-        let after_excerpts = select_chapter_excerpts(after_chapters, &query_focus, 2, 1200, 2400);
-        if !after_excerpts.is_empty() {
-            ref_parts.push(after_excerpts.join("\n\n"));
-        }
-        if !ref_parts.is_empty() {
-            blocks.push(format!(
-                "【起点之后的原著（仅供参考，不是已发生事实，可被创作要求修改）】\n{}",
-                ref_parts.join("\n\n")
-            ));
+        if follow_mainline {
+            if let Some((win_start, win_end)) = mainline_window {
+                let mut seq_blocks = Vec::new();
+                let mut seq_used = 0usize;
+                for i in win_start..=win_end.min(chapters.len().saturating_sub(1)) {
+                    if seq_blocks.len() >= 6 || seq_used >= 5400 {
+                        break;
+                    }
+                    let row = &chapters[i];
+                    let title = crate::chapter_titles::original_title(row);
+                    let content = row["content"].as_str().unwrap_or("").trim();
+                    if content.is_empty() {
+                        continue;
+                    }
+                    let remaining = 5400usize.saturating_sub(seq_used);
+                    let per_budget = remaining.min(900);
+                    if per_budget < 120 {
+                        break;
+                    }
+                    let body = excerpt(content, &query_focus, per_budget);
+                    let block = format!("### 第 {} 章 · {title}\n{body}", i + 1);
+                    seq_used += block.encode_utf16().count() + 2;
+                    seq_blocks.push(block);
+                }
+                if !seq_blocks.is_empty() {
+                    ref_parts.push(format!(
+                        "【按顺序节选的后续原著原文（第 {}–{} 章）】\n{}",
+                        win_start + 1,
+                        win_end + 1,
+                        seq_blocks.join("\n\n")
+                    ));
+                }
+                if !ref_parts.is_empty() {
+                    blocks.push(format!(
+                        "【起点之后的原著主线（当前对照：第 {}–{} 章；请尽量沿用此主线骨架与时间线，仅在与创作要求冲突处微调或在间隙穿插原创）】\n{}",
+                        win_start + 1,
+                        win_end + 1,
+                        ref_parts.join("\n\n")
+                    ));
+                }
+            }
+        } else {
+            let after_excerpts = select_chapter_excerpts(after_chapters, &query_focus, 2, 1200, 2400);
+            if !after_excerpts.is_empty() {
+                ref_parts.push(after_excerpts.join("\n\n"));
+            }
+            if !ref_parts.is_empty() {
+                blocks.push(format!(
+                    "【起点之后的原著（仅供参考，不是已发生事实，可被创作要求修改）】\n{}",
+                    ref_parts.join("\n\n")
+                ));
+            }
         }
     }
 

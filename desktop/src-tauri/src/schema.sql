@@ -66,6 +66,8 @@ CREATE TABLE "ContinuationPlan" (
     "startChapterId" TEXT,
     "startChapterNumber" INTEGER,
     "creationRequirement" TEXT NOT NULL DEFAULT '',
+    "branchMode" TEXT NOT NULL DEFAULT 'follow_mainline',
+    "refEndChapterNumber" INTEGER,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" DATETIME NOT NULL,
     CONSTRAINT "ContinuationPlan_projectId_fkey" FOREIGN KEY ("projectId") REFERENCES "NovelProject" ("id") ON DELETE CASCADE ON UPDATE CASCADE

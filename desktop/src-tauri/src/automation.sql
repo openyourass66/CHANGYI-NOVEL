@@ -98,5 +98,6 @@ CREATE TABLE IF NOT EXISTS NativeCreationSettings (
  projectId TEXT PRIMARY KEY REFERENCES NovelProject(id) ON DELETE CASCADE,
  startChapterId TEXT REFERENCES Chapter(id) ON DELETE SET NULL,
  requirement TEXT NOT NULL DEFAULT '',
+ branchMode TEXT NOT NULL DEFAULT 'follow_mainline',
  updatedAt INTEGER NOT NULL
 );
