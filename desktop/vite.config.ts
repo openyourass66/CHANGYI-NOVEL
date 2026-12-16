@@ -16,7 +16,7 @@ export default defineConfig({
     dedupe: ["react", "react-dom", "radix-ui", "next-themes"],
   },
   server: {
-    port: 1420,
+    port: 1421,
     strictPort: true,
     fs: { allow: [path.resolve(root, "..")] },
   },
