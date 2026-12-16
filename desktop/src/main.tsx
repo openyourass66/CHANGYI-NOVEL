@@ -82,19 +82,22 @@ function Library() {
 function Chapters() {
   const data = useLoaderData() as Workspace;
   const source = data.source ? { ...data.source, formatLabel: formatLabel(data.source.format) } : null;
-  return <ChapterWorkspace key={`${data.project.id}:${data.source?.importedAt ?? "empty"}`} projectId={data.project.id} projectName={data.project.name} genre={data.project.genre} source={source} initialChapters={data.chapters} />;
+  const focusChapterId = new URLSearchParams(location.hash.split("?")[1] ?? "").get("chapter");
+  return <ChapterWorkspace key={`${data.project.id}:${data.source?.importedAt ?? "empty"}`} projectId={data.project.id} projectName={data.project.name} genre={data.project.genre} source={source} initialChapters={data.chapters} focusChapterId={focusChapterId} />;
 }
 
 type MemoryData = Workspace & {
   memory: { entries: import("@/lib/memory-view").MemoryEntryView[]; counts: Record<string, number>; conflicts: import("@/lib/memory-view").KeyConflict[] };
   knowledge: import("@/lib/memory-view").KnowledgeView[];
   plans: import("@/lib/continuation-view").ContinuationPlanView[];
+  proposals: import("@/lib/ai/types").ProposalView[];
 };
 
 function Memory() {
   const data = useLoaderData() as MemoryData;
   return <MemoryWorkbench key={data.project.id} projectId={data.project.id} projectName={data.project.name}
     initialEntries={data.memory.entries} initialCounts={data.memory.counts} initialConflicts={data.memory.conflicts} initialKnowledge={data.knowledge}
+    initialProposals={data.proposals}
     chapters={data.chapters.map((chapter, i) => ({ id: chapter.id, index: i + 1, title: chapter.rawTitle }))}
     plans={data.plans.map((plan) => ({ id: plan.id, direction: plan.direction }))}
     focusEntryId={new URLSearchParams(location.hash.split("?")[1] ?? "").get("entry")} />;
@@ -223,13 +226,14 @@ function ErrorPage() {
 
 const workspaceLoader = ({ params }: { params: Record<string, string | undefined> }) => api<Workspace>(`/api/projects/${params.id}/workspace`);
 const memoryLoader = async ({ params }: { params: Record<string, string | undefined> }): Promise<MemoryData> => {
-  const [workspace, memory, knowledge, plans] = await Promise.all([
+  const [workspace, memory, knowledge, plans, proposals] = await Promise.all([
     workspaceLoader({ params }),
     api<MemoryData["memory"]>(`/api/projects/${params.id}/memory`),
     api<{ knowledge: MemoryData["knowledge"] }>(`/api/projects/${params.id}/knowledge`),
     api<{ plans: MemoryData["plans"] }>(`/api/projects/${params.id}/plans`),
+    api<{ proposals: MemoryData["proposals"] }>(`/api/projects/${params.id}/proposals`),
   ]);
-  return { ...workspace, memory, knowledge: knowledge.knowledge, plans: plans.plans };
+  return { ...workspace, memory, knowledge: knowledge.knowledge, plans: plans.plans, proposals: proposals.proposals };
 };
 const analysisLoader = async ({ params }: { params: Record<string, string | undefined> }): Promise<AnalysisData> => {
   const id = params.id;

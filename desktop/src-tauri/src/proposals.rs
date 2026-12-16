@@ -14,7 +14,13 @@ pub fn route(
         ("POST", ["api", "projects", project_id, "proposals", "accept-all"]) => {
             accept_all(db, project_id, path)
         }
-        ("POST", ["api", "proposals", proposal_id, "accept"]) => accept(db, proposal_id),
+        ("POST", ["api", "proposals", proposal_id, "accept"]) => {
+            let force = path.split_once('?').is_some_and(|(_, params)| {
+                url::form_urlencoded::parse(params.as_bytes())
+                    .any(|(k, v)| k == "force" && (v == "1" || v == "true"))
+            });
+            accept_with_options(db, proposal_id, force)
+        }
         ("POST", ["api", "proposals", proposal_id, "reject"]) => reject(db, proposal_id),
         _ => return None,
     };
@@ -226,15 +232,28 @@ fn current_head(db: &Connection, target_id: &str, project_id: &str) -> Result<Va
 }
 
 pub(crate) fn accept(db: &mut Connection, proposal_id: &str) -> Result<Value> {
+    accept_with_options(db, proposal_id, false)
+}
+
+fn accept_with_options(db: &mut Connection, proposal_id: &str, force: bool) -> Result<Value> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
-    let response = accept_in_transaction(&tx, proposal_id)?;
+    let response = accept_in_transaction_with_options(&tx, proposal_id, force)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(response)
 }
 
 pub(crate) fn accept_in_transaction(tx: &Connection, proposal_id: &str) -> Result<Value> {
+    accept_in_transaction_with_options(tx, proposal_id, false)
+}
+
+fn accept_in_transaction_with_options(tx: &Connection, proposal_id: &str, force: bool) -> Result<Value> {
     let row = proposal(tx, proposal_id)?;
-    if row["state"] != "pending" {
+    let allowed = if force {
+        row["state"] == "pending" || row["state"] == "conflicted"
+    } else {
+        row["state"] == "pending"
+    };
+    if !allowed {
         return Ok(json!({"proposal":view_one(&tx, proposal_id)?}));
     }
     let project_id = row["projectId"].as_str().ok_or("提案项目无效。")?;
@@ -268,7 +287,7 @@ pub(crate) fn accept_in_transaction(tx: &Connection, proposal_id: &str) -> Resul
         None
     };
     if let Some(head) = scoped_head {
-        if head["isUserEdited"] == true {
+        if head["isUserEdited"] == true && !force {
             let reason = "目标条目已人工修改，需人工裁决。";
             execute(
                 &tx,

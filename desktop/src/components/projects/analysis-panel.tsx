@@ -1,9 +1,12 @@
 "use client";
 
 import { useCallback, useMemo, useState } from "react";
+import Link from "@/compat/link";
 import { notify } from "@/components/operation-prompt";
 import {
   AlertTriangle,
+  ArrowRight,
+  BrainCircuit,
   Check,
   Cpu,
   Loader2,
@@ -131,7 +134,12 @@ export function AnalysisPanel({
 
   const [proposals, setProposals] = useState(initialProposals);
   const [counts, setCounts] = useState(initialCounts);
-  const [stateTab, setStateTab] = useState<ProposalState>("pending");
+  const [stateTab, setStateTab] = useState<ProposalState>(() => {
+    if ((initialCounts.pending ?? 0) > 0) return "pending";
+    if ((initialCounts.conflicted ?? 0) > 0) return "conflicted";
+    if ((initialCounts.accepted ?? 0) > 0) return "accepted";
+    return "pending";
+  });
   const [acting, setActing] = useState<string | null>(null);
 
   const activeTask = tasks.find((t) => t.type === taskType) ?? tasks[0];
@@ -387,11 +395,27 @@ export function AnalysisPanel({
   return (
     <div className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 lg:px-6">
       <ProjectNav projectId={projectId} />
-      <header className="space-y-1.5">
-        <h1 className="text-2xl font-semibold tracking-tight">{projectName}</h1>
-        <p className="text-sm text-muted-foreground">
-          按需选择理解方式：可按全书或指定区间抽取，也可针对特定人物/事件检索；已有记忆后可按需统合全书。提案经你审阅后才写入记忆。
-        </p>
+      <header className="flex flex-wrap items-start justify-between gap-4">
+        <div className="space-y-1.5">
+          <h1 className="text-2xl font-semibold tracking-tight">{projectName}</h1>
+          <p className="text-sm text-muted-foreground">
+            按需提取原著记忆（全书、指定区间或针对性检索）；开启自动采纳时无冲突条目会直接入库，完成后可直接进入续写创作。
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" asChild>
+            <Link href={`/projects/${projectId}/memory`}>
+              <BrainCircuit className="size-4" aria-hidden />
+              查看故事记忆（{totalMemory}）
+            </Link>
+          </Button>
+          <Button size="sm" asChild>
+            <Link href={`/projects/${projectId}/continuation`}>
+              下一步：续写创作
+              <ArrowRight className="size-4" aria-hidden />
+            </Link>
+          </Button>
+        </div>
       </header>
 
       {/* 模式切换 + 当前配置 */}

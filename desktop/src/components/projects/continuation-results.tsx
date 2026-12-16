@@ -157,7 +157,7 @@ export function ContinuationResults({ projectId, planId, drafts, kind, reloadKey
                   <p className="text-xs">{evidence.kind === "draft" ? `草稿片段 · ${draftLabel(evidence.draftId ?? null)}` : evidence.kind === "memory" ? "记忆依据" : "原文依据"}</p>
                   {evidence.excerpt && <blockquote className="whitespace-pre-wrap">{evidence.excerpt}</blockquote>}
                   {evidence.entryId && <Link className="underline" href={`/projects/${projectId}/memory?entry=${evidence.entryId}`}>查看对应记忆</Link>}
-                  {evidence.chapterId && <Link className="underline" href={`/projects/${projectId}`}>查看原文章节</Link>}
+                  {evidence.chapterId && <Link className="underline" href={`/projects/${projectId}?chapter=${evidence.chapterId}`}>查看原文章节</Link>}
                 </div>)}
               </div>}
               <div className="flex flex-wrap gap-2">

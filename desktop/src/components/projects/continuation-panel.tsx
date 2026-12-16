@@ -5,6 +5,8 @@ import { notify } from "@/components/operation-prompt";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Compass,
   FileText,
   Loader2,
@@ -99,13 +101,18 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
   initialCreation,
   hasMemory,
   runActive,
+  defaultExpanded = true,
 }: {
   projectId: string;
   chapters: ChapterSummary[];
   initialCreation: CreationSettingsView | null;
   hasMemory: boolean;
   runActive: boolean;
+  defaultExpanded?: boolean;
 }) {
+  const [expanded, setExpanded] = useState(
+    () => defaultExpanded || Boolean(initialCreation?.startChapterMissing),
+  );
   const totalChapters = chapters.length;
   const lastChapter = chapters[totalChapters - 1] ?? null;
   const lastChapterId = lastChapter?.id ?? "";
@@ -186,6 +193,44 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
     }
   }
 
+  if (!expanded && !creationDirty) {
+    return (
+      <Card aria-label="创作起点与要求配置">
+        <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3.5">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="font-medium">创作配置</span>
+              <span className="text-muted-foreground">
+                起点：{matchedChapter && matchedOrdinal !== null
+                  ? `第 ${matchedOrdinal} 章 · ${matchedChapter.rawTitle}${matchedChapter.id === lastChapterId ? "（末章）" : ""}`
+                  : `末章（共 ${totalChapters} 章）`}
+              </span>
+              {matchedChapter && matchedChapter.id !== lastChapterId && (
+                <Badge variant="outline" className="text-xs font-normal">
+                  {BRANCH_MODE_LABEL[branchMode]}
+                </Badge>
+              )}
+            </div>
+            {requirement.trim() && (
+              <p className="truncate text-xs text-muted-foreground">
+                要求：{summarizeRequirement(requirement, 90)}
+              </p>
+            )}
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setExpanded(true)}
+          >
+            展开修改
+            <ChevronDown className="size-4" aria-hidden />
+          </Button>
+        </CardContent>
+      </Card>
+    );
+  }
+
   return (
     <Card aria-label="创作起点与要求配置">
       <CardContent className="space-y-4 py-5">
@@ -198,20 +243,33 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
                 : "起点及之前的原著剧情为不可推翻的硬事实；起点之后原著仅供参考，可按创作要求自由改写或另起炉灶。修改只影响之后新建的方向。"}
             </p>
           </div>
-          <Button
-            size="sm"
-            variant={creationDirty ? "default" : "outline"}
-            disabled={
-              savingCreation ||
-              runActive ||
-              !matchedChapter ||
-              requirement.length > 10000
-            }
-            onClick={() => void saveCreationSettings()}
-          >
-            {savingCreation ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />}
-            {creationDirty ? "保存配置" : "已保存"}
-          </Button>
+          <div className="flex items-center gap-2">
+            {!creationDirty && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setExpanded(false)}
+              >
+                收起
+                <ChevronUp className="size-4" aria-hidden />
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant={creationDirty ? "default" : "outline"}
+              disabled={
+                savingCreation ||
+                runActive ||
+                !matchedChapter ||
+                requirement.length > 10000
+              }
+              onClick={() => void saveCreationSettings()}
+            >
+              {savingCreation ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />}
+              {creationDirty ? "保存配置" : "已保存"}
+            </Button>
+          </div>
         </div>
         {initialCreation?.startChapterMissing && (
           <p role="alert" className="text-xs text-warning">
@@ -823,6 +881,7 @@ export function ContinuationPanel({
           initialCreation={initialCreation}
           hasMemory={hasMemory}
           runActive={runActive}
+          defaultExpanded={plans.length === 0}
         />
       )}
 

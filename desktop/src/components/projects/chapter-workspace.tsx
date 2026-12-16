@@ -2,8 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { notify } from "@/components/operation-prompt";
+import Link from "@/compat/link";
 import {
   AlertTriangle,
+  ArrowRight,
   BookOpen,
   ChevronDown,
   ChevronUp,
@@ -110,17 +112,22 @@ export function ChapterWorkspace({
   genre,
   source,
   initialChapters,
+  focusChapterId = null,
 }: {
   projectId: string;
   projectName: string;
   genre: string | null;
   source: SourceInfo | null;
   initialChapters: ChapterSummary[];
+  focusChapterId?: string | null;
 }) {
   const [chapters, setChapters] = useState(initialChapters);
-  const [selectedId, setSelectedId] = useState<string | null>(
-    initialChapters[0]?.id ?? null,
-  );
+  const [selectedId, setSelectedId] = useState<string | null>(() => {
+    if (focusChapterId && initialChapters.some((c) => c.id === focusChapterId)) {
+      return focusChapterId;
+    }
+    return initialChapters[0]?.id ?? null;
+  });
   const [contents, setContents] = useState<Record<string, string>>({});
   const [failedIds, setFailedIds] = useState<Record<string, true>>({});
   const [busy, setBusy] = useState(false);
@@ -165,6 +172,17 @@ export function ChapterWorkspace({
       setSelectedId(data.chapters[0]?.id ?? null);
     }
   }, [projectId]);
+
+  // 由 ?chapter= 跳转进来时，把目标章节滚到目录视野内。
+  useEffect(() => {
+    if (!focusChapterId) return;
+    if (chapters.some((c) => c.id === focusChapterId)) {
+      setSelectedId(focusChapterId);
+      window.requestAnimationFrame(() => {
+        itemRefs.current.get(focusChapterId)?.scrollIntoView({ block: "center" });
+      });
+    }
+  }, [focusChapterId, chapters]);
 
   // 按需拉取选中章节正文
   useEffect(() => {
@@ -404,7 +422,13 @@ export function ChapterWorkspace({
             )}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" asChild>
+            <Link href={`/projects/${projectId}/analysis`}>
+              下一步：提取记忆
+              <ArrowRight className="size-4" aria-hidden />
+            </Link>
+          </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="outline" size="sm">

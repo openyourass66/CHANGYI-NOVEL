@@ -2911,3 +2911,49 @@ fn analysis_batches_skips_and_deduplicates_memory() {
         2
     );
 }
+
+#[test]
+fn conflicted_proposal_can_be_force_accepted_preserving_history() {
+    let mut f = Fixture::new();
+    let p = f.create();
+    let entry_id = f
+        .request(
+            "POST",
+            &format!("/api/projects/{p}/memory"),
+            json!({
+                "category":"character","key":"linzhou","title":"林舟",
+                "content":"作者手工修改的设定","status":"confirmed","citations":[]
+            }),
+        )
+        .unwrap()["entry"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proposal_id = database::id();
+    let now = database::now();
+    database::execute(
+        &f.db,
+        "INSERT INTO MemoryProposal(id,projectId,kind,category,key,title,content,status,citationsJson,layer,sourceChaptersJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,'conflict','character','linzhou','林舟','新提取的林舟设定','inferred','[]','original','[]',?,'目标条目已人工修改，需人工裁决。','pending',?,?)",
+        &[json!(proposal_id), json!(p), json!(entry_id), json!(now), json!(now)],
+    )
+    .unwrap();
+    // 普通采纳保护人工修改，将提案标记为 conflicted
+    let normal = f
+        .request("POST", &format!("/api/proposals/{proposal_id}/accept"), Value::Null)
+        .unwrap();
+    assert_eq!(normal["proposal"]["state"], "conflicted");
+    // 明确带 force=1 时覆盖现有条目并保留历史版本
+    let forced = f
+        .request("POST", &format!("/api/proposals/{proposal_id}/accept?force=1"), Value::Null)
+        .unwrap();
+    assert_eq!(forced["proposal"]["state"], "accepted");
+    let current = f
+        .request("GET", &format!("/api/projects/{p}/memory"), Value::Null)
+        .unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["content"], "新提取的林舟设定");
+    assert_eq!(current[0]["revision"], 2);
+}
