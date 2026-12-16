@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatPlanStartLabel,
-  resolveChapterByNumber,
+  resolveChapterInput,
   summarizeRequirement,
 } from "@/lib/continuation-view";
 import { formatMemoryScopeLabel } from "@/lib/memory-view";
@@ -42,18 +42,28 @@ describe("anywhere continuation view helpers", () => {
     );
   });
 
-  it("resolves chapter by number with fallback to last chapter and clear errors", () => {
+  it("resolves multi-volume chapters by global ordinal or title keyword", () => {
     const chapters = [
-      { id: "c1", normalizedIndex: 1, rawTitle: "第一章 山门" },
-      { id: "c2", normalizedIndex: 2, rawTitle: "第二章 令牌" },
-      { id: "c3", normalizedIndex: 3, rawTitle: "第三章 远行" },
+      { id: "v1c1", normalizedIndex: 1, volumeTitle: "第一卷", rawTitle: "第一章 山门" },
+      { id: "v1c2", normalizedIndex: 2, volumeTitle: "第一卷", rawTitle: "第二章 令牌" },
+      { id: "v2c1", normalizedIndex: 1, volumeTitle: "第二卷", rawTitle: "第一章 江南" },
+      { id: "v2c2", normalizedIndex: 2, volumeTitle: "第二卷", rawTitle: "第二章 春暖" },
     ];
-    const map = new Map(chapters.map((c) => [c.normalizedIndex, c]));
-    expect(resolveChapterByNumber(chapters, map, "").chapter?.id).toBe("c3");
-    expect(resolveChapterByNumber(chapters, map, "2").chapter?.rawTitle).toBe(
-      "第二章 令牌",
-    );
-    expect(resolveChapterByNumber(chapters, map, "0").error).toContain("正整数");
-    expect(resolveChapterByNumber(chapters, map, "99").error).toContain("未找到第 99 章");
+    // 空输入默认末章（全书第 4 章，即使 normalizedIndex 只有 2）
+    const def = resolveChapterInput(chapters, "");
+    expect(def.chapter?.id).toBe("v2c2");
+    expect(def.ordinal).toBe(4);
+    // 全书序号 3 精准命中第二卷第一章
+    const byOrd = resolveChapterInput(chapters, "3");
+    expect(byOrd.chapter?.id).toBe("v2c1");
+    expect(byOrd.ordinal).toBe(3);
+    // 关键词匹配多卷同名「第一章」返回全部候选
+    const byTitle = resolveChapterInput(chapters, "第一章");
+    expect(byTitle.matches.map((m) => m.ordinal)).toEqual([1, 3]);
+    // 卷名 + 关键词组合精准命中
+    const byVol = resolveChapterInput(chapters, "第二卷 春暖");
+    expect(byVol.chapter?.id).toBe("v2c2");
+    // 越界序号给出清晰提示
+    expect(resolveChapterInput(chapters, "99").error).toContain("共 4 章");
   });
 });

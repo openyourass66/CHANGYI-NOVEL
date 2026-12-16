@@ -119,6 +119,29 @@ pub(crate) fn is_branch_start(
     false
 }
 
+fn is_monotonic_normalized(chapters: &[Value]) -> bool {
+    let mut prev = 0i64;
+    for row in chapters {
+        let Some(num) = row["normalizedIndex"].as_i64().filter(|n| *n > 0) else {
+            return false;
+        };
+        if num <= prev {
+            return false;
+        }
+        prev = num;
+    }
+    true
+}
+
+fn effective_chapter_number(chapters: &[Value], pos: usize) -> Option<i64> {
+    let row = chapters.get(pos)?;
+    if is_monotonic_normalized(chapters) {
+        row["normalizedIndex"].as_i64()
+    } else {
+        Some((pos + 1) as i64)
+    }
+}
+
 pub(crate) fn creation_snapshot(db: &Connection, project_id: &str) -> Result<CreationSnapshot> {
     let chapters = project_chapters(db, project_id)?;
     let saved = query(
@@ -139,19 +162,19 @@ pub(crate) fn creation_snapshot(db: &Connection, project_id: &str) -> Result<Cre
         .and_then(|row| row["startChapterId"].as_str())
         .filter(|s| !s.is_empty());
     if let Some(cid) = configured_id {
-        if let Some(chapter) = chapters.iter().find(|row| row["id"].as_str() == Some(cid)) {
+        if let Some(pos) = chapters.iter().position(|row| row["id"].as_str() == Some(cid)) {
             return Ok(CreationSnapshot {
                 start_chapter_id: Some(cid.to_string()),
-                start_chapter_number: chapter["normalizedIndex"].as_i64(),
+                start_chapter_number: effective_chapter_number(&chapters, pos),
                 requirement,
             });
         }
         return Err("当前设置的创作起点章节已失效，请重新选择创作起点。".into());
     }
-    if let Some(last) = chapters.last() {
+    if let Some(pos) = chapters.len().checked_sub(1) {
         return Ok(CreationSnapshot {
-            start_chapter_id: last["id"].as_str().map(str::to_string),
-            start_chapter_number: last["normalizedIndex"].as_i64(),
+            start_chapter_id: chapters[pos]["id"].as_str().map(str::to_string),
+            start_chapter_number: effective_chapter_number(&chapters, pos),
             requirement,
         });
     }

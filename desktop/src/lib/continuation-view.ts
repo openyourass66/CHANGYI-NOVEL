@@ -69,32 +69,89 @@ export function summarizeRequirement(text: string | null | undefined, maxChars =
   return clean.length > maxChars ? `${clean.slice(0, maxChars)}…` : clean;
 }
 
-export function resolveChapterByNumber<
-  T extends { id: string; normalizedIndex: number; rawTitle: string },
+export type ChapterMatch<T> = {
+  chapter: T;
+  ordinal: number;
+};
+
+/**
+ * 按「全书顺序号（1–N）」或「卷名/章名关键词」定位章节，兼容按卷重新计章号的多卷小说。
+ */
+export function resolveChapterInput<
+  T extends {
+    id: string;
+    normalizedIndex: number;
+    rawTitle: string;
+    volumeTitle?: string | null;
+  },
 >(
   chapters: T[],
-  byNumber: ReadonlyMap<number, T>,
   rawInput: string,
-): { chapter: T | null; error: string | null } {
-  const last = chapters[chapters.length - 1] ?? null;
+): {
+  chapter: T | null;
+  ordinal: number | null;
+  matches: ChapterMatch<T>[];
+  error: string | null;
+} {
+  const total = chapters.length;
+  if (total === 0) {
+    return { chapter: null, ordinal: null, matches: [], error: "项目尚无章节。" };
+  }
   const trimmed = rawInput.trim();
   if (!trimmed) {
-    return { chapter: last, error: last ? null : "项目尚无章节。" };
-  }
-  const num = Number(trimmed);
-  if (!Number.isInteger(num) || num <= 0) {
-    return { chapter: null, error: "请输入正整数章号。" };
-  }
-  const matched = byNumber.get(num) ?? null;
-  if (!matched) {
-    const min = chapters[0]?.normalizedIndex ?? 1;
-    const max = last?.normalizedIndex ?? chapters.length;
+    const last = chapters[total - 1];
     return {
-      chapter: null,
-      error: `未找到第 ${num} 章（当前共 ${chapters.length} 章，范围第 ${min}–${max} 章）。`,
+      chapter: last,
+      ordinal: total,
+      matches: [{ chapter: last, ordinal: total }],
+      error: null,
     };
   }
-  return { chapter: matched, error: null };
+  if (/^\d+$/.test(trimmed)) {
+    const ordinal = Number(trimmed);
+    if (!Number.isInteger(ordinal) || ordinal < 1 || ordinal > total) {
+      return {
+        chapter: null,
+        ordinal: null,
+        matches: [],
+        error: `未找到全书第 ${trimmed} 章（共 ${total} 章，请输入 1–${total}，或输入卷名/章名关键词）。`,
+      };
+    }
+    const matched = chapters[ordinal - 1];
+    return {
+      chapter: matched,
+      ordinal,
+      matches: [{ chapter: matched, ordinal }],
+      error: null,
+    };
+  }
+  const keywords = trimmed
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const matches: ChapterMatch<T>[] = [];
+  for (let i = 0; i < total; i++) {
+    const ch = chapters[i];
+    const haystack = `${ch.volumeTitle ?? ""} ${ch.rawTitle}`.toLowerCase();
+    if (keywords.every((kw) => haystack.includes(kw))) {
+      matches.push({ chapter: ch, ordinal: i + 1 });
+      if (matches.length >= 6) break;
+    }
+  }
+  if (matches.length === 0) {
+    return {
+      chapter: null,
+      ordinal: null,
+      matches: [],
+      error: `未找到包含「${trimmed}」的章节，请尝试输入全书序号（1–${total}）或其他关键词。`,
+    };
+  }
+  return {
+    chapter: matches[0].chapter,
+    ordinal: matches[0].ordinal,
+    matches,
+    error: null,
+  };
 }
 
 export type MemoryUpdateStatus = "none" | "proposed" | "applied";
