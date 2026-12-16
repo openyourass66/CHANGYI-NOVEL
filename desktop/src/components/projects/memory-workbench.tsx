@@ -26,7 +26,13 @@ import {
   type MemoryCategory,
 } from "@/lib/domain";
 import { cn } from "@/lib/utils";
-import type { KeyConflict, KnowledgeView, MemoryEntryView } from "@/lib/memory-view";
+import {
+  formatMemoryScopeLabel,
+  type KeyConflict,
+  type KnowledgeView,
+  type MemoryEntryView,
+  type MemoryLayer,
+} from "@/lib/memory-view";
 import { MemoryEditor, type ChapterOption } from "@/components/projects/memory-editor";
 import { MemoryImportDialog } from "@/components/projects/memory-import-dialog";
 import { KnowledgePanel } from "@/components/projects/knowledge-panel";
@@ -59,6 +65,7 @@ export function MemoryWorkbench({
   initialConflicts,
   initialKnowledge,
   chapters,
+  plans = [],
   focusEntryId = null,
 }: {
   projectId: string;
@@ -68,6 +75,7 @@ export function MemoryWorkbench({
   initialConflicts: KeyConflict[];
   initialKnowledge: KnowledgeView[];
   chapters: ChapterOption[];
+  plans?: { id: string; direction: string }[];
   /** 由 ?entry= 传入时，进入页面后滚动到该条目并短暂高亮。 */
   focusEntryId?: string | null;
 }) {
@@ -75,6 +83,8 @@ export function MemoryWorkbench({
   const [counts, setCounts] = useState(initialCounts);
   const [conflicts, setConflicts] = useState(initialConflicts);
   const [category, setCategory] = useState<CategoryFilter>(ALL);
+  const [layer, setLayer] = useState<MemoryLayer | typeof ALL>(ALL);
+  const [planFilter, setPlanFilter] = useState<string>(ALL);
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<"entries" | "knowledge" | "conflicts">("entries");
   const [loading, setLoading] = useState(false);
@@ -125,12 +135,19 @@ export function MemoryWorkbench({
   }, [focusEntryId]);
 
   const load = useCallback(
-    async (nextCategory: CategoryFilter, nextQuery: string) => {
+    async (
+      nextCategory: CategoryFilter,
+      nextQuery: string,
+      nextLayer: MemoryLayer | typeof ALL = layer,
+      nextPlan: string = planFilter,
+    ) => {
       setLoading(true);
       try {
         const p = new URLSearchParams();
         if (nextCategory !== ALL) p.set("category", nextCategory);
         if (nextQuery.trim()) p.set("q", nextQuery.trim());
+        if (nextLayer !== ALL) p.set("layer", nextLayer);
+        if (nextLayer === "creation" && nextPlan !== ALL) p.set("planId", nextPlan);
         const res = await fetch(`/api/projects/${projectId}/memory?${p.toString()}`, {
           cache: "no-store",
         });
@@ -151,18 +168,30 @@ export function MemoryWorkbench({
         setLoading(false);
       }
     },
-    [projectId],
+    [projectId, layer, planFilter],
   );
 
   function selectCategory(next: CategoryFilter) {
     setCategory(next);
-    void load(next, query);
+    void load(next, query, layer, planFilter);
+  }
+
+  function selectLayer(next: MemoryLayer | typeof ALL) {
+    setLayer(next);
+    const nextPlan = next === "creation" ? planFilter : ALL;
+    if (next !== "creation") setPlanFilter(ALL);
+    void load(category, query, next, nextPlan);
+  }
+
+  function selectPlanFilter(next: string) {
+    setPlanFilter(next);
+    void load(category, query, layer, next);
   }
 
   function onQueryChange(value: string) {
     setQuery(value);
     if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(() => void load(category, value), 300);
+    debounceRef.current = setTimeout(() => void load(category, value, layer, planFilter), 300);
   }
 
   function openCreate() {
@@ -255,18 +284,58 @@ export function MemoryWorkbench({
 
         <TabsContent value="entries" className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative w-full max-w-xs">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
-                aria-hidden
-              />
-              <Input
-                value={query}
-                onChange={(e) => onQueryChange(e.target.value)}
-                placeholder="搜索标题、键或内容"
-                className="pl-8"
-                aria-label="搜索记忆条目"
-              />
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-full max-w-xs sm:w-64">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+                  aria-hidden
+                />
+                <Input
+                  value={query}
+                  onChange={(e) => onQueryChange(e.target.value)}
+                  placeholder="搜索标题、键或内容"
+                  className="pl-8"
+                  aria-label="搜索记忆条目"
+                />
+              </div>
+              <div className="flex items-center gap-1 rounded-md border bg-card p-0.5 text-xs" role="group" aria-label="记忆分层筛选">
+                {(
+                  [
+                    [ALL, "全部"],
+                    ["original", "原著记忆"],
+                    ["creation", "创作记忆"],
+                  ] as const
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => selectLayer(value)}
+                    className={cn(
+                      "rounded px-2.5 py-1 transition-colors",
+                      layer === value
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:bg-muted",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {layer === "creation" && plans.length > 0 && (
+                <select
+                  aria-label="按方向筛选创作记忆"
+                  value={planFilter}
+                  onChange={(e) => selectPlanFilter(e.target.value)}
+                  className="h-8 rounded-md border bg-background px-2 text-xs"
+                >
+                  <option value={ALL}>全部方向</option>
+                  {plans.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.direction.slice(0, 24)}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
             <Button onClick={openCreate}>
               <Plus className="size-4" />
@@ -371,6 +440,15 @@ export function MemoryWorkbench({
                                   </Badge>
                                   <Badge variant="secondary" className="text-xs">
                                     {MEMORY_CATEGORY[e.category]}
+                                  </Badge>
+                                  <Badge
+                                    variant="outline"
+                                    className={cn(
+                                      "text-xs",
+                                      e.layer === "creation" ? toneClass("info") : "text-muted-foreground",
+                                    )}
+                                  >
+                                    {formatMemoryScopeLabel(e)}
                                   </Badge>
                                   {e.revision > 1 && (
                                     <span className="font-mono text-xs text-muted-foreground">

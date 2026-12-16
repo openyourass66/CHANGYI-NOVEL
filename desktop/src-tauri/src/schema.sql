@@ -63,6 +63,9 @@ CREATE TABLE "ContinuationPlan" (
     "relatedThreadsJson" TEXT NOT NULL DEFAULT '[]',
     "status" TEXT NOT NULL DEFAULT 'draft',
     "version" INTEGER NOT NULL DEFAULT 1,
+    "startChapterId" TEXT,
+    "startChapterNumber" INTEGER,
+    "creationRequirement" TEXT NOT NULL DEFAULT '',
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" DATETIME NOT NULL,
     CONSTRAINT "ContinuationPlan_projectId_fkey" FOREIGN KEY ("projectId") REFERENCES "NovelProject" ("id") ON DELETE CASCADE ON UPDATE CASCADE
@@ -109,6 +112,9 @@ CREATE TABLE "MemoryEntry" (
     "content" TEXT NOT NULL,
     "status" TEXT NOT NULL DEFAULT 'unknown',
     "sourceCitationsJson" TEXT NOT NULL DEFAULT '[]',
+    "layer" TEXT NOT NULL DEFAULT 'original',
+    "planId" TEXT,
+    "sourceChaptersJson" TEXT NOT NULL DEFAULT '[]',
     "isUserEdited" BOOLEAN NOT NULL DEFAULT false,
     "revision" INTEGER NOT NULL DEFAULT 1,
     "isCurrent" BOOLEAN NOT NULL DEFAULT true,
@@ -131,6 +137,9 @@ CREATE TABLE "MemoryProposal" (
     "content" TEXT NOT NULL,
     "status" TEXT NOT NULL,
     "citationsJson" TEXT NOT NULL DEFAULT '[]',
+    "layer" TEXT NOT NULL DEFAULT 'original',
+    "planId" TEXT,
+    "sourceChaptersJson" TEXT NOT NULL DEFAULT '[]',
     "targetEntryId" TEXT,
     "reason" TEXT,
     "state" TEXT NOT NULL DEFAULT 'pending',
@@ -212,11 +221,15 @@ CREATE INDEX "DraftChapter_projectId_index_idx" ON "DraftChapter"("projectId", "
 
 CREATE INDEX "MemoryEntry_projectId_category_isCurrent_idx" ON "MemoryEntry"("projectId", "category", "isCurrent");
 
+CREATE INDEX "MemoryEntry_scope_idx" ON "MemoryEntry"("projectId", "layer", "planId", "category", "isCurrent");
+
 CREATE INDEX "MemoryEntry_projectId_key_idx" ON "MemoryEntry"("projectId", "key");
 
 CREATE INDEX "MemoryProposal_draftId_idx" ON "MemoryProposal"("draftId");
 
 CREATE INDEX "MemoryProposal_projectId_state_idx" ON "MemoryProposal"("projectId", "state");
+
+CREATE INDEX "MemoryProposal_scope_idx" ON "MemoryProposal"("projectId", "layer", "planId", "state");
 
 CREATE INDEX "MemoryProposal_runId_idx" ON "MemoryProposal"("runId");
 

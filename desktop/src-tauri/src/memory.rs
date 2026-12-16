@@ -37,7 +37,14 @@ pub fn route(
             let query: HashMap<String, String> = url::form_urlencoded::parse(params.as_bytes())
                 .into_owned()
                 .collect();
-            list(db, project_id, query.get("category"), query.get("q"))
+            list(
+                db,
+                project_id,
+                query.get("category"),
+                query.get("q"),
+                query.get("layer"),
+                query.get("planId"),
+            )
         }
         ("POST", ["api", "projects", project_id, "memory"]) => {
             create(db, project_id, body).map(|entry| json!({"entry":entry}))
@@ -103,7 +110,27 @@ fn labels(db: &Connection, project_id: &str) -> Result<HashMap<String, (String, 
     .collect())
 }
 
-fn to_view(mut row: Value, labels: &HashMap<String, (String, usize)>) -> Value {
+fn plan_labels(db: &Connection, project_id: &str) -> Result<HashMap<String, String>> {
+    Ok(query(
+        db,
+        "SELECT id,direction FROM ContinuationPlan WHERE projectId=?",
+        &[json!(project_id)],
+    )?
+    .into_iter()
+    .filter_map(|row| {
+        Some((
+            row["id"].as_str()?.to_string(),
+            row["direction"].as_str()?.to_string(),
+        ))
+    })
+    .collect())
+}
+
+fn to_view(
+    mut row: Value,
+    labels: &HashMap<String, (String, usize)>,
+    plans: &HashMap<String, String>,
+) -> Value {
     let citations: Vec<Value> =
         serde_json::from_str(row["sourceCitationsJson"].as_str().unwrap_or("[]"))
             .unwrap_or_default();
@@ -122,6 +149,17 @@ fn to_view(mut row: Value, labels: &HashMap<String, (String, usize)>) -> Value {
             })
             .collect(),
     );
+    let layer = row["layer"].as_str().unwrap_or("original").to_string();
+    row["layer"] = json!(layer);
+    row["planTitle"] = row["planId"]
+        .as_str()
+        .and_then(|id| plans.get(id))
+        .map(|title| json!(title))
+        .unwrap_or(Value::Null);
+    let source_chapters: Vec<String> =
+        serde_json::from_str(row["sourceChaptersJson"].as_str().unwrap_or("[]"))
+            .unwrap_or_default();
+    row["sourceChapters"] = json!(source_chapters);
     row
 }
 
@@ -131,8 +169,10 @@ fn entry(db: &Connection, entry_id: &str) -> Result<Value> {
         "SELECT * FROM MemoryEntry WHERE id=?",
         &[json!(entry_id)],
     )?;
-    let labels = labels(db, row["projectId"].as_str().unwrap_or(""))?;
-    Ok(to_view(row, &labels))
+    let project_id = row["projectId"].as_str().unwrap_or("");
+    let labels = labels(db, project_id)?;
+    let plans = plan_labels(db, project_id)?;
+    Ok(to_view(row, &labels, &plans))
 }
 
 fn list(
@@ -140,29 +180,39 @@ fn list(
     project_id: &str,
     category: Option<&String>,
     search: Option<&String>,
+    layer: Option<&String>,
+    plan_id: Option<&String>,
 ) -> Result<Value> {
     exists_project(db, project_id)?;
     let category = category.map(String::as_str).unwrap_or("");
     if !category.is_empty() && !CATEGORIES.contains(&category) {
         return Err("记忆分类无效。".into());
     }
+    let layer = layer.map(String::as_str).unwrap_or("");
+    if !layer.is_empty() && !["original", "creation"].contains(&layer) {
+        return Err("记忆分层无效。".into());
+    }
+    let plan_id = plan_id.map(String::as_str).unwrap_or("");
     let search = search.map(|value| value.trim()).unwrap_or("");
     if search.chars().count() > 200 {
         return Err("搜索内容过长。".into());
     }
     let labels = labels(db, project_id)?;
+    let plans = plan_labels(db, project_id)?;
     let entries: Vec<Value> = query(db,
-        "SELECT * FROM MemoryEntry WHERE projectId=? AND isCurrent=1 AND (?='' OR category=?) AND (?='' OR instr(content,?)>0 OR instr(coalesce(title,''),?)>0 OR instr(coalesce(key,''),?)>0) ORDER BY CASE category WHEN 'summary' THEN 0 WHEN 'thread' THEN 1 WHEN 'character' THEN 2 WHEN 'story-bible' THEN 3 WHEN 'timeline' THEN 4 WHEN 'style' THEN 5 WHEN 'glossary' THEN 6 WHEN 'outline' THEN 7 WHEN 'chapter-note' THEN 8 ELSE 9 END,updatedAt DESC",
-        &[json!(project_id),json!(category),json!(category),json!(search),json!(search),json!(search),json!(search)])?
-        .into_iter().map(|row| to_view(row, &labels)).collect();
-    let counts = query(db, "SELECT category,COUNT(*) AS count FROM MemoryEntry WHERE projectId=? AND isCurrent=1 GROUP BY category", &[json!(project_id)])?
+        "SELECT * FROM MemoryEntry WHERE projectId=? AND isCurrent=1 AND (?='' OR category=?) AND (?='' OR layer=?) AND (?='' OR planId=?) AND (?='' OR instr(content,?)>0 OR instr(coalesce(title,''),?)>0 OR instr(coalesce(key,''),?)>0) ORDER BY CASE category WHEN 'summary' THEN 0 WHEN 'thread' THEN 1 WHEN 'character' THEN 2 WHEN 'story-bible' THEN 3 WHEN 'timeline' THEN 4 WHEN 'style' THEN 5 WHEN 'glossary' THEN 6 WHEN 'outline' THEN 7 WHEN 'chapter-note' THEN 8 ELSE 9 END,updatedAt DESC",
+        &[json!(project_id),json!(category),json!(category),json!(layer),json!(layer),json!(plan_id),json!(plan_id),json!(search),json!(search),json!(search),json!(search)])?
+        .into_iter().map(|row| to_view(row, &labels, &plans)).collect();
+    let counts = query(db, "SELECT category,COUNT(*) AS count FROM MemoryEntry WHERE projectId=? AND isCurrent=1 AND (?='' OR layer=?) AND (?='' OR planId=?) GROUP BY category", &[json!(project_id),json!(layer),json!(layer),json!(plan_id),json!(plan_id)])?
         .into_iter().filter_map(|r| Some((r["category"].as_str()?.to_string(), r["count"].clone())))
         .collect::<serde_json::Map<String, Value>>();
     let all: Vec<Value> = query(db, "SELECT * FROM MemoryEntry WHERE projectId=? AND isCurrent=1 AND key IS NOT NULL ORDER BY updatedAt DESC", &[json!(project_id)])?
-        .into_iter().map(|row| to_view(row, &labels)).collect();
-    let mut grouped: HashMap<(String, String), Vec<Value>> = HashMap::new();
+        .into_iter().map(|row| to_view(row, &labels, &plans)).collect();
+    let mut grouped: HashMap<(String, String, String, String), Vec<Value>> = HashMap::new();
     for row in all {
         let key = (
+            row["layer"].as_str().unwrap_or("original").to_string(),
+            row["planId"].as_str().unwrap_or("").to_string(),
             row["category"].as_str().unwrap_or("").to_string(),
             row["key"].as_str().unwrap_or("").to_string(),
         );
@@ -170,7 +220,7 @@ fn list(
     }
     let conflicts: Vec<Value> = grouped
         .into_iter()
-        .filter_map(|((category, key), entries)| {
+        .filter_map(|((_layer, _plan, category, key), entries)| {
             (entries.len() > 1).then(|| json!({"category":category,"key":key,"entries":entries}))
         })
         .collect();
@@ -264,13 +314,47 @@ fn input(db: &Connection, project_id: &str, body: &Value) -> Result<Input> {
     })
 }
 
+fn citations_chapters(citations_json: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(citations_json) {
+        for item in items {
+            if let Some(cid) = item["chapterId"].as_str().filter(|s| !s.trim().is_empty()) {
+                if !ids.iter().any(|existing| existing == cid) {
+                    ids.push(cid.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
 fn create(db: &mut Connection, project_id: &str, body: &Value) -> Result<Value> {
     exists_project(db, project_id)?;
     let input = input(db, project_id, body)?;
+    let layer = body["layer"]
+        .as_str()
+        .filter(|s| ["original", "creation"].contains(s))
+        .unwrap_or("original");
+    let plan_id = if layer == "creation" {
+        let pid = body["planId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("创作记忆需要指定所属方向。")?;
+        one(
+            db,
+            "SELECT id FROM ContinuationPlan WHERE id=? AND projectId=?",
+            &[json!(pid), json!(project_id)],
+        )
+        .map_err(|_| "指定的续写方向不存在。".to_string())?;
+        Some(pid.to_string())
+    } else {
+        None
+    };
+    let source_chapters = json!(citations_chapters(&input.citations)).to_string();
     let entry_id = id();
     let at = now();
-    execute(db,"INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,isUserEdited,revision,isCurrent,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,1,1,1,?,?)",
-        &[json!(entry_id),json!(project_id),json!(input.category),json!(input.key),json!(input.title),json!(input.content),json!(input.status),json!(input.citations),json!(at),json!(at)])?;
+    execute(db,"INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,layer,planId,sourceChaptersJson,isUserEdited,revision,isCurrent,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,1,1,?,?)",
+        &[json!(entry_id),json!(project_id),json!(input.category),json!(input.key),json!(input.title),json!(input.content),json!(input.status),json!(input.citations),json!(layer),json!(plan_id),json!(source_chapters),json!(at),json!(at)])?;
     entry(db, &entry_id)
 }
 
@@ -317,8 +401,13 @@ fn chain(db: &Connection, entry_id: &str) -> Result<Vec<Value>> {
 
 fn history(db: &Connection, entry_id: &str) -> Result<Vec<Value>> {
     let rows = chain(db, entry_id)?;
-    let labels = labels(db, rows[0]["projectId"].as_str().unwrap_or(""))?;
-    Ok(rows.into_iter().map(|row| to_view(row, &labels)).collect())
+    let project_id = rows[0]["projectId"].as_str().unwrap_or("");
+    let labels = labels(db, project_id)?;
+    let plans = plan_labels(db, project_id)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| to_view(row, &labels, &plans))
+        .collect())
 }
 
 fn append(db: &mut Connection, current: Value, input: Input) -> Result<Value> {
@@ -336,6 +425,21 @@ fn append(db: &mut Connection, current: Value, input: Input) -> Result<Value> {
         .as_str()
         .ok_or("记忆项目无效。")?
         .to_string();
+    let layer = current["layer"].as_str().unwrap_or("original");
+    let plan_id = if layer == "creation" {
+        current["planId"].clone()
+    } else {
+        Value::Null
+    };
+    let derived = citations_chapters(&input.citations);
+    let source_chapters = if !derived.is_empty() {
+        json!(derived).to_string()
+    } else {
+        current["sourceChaptersJson"]
+            .as_str()
+            .unwrap_or("[]")
+            .to_string()
+    };
     let next_id = id();
     let at = now();
     let tx = db.transaction().map_err(|e| e.to_string())?;
@@ -344,8 +448,8 @@ fn append(db: &mut Connection, current: Value, input: Input) -> Result<Value> {
         "UPDATE MemoryEntry SET isCurrent=0 WHERE id=?",
         &[json!(entry_id)],
     )?;
-    execute(&tx,"INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,isUserEdited,revision,isCurrent,supersedesId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,1,?,1,?,?,?)",
-        &[json!(next_id),json!(project_id),json!(input.category),json!(input.key),json!(input.title),json!(input.content),json!(input.status),json!(input.citations),json!(current["revision"].as_i64().unwrap_or(1)+1),json!(entry_id),json!(at),json!(at)])?;
+    execute(&tx,"INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,layer,planId,sourceChaptersJson,isUserEdited,revision,isCurrent,supersedesId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,1,?,?,?)",
+        &[json!(next_id),json!(project_id),json!(input.category),json!(input.key),json!(input.title),json!(input.content),json!(input.status),json!(input.citations),json!(layer),plan_id,json!(source_chapters),json!(current["revision"].as_i64().unwrap_or(1)+1),json!(entry_id),json!(at),json!(at)])?;
     tx.commit().map_err(|e| e.to_string())?;
     entry(db, &next_id)
 }
@@ -530,7 +634,7 @@ fn export(db: &Connection, project_id: &str) -> Result<Value> {
         };
         lines.extend([format!("## {label}"), String::new()]);
         for row in category_rows {
-            let view = to_view(row.clone(), &labels);
+            let view = to_view(row.clone(), &labels, &HashMap::new());
             let heading = view["title"]
                 .as_str()
                 .or_else(|| view["key"].as_str())

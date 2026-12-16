@@ -35,15 +35,17 @@ pub fn run(
         "SELECT * FROM DraftChapter WHERE id=? AND projectId=?",
         &[json!(draft_id), json!(project_id)],
     )?;
+    let plan_id = draft["planId"].as_str().ok_or("草稿方向无效。")?;
+    let scope = context::CreationScope::from_plan(db, project_id, plan_id)?;
     let focus = format!(
-        "{}\n{}\n{}",
-        draft["title"], draft["outlineItemJson"], draft["content"]
+        "{}\n{}\n{}\n{}",
+        scope.requirement, draft["title"], draft["outlineItemJson"], draft["content"]
     );
-    let ctx = context::build_for(db, project_id, if check { 3 } else { 1 }, &focus)?;
+    let ctx = context::build_scoped(db, project_id, if check { 3 } else { 1 }, &focus, &scope)?;
     let history = context::draft_history(
         db,
         project_id,
-        draft["planId"].as_str().ok_or("草稿方向无效。")?,
+        plan_id,
         draft["index"].as_i64().ok_or("草稿章序无效。")?,
         check,
         &focus,
@@ -65,7 +67,11 @@ pub fn run(
         refs.insert(reference, row["id"].clone());
     }
     let system = if check {
-        "你是一名小说编辑，核对续写草稿与既有事实是否自洽。只报告明确的事实冲突或内部矛盾，不提风格建议。每个问题必须给出逐字出现的草稿片段，相关记忆使用 M1、M2 等编号引用。也核对同方向其他续写正文，使用 D1、D2 等编号及逐字片段引用；注意章序和合理状态变化，后章变化不能直接视为前章矛盾。节选未覆盖的内容不能判定为已核对。没有把握就不报告。"
+        if ctx.is_middle_start || !scope.requirement.is_empty() {
+            "你是一名小说编辑，核对续写草稿与起点及之前的原著硬事实、创作要求及本分支已生成正文是否自洽。起点之后的原著仅作参考，草稿偏离起点后原著不视为冲突。只报告明确的事实冲突或内部矛盾，不提风格建议。每个问题必须给出逐字出现的草稿片段，相关记忆使用 M1、M2 等编号引用，同方向其他续写正文使用 D1、D2 等编号及逐字片段引用；注意章序和合理状态变化，节选未覆盖的内容不能判定为已核对。没有把握就不报告。"
+        } else {
+            "你是一名小说编辑，核对续写草稿与既有事实是否自洽。只报告明确的事实冲突或内部矛盾，不提风格建议。每个问题必须给出逐字出现的草稿片段，相关记忆使用 M1、M2 等编号引用。也核对同方向其他续写正文，使用 D1、D2 等编号及逐字片段引用；注意章序和合理状态变化，后章变化不能直接视为前章矛盾。节选未覆盖的内容不能判定为已核对。没有把握就不报告。"
+        }
     } else {
         "你是一名小说编辑，从续写草稿提取相对已有记忆的新事实或变化。唯一依据是草稿与既有记忆，不得编造；已存在的同一条目沿用其标题作为 key；一条一事。参考此前续写正文，不重复已发生且未变化的事实。"
     };
@@ -191,7 +197,7 @@ pub fn run(
                     json!(evidence.to_string()),json!(now()),json!(now())])?;
         }
         let checked = json!({"checkedAt":chrono::Utc::now().to_rfc3339(),"runId":run_id,
-            "promptVersion":"continuity-check@2","issueCount":clean.len()});
+            "promptVersion":"continuity-check@3","issueCount":clean.len()});
         execute(
             &tx,
             "UPDATE DraftChapter SET continuityCheckJson=?,updatedAt=? WHERE id=?",
@@ -278,8 +284,8 @@ pub fn run(
         )?;
         for (category, key, title, content, state) in &clean {
             let existing = if let Some(key) = key {
-                query(&tx,"SELECT id,isUserEdited FROM MemoryEntry WHERE projectId=? AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
-                    &[json!(project_id),json!(category),json!(key)])?.into_iter().next()
+                query(&tx,"SELECT id,isUserEdited FROM MemoryEntry WHERE projectId=? AND layer='creation' AND planId=? AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
+                    &[json!(project_id),json!(plan_id),json!(category),json!(key)])?.into_iter().next()
             } else {
                 None
             };
@@ -297,9 +303,9 @@ pub fn run(
                 .as_ref()
                 .map(|row| row["id"].clone())
                 .unwrap_or(Value::Null);
-            execute(&tx,"INSERT INTO MemoryProposal(id,projectId,runId,draftId,kind,category,key,title,content,status,citationsJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,'[]',?,?,'pending',?,?)",
+            execute(&tx,"INSERT INTO MemoryProposal(id,projectId,runId,draftId,kind,category,key,title,content,status,citationsJson,layer,planId,sourceChaptersJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,'[]','creation',?,'[]',?,?,'pending',?,?)",
                 &[json!(id()),json!(project_id),json!(run_id),json!(draft_id),json!(kind),json!(category),
-                    json!(key),json!(title),json!(content),json!(state),target,
+                    json!(key),json!(title),json!(content),json!(state),json!(plan_id),target,
                     json!(if kind=="conflict"{Some("目标条目已人工修改，需人工裁决。")}else{None}),json!(now()),json!(now())])?;
         }
         proposals::reconcile_draft(&tx, Some(draft_id))?;

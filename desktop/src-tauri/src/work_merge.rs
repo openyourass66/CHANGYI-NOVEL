@@ -22,6 +22,9 @@ pub(crate) fn merge(db: &mut Connection, root: &Path, work_id: &str) -> Result<V
     {
         return Ok(json!({"merge":previous,"alreadyMerged":true}));
     }
+    if crate::works::is_branch_work(&tx, &work)? {
+        return Err("该作品是从中间章节起步的创作分支，首期暂不支持直接并入原著，避免与原著后续章节冲突。".into());
+    }
     let project_id = work["sourceProjectId"]
         .as_str()
         .ok_or("原作已删除，无法并入。")?;
@@ -172,12 +175,16 @@ fn merge_memories(
             .as_ref()
             .map(|row| &row["state"])
             .unwrap_or(&memory["state"]);
-        if state == "accepted" || state == "rejected" {
+        let source_is_creation = source
+            .as_ref()
+            .map(|row| row["layer"].as_str() == Some("creation"))
+            .unwrap_or_else(|| memory["layer"].as_str() == Some("creation"));
+        if state == "rejected" || (state == "accepted" && !source_is_creation) {
             skipped += 1;
             continue;
         }
-        if !query(db,"SELECT id FROM MemoryEntry WHERE projectId=? AND isCurrent=1 AND category=? AND key IS ? AND title IS ? AND content=? AND status=? LIMIT 1", &[json!(project_id),memory["category"].clone(),memory["key"].clone(),memory["title"].clone(),memory["content"].clone(),memory["status"].clone()])?.is_empty() {
-            if let Some(source) = source.as_ref().filter(|source| source["content"] == memory["content"]) {
+        if !query(db,"SELECT id FROM MemoryEntry WHERE projectId=? AND layer='original' AND planId IS NULL AND isCurrent=1 AND category=? AND key IS ? AND title IS ? AND content=? AND status=? LIMIT 1", &[json!(project_id),memory["category"].clone(),memory["key"].clone(),memory["title"].clone(),memory["content"].clone(),memory["status"].clone()])?.is_empty() {
+            if let Some(source) = source.as_ref().filter(|source| source["content"] == memory["content"] && !source_is_creation) {
                 execute(db,"UPDATE MemoryProposal SET state='accepted',updatedAt=? WHERE id=?", &[json!(at),source["id"].clone()])?;
                 crate::proposals::reconcile_draft(db, source["draftId"].as_str())?;
             }
@@ -193,31 +200,33 @@ fn merge_memories(
         let target = if memory["targetEntryId"].is_string()
             && !query(
                 db,
-                "SELECT id FROM MemoryEntry WHERE id=? AND projectId=?",
+                "SELECT id FROM MemoryEntry WHERE id=? AND projectId=? AND layer='original' AND planId IS NULL",
                 &[memory["targetEntryId"].clone(), json!(project_id)],
             )?
             .is_empty()
         {
             memory["targetEntryId"].clone()
         } else if memory["key"].is_string() {
-            query(db,"SELECT id FROM MemoryEntry WHERE projectId=? AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1", &[json!(project_id),memory["category"].clone(),memory["key"].clone()])?.first().map(|row| row["id"].clone()).unwrap_or(Value::Null)
+            query(db,"SELECT id FROM MemoryEntry WHERE projectId=? AND layer='original' AND planId IS NULL AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1", &[json!(project_id),memory["category"].clone(),memory["key"].clone()])?.first().map(|row| row["id"].clone()).unwrap_or(Value::Null)
         } else {
             Value::Null
         };
         let reusable = source.as_ref().filter(|source| {
-            ["category", "key", "title", "content", "status"]
-                .iter()
-                .all(|field| source[*field] == memory[*field])
+            !source_is_creation
+                && ["category", "key", "title", "content", "status"]
+                    .iter()
+                    .all(|field| source[*field] == memory[*field])
         });
         let proposal_id = reusable
             .and_then(|row| row["id"].as_str())
             .map(str::to_string)
             .unwrap_or_else(id);
         let citations = json!([{"chapterId":chapter,"startOffset":0,"endOffset":0,"excerpt":""}]);
+        let source_chapters = json!([chapter]).to_string();
         if reusable.is_some() {
-            execute(db,"UPDATE MemoryProposal SET citationsJson=?,targetEntryId=?,state='pending',updatedAt=? WHERE id=?", &[json!(citations.to_string()),target,json!(at),json!(proposal_id)])?;
+            execute(db,"UPDATE MemoryProposal SET citationsJson=?,sourceChaptersJson=?,targetEntryId=?,layer='original',planId=NULL,state='pending',updatedAt=? WHERE id=?", &[json!(citations.to_string()),json!(source_chapters),target,json!(at),json!(proposal_id)])?;
         } else {
-            execute(db,"INSERT INTO MemoryProposal(id,projectId,chapterId,kind,category,key,title,content,status,citationsJson,targetEntryId,state,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)", &[json!(proposal_id),json!(project_id),json!(chapter),json!(if target.is_null(){"add"}else{"update"}),memory["category"].clone(),memory["key"].clone(),memory["title"].clone(),memory["content"].clone(),memory["status"].clone(),json!(citations.to_string()),target,json!(at),json!(at)])?;
+            execute(db,"INSERT INTO MemoryProposal(id,projectId,chapterId,kind,category,key,title,content,status,citationsJson,layer,planId,sourceChaptersJson,targetEntryId,state,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,'original',NULL,?,?,'pending',?,?)", &[json!(proposal_id),json!(project_id),json!(chapter),json!(if target.is_null(){"add"}else{"update"}),memory["category"].clone(),memory["key"].clone(),memory["title"].clone(),memory["content"].clone(),memory["status"].clone(),json!(citations.to_string()),json!(source_chapters),target,json!(at),json!(at)])?;
         }
         let result = crate::proposals::accept_in_transaction(db, &proposal_id)?;
         if result["proposal"]["state"] == "accepted" {
@@ -226,7 +235,7 @@ fn merge_memories(
             conflicts += 1;
         }
         if let Some(source) = source
-            .filter(|source| source["id"] != proposal_id && source["content"] == memory["content"])
+            .filter(|source| source["id"] != proposal_id && source["content"] == memory["content"] && !source_is_creation)
         {
             execute(
                 db,

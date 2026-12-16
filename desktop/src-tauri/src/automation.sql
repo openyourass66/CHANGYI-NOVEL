@@ -54,7 +54,9 @@ CREATE TABLE IF NOT EXISTS NativeWork (
  sourceProjectName TEXT NOT NULL,
  direction TEXT NOT NULL,
  generatedAt INTEGER NOT NULL,
- deletedAt INTEGER
+ deletedAt INTEGER,
+ startChapterId TEXT,
+ startChapterNumber INTEGER
 );
 CREATE TABLE IF NOT EXISTS NativeWorkChapter (
  id TEXT PRIMARY KEY,
@@ -88,4 +90,10 @@ CREATE TABLE IF NOT EXISTS NativePlanNumbering (
 CREATE TABLE IF NOT EXISTS NativeWorkNumbering (
  workId TEXT PRIMARY KEY REFERENCES NativeWork(id) ON DELETE CASCADE,
  firstNumber INTEGER NOT NULL CHECK(firstNumber>0)
+);
+CREATE TABLE IF NOT EXISTS NativeCreationSettings (
+ projectId TEXT PRIMARY KEY REFERENCES NovelProject(id) ON DELETE CASCADE,
+ startChapterId TEXT REFERENCES Chapter(id) ON DELETE SET NULL,
+ requirement TEXT NOT NULL DEFAULT '',
+ updatedAt INTEGER NOT NULL
 );

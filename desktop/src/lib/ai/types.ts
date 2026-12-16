@@ -96,6 +96,10 @@ export type ProposalView = {
   content: string;
   status: MemoryStatus;
   citations: CitationView[];
+  layer?: "original" | "creation";
+  planId?: string | null;
+  planTitle?: string | null;
+  sourceChapters?: string[];
   targetEntryId: string | null;
   reason: string | null;
   state: ProposalState;

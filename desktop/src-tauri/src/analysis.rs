@@ -330,14 +330,30 @@ fn task_units(
             "SELECT id FROM NovelProject WHERE id=?",
             &[json!(project_id)],
         )?;
-        if query(
+        if task == "book-synthesis" {
+            if query(
+                db,
+                "SELECT id FROM MemoryEntry WHERE projectId=? AND layer='original' AND isCurrent=1 LIMIT 1",
+                &[json!(project_id)],
+            )?
+            .is_empty()
+            {
+                return Err("还没有记忆条目可供参考，请先运行「逐章抽取」。".into());
+            }
+        } else if query(
             db,
-            "SELECT id FROM MemoryEntry WHERE projectId=? AND isCurrent=1 LIMIT 1",
+            "SELECT id FROM Chapter WHERE projectId=? LIMIT 1",
             &[json!(project_id)],
         )?
         .is_empty()
+            && query(
+                db,
+                "SELECT id FROM MemoryEntry WHERE projectId=? AND isCurrent=1 LIMIT 1",
+                &[json!(project_id)],
+            )?
+            .is_empty()
         {
-            return Err("还没有记忆条目可供参考，请先运行「逐章抽取」。".into());
+            return Err("还没有可供参考的章节或记忆条目，请先导入原著。".into());
         }
         if matches!(task, "continuity-check" | "draft-memory") {
             let payload = &body["payload"];
@@ -666,9 +682,18 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
     let stored = json!({"payload":payload,"units":units});
     let run_id = id();
     let at = now();
+    let prompt_version = match task {
+        "chapter-extract" => "chapter-extract@2",
+        "direction" => "direction@2",
+        "outline" => "outline@3",
+        "draft" => "draft@3",
+        "continuity-check" => "continuity-check@3",
+        "draft-memory" => "draft-memory@2",
+        _ => "book-synthesis@1",
+    };
     execute(db,"INSERT INTO AnalysisRun(id,projectId,taskType,inputRangeJson,modelProfileId,promptVersion,status,usageJson,progressJson,authorizedAt,createdAt,updatedAt) VALUES(?,?,?,?,?,?,'pending','{}',?,?,?,?)",
         &[json!(run_id),json!(project_id),json!(task),json!(stored.to_string()),json!(profile_id),
-            json!(if matches!(task,"outline"|"draft"){format!("{task}@2")}else if task=="chapter-extract"{"chapter-extract@2".into()}else{format!("{task}@1")}),json!(seed(units.len()).to_string()),
+            json!(prompt_version),json!(seed(units.len()).to_string()),
             if profile.is_local{Value::Null}else{json!(at)},json!(at),json!(at)])?;
     if body["workflowId"].is_null() {
         spawn(root.to_path_buf(), run_id.clone());
@@ -1472,7 +1497,7 @@ fn proposal(
         return Ok(false);
     }
     let project_id = chapter["projectId"].as_str().ok_or("章节项目无效。")?;
-    let existing=query(db,"SELECT id,isUserEdited,content,status FROM MemoryEntry WHERE projectId=? AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
+    let existing=query(db,"SELECT id,isUserEdited,content,status FROM MemoryEntry WHERE projectId=? AND layer='original' AND planId IS NULL AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
         &[json!(project_id),json!(category),json!(key)])?.into_iter().next();
     if existing.as_ref().is_some_and(|row| {
         row["content"].as_str().unwrap_or("").trim() == content.trim()
@@ -1480,7 +1505,7 @@ fn proposal(
     }) {
         return Ok(false);
     }
-    let pending = query(db,"SELECT id FROM MemoryProposal WHERE projectId=? AND category=? AND key=? AND state='pending' AND draftId IS NULL AND TRIM(content)=? AND status=? LIMIT 1",
+    let pending = query(db,"SELECT id FROM MemoryProposal WHERE projectId=? AND layer='original' AND planId IS NULL AND category=? AND key=? AND state='pending' AND draftId IS NULL AND TRIM(content)=? AND status=? LIMIT 1",
         &[json!(project_id),json!(category),json!(key),json!(content.trim()),json!(status)])?;
     if !pending.is_empty() {
         return Ok(false);
@@ -1503,10 +1528,14 @@ fn proposal(
         .iter()
         .filter_map(|excerpt| citation(chapter, excerpt))
         .collect::<Vec<_>>();
-    execute(db,"INSERT INTO MemoryProposal(id,projectId,runId,chapterId,kind,category,key,title,content,status,citationsJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)",
+    let source_chapters = chapter["id"]
+        .as_str()
+        .map(|cid| json!([cid]).to_string())
+        .unwrap_or_else(|| "[]".into());
+    execute(db,"INSERT INTO MemoryProposal(id,projectId,runId,chapterId,kind,category,key,title,content,status,citationsJson,layer,planId,sourceChaptersJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,'original',NULL,?,?,?,'pending',?,?)",
         &[json!(id()),json!(project_id),json!(run_id),chapter["id"].clone(),json!(kind),
             json!(category),json!(key),json!(title),json!(content),json!(status),json!(json!(citations).to_string()),
-            target,json!(if kind=="conflict"{Some("目标条目已人工修改，需人工裁决。")}else{None}),json!(now()),json!(now())])?;
+            json!(source_chapters),target,json!(if kind=="conflict"{Some("目标条目已人工修改，需人工裁决。")}else{None}),json!(now()),json!(now())])?;
     Ok(true)
 }
 
@@ -1779,13 +1808,22 @@ fn run_book(
             list("ambiguities").join("\n"),
         ),
     ];
+    let all_chapter_ids: Vec<String> = query(
+        db,
+        "SELECT id FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        &[json!(project_id)],
+    )?
+    .into_iter()
+    .filter_map(|row| row["id"].as_str().map(str::to_string))
+    .collect();
+    let source_chapters = json!(all_chapter_ids).to_string();
     let tx = db.transaction().map_err(|e| e.to_string())?;
     let mut count = 0;
     for (key, title, content) in candidates {
         if content.trim().is_empty() {
             continue;
         }
-        let existing=query(&tx,"SELECT id,isUserEdited FROM MemoryEntry WHERE projectId=? AND category='summary' AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
+        let existing=query(&tx,"SELECT id,isUserEdited FROM MemoryEntry WHERE projectId=? AND layer='original' AND planId IS NULL AND category='summary' AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
             &[json!(project_id),json!(key)])?.into_iter().next();
         let target = existing
             .as_ref()
@@ -1801,9 +1839,9 @@ fn run_book(
         } else {
             "add"
         };
-        execute(&tx,"INSERT INTO MemoryProposal(id,projectId,runId,kind,category,key,title,content,status,citationsJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,?,?,'summary',?,?,?,'inferred','[]',?,?,'pending',?,?)",
+        execute(&tx,"INSERT INTO MemoryProposal(id,projectId,runId,kind,category,key,title,content,status,citationsJson,layer,planId,sourceChaptersJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,?,?,'summary',?,?,?,'inferred','[]','original',NULL,?,?,?,'pending',?,?)",
             &[json!(id()),json!(project_id),json!(run_id),json!(kind),json!(key),json!(title),json!(content),
-                target,json!(if kind=="conflict"{Some("目标条目已人工修改，需人工裁决。")}else{None}),json!(now()),json!(now())])?;
+                json!(source_chapters),target,json!(if kind=="conflict"{Some("目标条目已人工修改，需人工裁决。")}else{None}),json!(now()),json!(now())])?;
         count += 1;
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -1816,11 +1854,22 @@ fn run_direction(
     run_id: &str,
     project_id: &str,
 ) -> Result<(usize, Value)> {
-    let ctx = context::build(db, project_id, 2)?;
-    if ctx.memory_count == 0 {
-        return Err("还没有记忆条目可供参考。".into());
+    let snap = crate::continuation::creation_snapshot(db, project_id)?;
+    let scope = context::CreationScope {
+        start_chapter_id: snap.start_chapter_id.clone(),
+        start_chapter_number: snap.start_chapter_number,
+        requirement: snap.requirement.clone(),
+        plan_id: None,
+    };
+    let ctx = context::build_scoped(db, project_id, 2, &scope.requirement, &scope)?;
+    if ctx.memory_count == 0 && ctx.before_chapter_count == 0 {
+        return Err("还没有可供参考的章节或记忆条目。".into());
     }
-    let system="你是一名小说策划，负责在既有故事之上提出可选续写方向。每个方向必须扎根于记忆与最近原文，不得凭空引入新设定。方向之间应有显著差异；只提出方向，不写正文或章纲，不替作者拍板。";
+    let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
+        "你是一名小说策划，负责在指定创作起点之上提出可选创作方向。起点及之前的原著剧情与记忆是已经发生的硬事实，不得推翻；若作者给出创作要求，在起点之后范围内必须优先遵循创作要求；起点之后的原著仅作参考，不再强制续写或继承，可按创作要求修改或改写。方向之间应有显著差异；只提出方向，不写正文或章纲，不替作者拍板。"
+    } else {
+        "你是一名小说策划，负责在既有故事之上提出可选续写方向。每个方向必须扎根于记忆与最近原文，不得凭空引入新设定。方向之间应有显著差异；只提出方向，不写正文或章纲，不替作者拍板。"
+    };
     let prompt=format!("{}\n\n请提出 3 个差异明显的续写方向，只返回 JSON：{{\"candidates\":[{{\"direction\":string,\"summary\":string,\"relatedThreads\":[string]}}]}}。direction 用一句话命名；summary 说明核心冲突、人物选择与既有悬念关系；relatedThreads 使用已有记忆中的线索标题。",ctx.text);
     let (output, usage) =
         model::request_tracked(db, run_id, profile, system, &prompt, 8192, "direction")?;
@@ -1866,8 +1915,13 @@ fn run_direction(
     }
     let tx = db.transaction().map_err(|e| e.to_string())?;
     for (direction, summary, related) in &clean {
-        execute(&tx,"INSERT INTO ContinuationPlan(id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,createdAt,updatedAt) VALUES(?,?,?,?,'[]',?,'draft',1,?,?)",
-            &[json!(id()),json!(project_id),json!(direction),json!(summary),json!(related),json!(now()),json!(now())])?;
+        let plan_id = id();
+        execute(&tx,"INSERT INTO ContinuationPlan(id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,createdAt,updatedAt) VALUES(?,?,?,?,'[]',?,'draft',1,?,?,?,?,?)",
+            &[json!(plan_id),json!(project_id),json!(direction),json!(summary),json!(related),
+                json!(snap.start_chapter_id),json!(snap.start_chapter_number),json!(snap.requirement),json!(now()),json!(now())])?;
+        if let Some(start_num) = snap.start_chapter_number.filter(|n| *n > 0) {
+            crate::chapter_titles::save_plan(&tx, &plan_id, start_num + 1)?;
+        }
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok((clean.len(), usage))
@@ -1909,20 +1963,25 @@ fn run_outline(
     if !(1..=30).contains(&count) {
         return Err("章纲目标数量无效。".into());
     }
+    let scope = context::CreationScope::from_plan(db, project_id, &plan_id)?;
     let focus = format!(
-        "{}\n{}\n{}",
-        plan["direction"], plan["summary"], plan["relatedThreadsJson"]
+        "{}\n{}\n{}\n{}",
+        scope.requirement, plan["direction"], plan["summary"], plan["relatedThreadsJson"]
     );
-    let ctx = context::build_for(db, project_id, 2, &focus)?;
+    let ctx = context::build_scoped(db, project_id, 2, &focus, &scope)?;
     let direction = plan["direction"].as_str().unwrap_or("");
     let summary = plan["summary"].as_str().unwrap_or("");
-    let system="你是一名小说结构师，负责为已选定方向排出接下来若干章的章纲。严格服务于方向，每章推进核心冲突；不得推翻既有事实。只排章纲，不写正文。title 只填写纯章名，不要包含“第几章”、序号或 Markdown 标记。若作者要求与既有事实存在明确冲突，返回 conflicts 并令 chapters 为空。";
+    let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
+        "你是一名小说结构师，负责为已选定方向从指定起点排出接下来若干章的章纲。起点及之前的原著剧情与记忆是不可推翻的硬事实；起点之后的原著仅作参考，允许按创作要求修改、删除或改写，不视为冲突。严格服务于创作要求与方向，每章推进核心冲突；只排章纲，不写正文。title 只填写纯章名，不要包含“第几章”、序号或 Markdown 标记。仅当作者要求与起点及之前的原著硬事实存在明确冲突时，返回 conflicts 并令 chapters 为空。"
+    } else {
+        "你是一名小说结构师，负责为已选定方向排出接下来若干章的章纲。严格服务于方向，每章推进核心冲突；不得推翻既有事实。只排章纲，不写正文。title 只填写纯章名，不要包含“第几章”、序号或 Markdown 标记。若作者要求与既有事实存在明确冲突，返回 conflicts 并令 chapters 为空。"
+    };
     let length_instruction = if automatic {
         "请根据方向、故事记忆和本段剧情目标智能安排章数，通常 3–8 章，最多 30 章；以自然完成本段剧情为准，不凑章数，并在 notes 中说明篇幅安排理由".to_string()
     } else {
         format!("请为这个方向排出接下来 {count} 章的章纲")
     };
-    let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n方向说明中的剧情目标、人物选择、节奏和禁用情节均需遵循；未来构思不能当作已经发生的故事事实。\n\n{}，只返回 JSON：{{\"chapters\":[{{\"title\":string,\"summary\":string,\"beats\":[string],\"relatedThreads\":[string]}}],\"notes\":string,\"conflicts\":[string]}}。如有与既有事实明确冲突，请在 conflicts 逐条指出，并令 chapters 为空。",ctx.text,direction,summary,length_instruction);
+    let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n方向说明与创作要求中的剧情目标、人物选择、节奏和禁用情节均需遵循；未来构思不能当作已经发生的故事事实。\n\n{}（从第 {} 章起排），只返回 JSON：{{\"chapters\":[{{\"title\":string,\"summary\":string,\"beats\":[string],\"relatedThreads\":[string]}}],\"notes\":string,\"conflicts\":[string]}}。仅当与起点及之前的既有硬事实明确冲突时，请在 conflicts 逐条指出，并令 chapters 为空。",ctx.text,direction,summary,length_instruction,first_number);
     let (output, usage) =
         model::request_tracked(db, run_id, profile, system, &prompt, 8192, "outline")?;
     if one(
@@ -2016,8 +2075,12 @@ fn run_draft(
         .clone();
     let before=query(db,"SELECT id,version FROM DraftChapter WHERE projectId=? AND planId=? AND \"index\"=? LIMIT 1",
         &[json!(project_id),json!(plan_id),json!(index)])?.into_iter().next();
-    let focus = format!("{}\n{}\n{}", plan["direction"], plan["summary"], item);
-    let ctx = context::build_for(db, project_id, 3, &focus)?;
+    let scope = context::CreationScope::from_plan(db, project_id, &plan_id)?;
+    let focus = format!(
+        "{}\n{}\n{}\n{}",
+        scope.requirement, plan["direction"], plan["summary"], item
+    );
+    let ctx = context::build_scoped(db, project_id, 3, &focus, &scope)?;
     let history = context::draft_history(db, project_id, &plan_id, index, false, &focus)?;
     let beats = max_strings(&item, "beats", 20)
         .into_iter()
@@ -2029,7 +2092,11 @@ fn run_draft(
         "【本方向此前正文（按章序节选，未发生的章纲不是事实）】\n{}",
         history.text
     );
-    let system="你是一名小说续写者，负责按既定章纲写出这一章的正文。严格承接已确认的故事事实，与前情保持连贯；只写本章，不提前写后章，不写总结或作者按；title 只填写纯章名，不含章号；content 不要重复章节标题或章号；遵循方向说明中的目标、节奏和禁用情节。";
+    let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
+        "你是一名小说续写者，负责按既定章纲写出这一章的正文。起点及之前的原著事实不可推翻；在起点之后范围内，优先遵循创作要求和本分支已生成正文与创作记忆，起点之后的原著仅作参考。只写本章，不提前写后章，不写总结或作者按；title 只填写纯章名，不含章号；content 不要重复章节标题或章号。"
+    } else {
+        "你是一名小说续写者，负责按既定章纲写出这一章的正文。严格承接已确认的故事事实，与前情保持连贯；只写本章，不提前写后章，不写总结或作者按；title 只填写纯章名，不含章号；content 不要重复章节标题或章号；遵循方向说明中的目标、节奏和禁用情节。"
+    };
     let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n【本章章纲（第 {} 章）】\n标题：{}\n走向：{}\n关键节拍：\n{}\n承接线索：{}\n{}\n请写出本章正文，只返回 JSON：{{\"title\":string,\"content\":string}}。content 为 1800–3500 字（不含空白）的自然段正文，不含元信息或 Markdown 标记。",
         ctx.text,plan["direction"].as_str().unwrap_or(""),plan["summary"].as_str().unwrap_or(""),
         crate::chapter_titles::plan_first(db, &plan_id)? + index - 1,crate::chapter_titles::display_title(&item["title"]),item["summary"].as_str().unwrap_or(""),beats,related,previous_text);

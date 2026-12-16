@@ -23,6 +23,17 @@ export type OutlineItem = {
 
 export type PlanStatus = "draft" | "active" | "done";
 
+export type CreationSettingsView = {
+  startChapterId: string | null;
+  configuredStartChapterId?: string | null;
+  startChapterNumber: number | null;
+  startChapterTitle: string | null;
+  isDefaultLastChapter: boolean;
+  startChapterMissing?: boolean;
+  requirement: string;
+  updatedAt: string | null;
+};
+
 export type ContinuationPlanView = {
   id: string;
   projectId: string;
@@ -34,9 +45,29 @@ export type ContinuationPlanView = {
   version: number;
   draftCount: number;
   firstChapterNumber?: number;
+  startChapterId?: string | null;
+  startChapterNumber?: number | null;
+  startChapterTitle?: string | null;
+  creationRequirement?: string;
+  isBranch?: boolean;
   createdAt: string;
   updatedAt: string;
 };
+
+export function formatPlanStartLabel(plan: Pick<ContinuationPlanView, "startChapterNumber" | "startChapterTitle" | "isBranch">): string {
+  if (plan.startChapterNumber && plan.startChapterNumber > 0) {
+    return plan.isBranch
+      ? `从第 ${plan.startChapterNumber} 章开始（创作分支）`
+      : `从第 ${plan.startChapterNumber} 章开始`;
+  }
+  return "全书末尾续写";
+}
+
+export function summarizeRequirement(text: string | null | undefined, maxChars = 90): string {
+  const clean = (text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > maxChars ? `${clean.slice(0, maxChars)}…` : clean;
+}
 
 export type MemoryUpdateStatus = "none" | "proposed" | "applied";
 

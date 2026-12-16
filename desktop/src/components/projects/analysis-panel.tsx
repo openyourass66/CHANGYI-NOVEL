@@ -499,6 +499,16 @@ export function AnalysisPanel({
                       {MEMORY_STATUS[p.status]}
                     </Badge>
                     <span className="font-medium">{p.title || p.key || "（无标题）"}</span>
+                    <Badge
+                      variant="outline"
+                      className={p.layer === "creation" ? toneClass("info") : "text-xs font-normal text-muted-foreground"}
+                    >
+                      {p.layer === "creation"
+                        ? p.planTitle
+                          ? `创作记忆 · ${p.planTitle}`
+                          : "创作记忆"
+                        : "原著记忆"}
+                    </Badge>
                     {p.draftLabel && (
                       <Badge variant="outline" className="text-xs font-normal">
                         来自续写草稿 · {p.draftLabel}

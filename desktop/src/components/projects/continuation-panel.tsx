@@ -40,13 +40,20 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { PLAN_STATUS_LABEL, PLAN_STATUS_TONE } from "@/lib/continuation-view";
+import {
+  PLAN_STATUS_LABEL,
+  PLAN_STATUS_TONE,
+  formatPlanStartLabel,
+  summarizeRequirement,
+} from "@/lib/continuation-view";
 import type {
   ContinuationPlanView,
+  CreationSettingsView,
   DraftChapterView,
   OutlineItem,
   AutomaticContinuationProgress,
 } from "@/lib/continuation-view";
+import type { ChapterSummary } from "@/lib/chapters-view";
 import type { ProfileView } from "@/lib/ai/profiles";
 import type { RunStatusView } from "@/lib/ai/runner";
 import type { TaskSummary } from "@/lib/ai/tasks/registry";
@@ -81,6 +88,8 @@ type Editing = { planId: string; items: OutlineItem[] };
 export function ContinuationPanel({
   projectId,
   projectName,
+  chapters = [],
+  initialCreation = null,
   profiles,
   tasks,
   initialPlans,
@@ -95,6 +104,8 @@ export function ContinuationPanel({
 }: {
   projectId: string;
   projectName: string;
+  chapters?: ChapterSummary[];
+  initialCreation?: CreationSettingsView | null;
   profiles: ProfileView[];
   tasks: TaskSummary[];
   initialPlans: ContinuationPlanView[];
@@ -107,6 +118,18 @@ export function ContinuationPanel({
   automationActive?: boolean;
   automationProgress?: AutomaticContinuationProgress;
 }) {
+  const lastChapterId = chapters[chapters.length - 1]?.id ?? "";
+  const [startChapterId, setStartChapterId] = useState(
+    () => initialCreation?.startChapterId ?? lastChapterId,
+  );
+  const [requirement, setRequirement] = useState(
+    () => initialCreation?.requirement ?? "",
+  );
+  const [savingCreation, setSavingCreation] = useState(false);
+  const [savedCreation, setSavedCreation] = useState({
+    startChapterId: initialCreation?.startChapterId ?? lastChapterId,
+    requirement: initialCreation?.requirement ?? "",
+  });
   const [profileId, setProfileId] = useState(
     () => profiles.find((p) => p.isDefault)?.id ?? profiles[0]?.id ?? "",
   );
@@ -414,10 +437,44 @@ export function ContinuationPanel({
     }
   }
 
+  const creationDirty =
+    startChapterId !== savedCreation.startChapterId ||
+    requirement !== savedCreation.requirement;
+
+  async function saveCreationSettings() {
+    if (requirement.length > 10000) {
+      notify.error("创作要求最多 10,000 字。");
+      return;
+    }
+    setSavingCreation(true);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/creation`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          startChapterId: startChapterId || null,
+          requirement,
+        }),
+      });
+      const data = (await res.json()) as { creation?: CreationSettingsView; error?: string };
+      if (!res.ok || !data.creation) throw new Error(data.error ?? "保存创作配置失败");
+      const nextStart = data.creation.startChapterId ?? lastChapterId;
+      const nextReq = data.creation.requirement ?? "";
+      setStartChapterId(nextStart);
+      setRequirement(nextReq);
+      setSavedCreation({ startChapterId: nextStart, requirement: nextReq });
+      notify.success("已保存创作起点与创作要求（将应用于之后新建的方向）");
+    } catch (error) {
+      notify.error(error instanceof Error ? error.message : "保存创作配置失败");
+    } finally {
+      setSavingCreation(false);
+    }
+  }
+
   const blocked =
     showOutlineCount && targetPlan && targetPlan.draftCount > 0
       ? `当前方向已有 ${targetPlan.draftCount} 章草稿。为避免旧草稿错配新章纲，请先导出需要保留的草稿并删除该方向的现有草稿。`
-      : needsPlan && !hasMemory ? REQUIREMENT_HINT.memory : activeStage?.hint ?? null;
+      : needsPlan && !hasMemory && chapters.length === 0 ? REQUIREMENT_HINT.memory : activeStage?.hint ?? null;
 
   return (
     <div className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 lg:px-6">
@@ -428,6 +485,82 @@ export function ContinuationPanel({
           {onAutoContinue ? "配置模型和章数后，选定方向即可自动完成章纲、正文、检查与记忆提取。已有章纲和正文会保留。" : "确定续写方向 → 排章纲 → 写草稿 → 核对并提取记忆变化。方向可以自己填写，也可以由 AI 生成。"}
         </p>
       </header>
+
+      {/* 创作起点与创作要求（项目级设置，新建方向时固化快照） */}
+      {chapters.length > 0 && (
+        <Card aria-label="创作起点与要求配置">
+          <CardContent className="space-y-4 py-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h2 className="text-sm font-medium">创作起点与创作要求</h2>
+                <p className="text-xs text-muted-foreground">
+                  起点及之前的原著剧情视为已发生硬事实（不可推翻）；起点之后原著仅供参考，优先遵循创作要求与本分支新剧情。修改只影响之后新建的方向，不影响已有方向。
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant={creationDirty ? "default" : "outline"}
+                disabled={savingCreation || runActive || requirement.length > 10000}
+                onClick={() => void saveCreationSettings()}
+              >
+                {savingCreation ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />}
+                {creationDirty ? "保存配置" : "已保存"}
+              </Button>
+            </div>
+            {initialCreation?.startChapterMissing && (
+              <p role="alert" className="text-xs text-warning">
+                此前设置的创作起点章节已不存在，已回退到当前末章，请确认并重新保存。
+              </p>
+            )}
+            <div className="grid gap-4 md:grid-cols-[280px_minmax(0,1fr)]">
+              <div className="space-y-1.5">
+                <Label htmlFor="cn-start-chapter">创作起点</Label>
+                <Select
+                  value={startChapterId}
+                  onValueChange={setStartChapterId}
+                  disabled={runActive || savingCreation}
+                >
+                  <SelectTrigger id="cn-start-chapter">
+                    <SelectValue placeholder="选择创作起点章节" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {chapters.map((ch) => (
+                      <SelectItem key={ch.id} value={ch.id}>
+                        第 {ch.normalizedIndex} 章 · {ch.rawTitle}
+                        {ch.id === lastChapterId ? "（默认末章）" : ""}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  从中间章节起步时，新章从起点下一章起编号，作为独立创作分支。
+                </p>
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label htmlFor="cn-requirement">创作要求（可选）</Label>
+                  <span className="text-xs text-muted-foreground">
+                    {requirement.length} / 10000
+                  </span>
+                </div>
+                <Textarea
+                  id="cn-requirement"
+                  rows={3}
+                  value={requirement}
+                  disabled={runActive || savingCreation}
+                  onChange={(e) => setRequirement(e.target.value)}
+                  placeholder="描述希望增加、修改或保留的剧情（例如：从第 20 章改写，主角不赴京而转向江南追查旧案；保留配角苏青的伏笔）。"
+                />
+              </div>
+            </div>
+            {!hasMemory && (
+              <p className="text-xs text-muted-foreground">
+                提示：当前尚未生成故事记忆，可直接凭起点前原文开始创作；先到「理解分析」抽取记忆有助于提升长篇一致性。
+              </p>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {/* 步骤轨 + 当前步骤配置 */}
       <Card>
@@ -632,10 +765,21 @@ export function ContinuationPanel({
                         <Badge variant="secondary" className="text-xs">
                           v{plan.version}
                         </Badge>
-
+                        <Badge
+                          variant="outline"
+                          className={plan.isBranch ? toneClass("info") : "text-xs text-muted-foreground"}
+                        >
+                          {formatPlanStartLabel(plan)}
+                        </Badge>
                       </div>
 
                       <p className="font-medium">{plan.direction}</p>
+                      {plan.creationRequirement && (
+                        <p className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                          <span className="font-medium text-foreground">创作要求：</span>
+                          {summarizeRequirement(plan.creationRequirement, 140)}
+                        </p>
+                      )}
                       {plan.summary && (
                         <p className="text-sm whitespace-pre-wrap text-muted-foreground">
                           {plan.summary}
@@ -693,6 +837,11 @@ export function ContinuationPanel({
 
       {taskType === "outline" && <Card aria-label="章纲结果"><CardContent className="space-y-4 py-5">
         <h2 className="font-medium">所选方向的章纲</h2>
+        {targetPlan?.isBranch && targetPlan.startChapterNumber && (
+          <p className="rounded-md border border-primary/25 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
+            当前为从第 {targetPlan.startChapterNumber} 章起步的创作分支，新章从第 {targetPlan.firstChapterNumber ?? targetPlan.startChapterNumber + 1} 章起编号（与原著后续章节编号重合属于独立分支的正常显示）。
+          </p>
+        )}
         {targetPlan ? (() => {
           const plan = targetPlan;
           const isEditing = editing?.planId === plan.id;

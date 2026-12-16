@@ -1483,17 +1483,34 @@ fn existing_prisma_schema_is_accepted_without_rebuilding_it() {
     .unwrap();
     drop(old);
     let db = database::open(dir.path()).unwrap();
+    let altered = ["ContinuationPlan", "MemoryEntry", "MemoryProposal"];
     for original in schema {
-        assert_eq!(
-            database::one(
-                &db,
-                "SELECT name,sql FROM sqlite_master WHERE name=?",
-                &[original["name"].clone()]
-            )
-            .unwrap(),
-            original
-        );
+        let name = original["name"].as_str().unwrap_or("");
+        let current = database::one(
+            &db,
+            "SELECT name,sql FROM sqlite_master WHERE name=?",
+            &[original["name"].clone()],
+        )
+        .unwrap();
+        if altered.contains(&name) {
+            // 仅通过幂等 ALTER TABLE 增量加列，不重建原表。
+            let old_sql = original["sql"].as_str().unwrap_or("");
+            let new_sql = current["sql"].as_str().unwrap_or("");
+            assert!(new_sql.contains(&format!("CREATE TABLE \"{name}\"")));
+            assert!(old_sql.len() < new_sql.len());
+        } else {
+            assert_eq!(current, original);
+        }
     }
+    assert!(db
+        .prepare("SELECT startChapterId,startChapterNumber,creationRequirement FROM ContinuationPlan LIMIT 0")
+        .is_ok());
+    assert!(db
+        .prepare("SELECT layer,planId,sourceChaptersJson FROM MemoryEntry LIMIT 0")
+        .is_ok());
+    assert!(db
+        .prepare("SELECT layer,planId,sourceChaptersJson FROM MemoryProposal LIMIT 0")
+        .is_ok());
     assert_eq!(
         database::one(&db, "SELECT name FROM NovelProject WHERE id='old'", &[]).unwrap()["name"],
         "旧项目"

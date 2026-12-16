@@ -75,10 +75,22 @@ fn draft_labels(db: &Connection, project_id: &str) -> Result<HashMap<String, Str
     .collect())
 }
 
+fn plan_labels(db: &Connection, project_id: &str) -> Result<HashMap<String, String>> {
+    Ok(query(
+        db,
+        "SELECT id,direction FROM ContinuationPlan WHERE projectId=?",
+        &[json!(project_id)],
+    )?
+    .into_iter()
+    .filter_map(|row| Some((row["id"].as_str()?.to_string(), row["direction"].as_str()?.to_string())))
+    .collect())
+}
+
 fn view(
     row: Value,
     chapters: &HashMap<String, (String, usize)>,
     drafts: &HashMap<String, String>,
+    plans: &HashMap<String, String>,
 ) -> Value {
     let citations: Vec<Value> =
         serde_json::from_str(row["citationsJson"].as_str().unwrap_or("[]")).unwrap_or_default();
@@ -98,10 +110,19 @@ fn view(
     let draft_label = row["draftId"]
         .as_str()
         .map(|id| drafts.get(id).cloned().unwrap_or("（草稿已删除）".into()));
+    let layer = row["layer"].as_str().unwrap_or("original");
+    let plan_id = row["planId"].clone();
+    let plan_title = row["planId"]
+        .as_str()
+        .and_then(|id| plans.get(id).cloned());
+    let source_chapters: Vec<String> =
+        serde_json::from_str(row["sourceChaptersJson"].as_str().unwrap_or("[]"))
+            .unwrap_or_default();
     json!({
         "id":row["id"],"runId":row["runId"],"chapterId":row["chapterId"],"draftId":row["draftId"],
         "draftLabel":draft_label,"kind":row["kind"],"category":row["category"],"key":row["key"],
         "title":row["title"],"content":row["content"],"status":row["status"],"citations":citations,
+        "layer":layer,"planId":plan_id,"planTitle":plan_title,"sourceChapters":source_chapters,
         "targetEntryId":row["targetEntryId"],"reason":row["reason"],"state":row["state"],
         "createdAt":row["createdAt"]
     })
@@ -117,6 +138,7 @@ fn view_one(db: &Connection, proposal_id: &str) -> Result<Value> {
         row,
         &labels(db, &project_id)?,
         &draft_labels(db, &project_id)?,
+        &plan_labels(db, &project_id)?,
     ))
 }
 
@@ -134,6 +156,7 @@ fn list(db: &Connection, project_id: &str, path: &str) -> Result<Value> {
         &[json!(project_id), json!(state), json!(state)])?;
     let chapters = labels(db, project_id)?;
     let drafts = draft_labels(db, project_id)?;
+    let plans = plan_labels(db, project_id)?;
     let counts: serde_json::Map<String, Value> = query(
         db,
         "SELECT state,COUNT(*) AS count FROM MemoryProposal WHERE projectId=? GROUP BY state",
@@ -143,7 +166,7 @@ fn list(db: &Connection, project_id: &str, path: &str) -> Result<Value> {
     .filter_map(|row| Some((row["state"].as_str()?.to_string(), row["count"].clone())))
     .collect();
     Ok(
-        json!({"proposals":rows.into_iter().map(|row| view(row, &chapters, &drafts)).collect::<Vec<_>>(),"counts":counts}),
+        json!({"proposals":rows.into_iter().map(|row| view(row, &chapters, &drafts, &plans)).collect::<Vec<_>>(),"counts":counts}),
     )
 }
 
@@ -218,9 +241,33 @@ pub(crate) fn accept_in_transaction(tx: &Connection, proposal_id: &str) -> Resul
     let draft_id = row["draftId"].as_str();
     let at = now();
     let mut message = None::<String>;
+    let layer = row["layer"].as_str().unwrap_or("original");
+    let plan_id = if layer == "creation" {
+        row["planId"].clone()
+    } else {
+        Value::Null
+    };
+    let proposal_sources: Vec<String> =
+        serde_json::from_str(row["sourceChaptersJson"].as_str().unwrap_or("[]"))
+            .unwrap_or_default();
     let target = row["targetEntryId"].as_str();
-    if let Some(target_id) = target {
+    let scoped_head = if let Some(target_id) = target {
         let head = current_head(&tx, target_id, project_id)?;
+        let head_layer = head["layer"].as_str().unwrap_or("original");
+        let head_plan = if head_layer == "creation" {
+            head["planId"].clone()
+        } else {
+            Value::Null
+        };
+        if head_layer == layer && head_plan == plan_id {
+            Some(head)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(head) = scoped_head {
         if head["isUserEdited"] == true {
             let reason = "目标条目已人工修改，需人工裁决。";
             execute(
@@ -230,10 +277,20 @@ pub(crate) fn accept_in_transaction(tx: &Connection, proposal_id: &str) -> Resul
             )?;
             message = Some(reason.into());
         } else {
+            let mut merged_sources: Vec<String> =
+                serde_json::from_str(head["sourceChaptersJson"].as_str().unwrap_or("[]"))
+                    .unwrap_or_default();
+            for cid in &proposal_sources {
+                if !cid.trim().is_empty() && !merged_sources.iter().any(|item| item == cid) {
+                    merged_sources.push(cid.clone());
+                }
+            }
+            let merged_sources_json = json!(merged_sources).to_string();
             let unchanged = ["category", "key", "title", "content", "status"]
                 .iter()
                 .all(|field| head[*field] == row[*field])
-                && head["sourceCitationsJson"] == row["citationsJson"];
+                && head["sourceCitationsJson"] == row["citationsJson"]
+                && head["sourceChaptersJson"] == merged_sources_json;
             if !unchanged {
                 execute(
                     &tx,
@@ -241,17 +298,19 @@ pub(crate) fn accept_in_transaction(tx: &Connection, proposal_id: &str) -> Resul
                     &[head["id"].clone()],
                 )?;
                 execute(&tx,
-                    "INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,isUserEdited,revision,isCurrent,supersedesId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,0,?,1,?,?,?)",
+                    "INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,layer,planId,sourceChaptersJson,isUserEdited,revision,isCurrent,supersedesId,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?,1,?,?,?)",
                     &[json!(id()),json!(project_id),row["category"].clone(),row["key"].clone(),row["title"].clone(),
                         row["content"].clone(),row["status"].clone(),row["citationsJson"].clone(),
+                        json!(layer),plan_id.clone(),json!(merged_sources_json),
                         json!(head["revision"].as_i64().unwrap_or(1)+1),head["id"].clone(),json!(at),json!(at)])?;
             }
         }
     } else {
         execute(&tx,
-            "INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,isUserEdited,revision,isCurrent,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,0,1,1,?,?)",
+            "INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,layer,planId,sourceChaptersJson,isUserEdited,revision,isCurrent,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,0,1,1,?,?)",
             &[json!(id()),json!(project_id),row["category"].clone(),row["key"].clone(),row["title"].clone(),
-                row["content"].clone(),row["status"].clone(),row["citationsJson"].clone(),json!(at),json!(at)])?;
+                row["content"].clone(),row["status"].clone(),row["citationsJson"].clone(),
+                json!(layer),plan_id,json!(json!(proposal_sources).to_string()),json!(at),json!(at)])?;
     }
     if message.is_none() {
         execute(

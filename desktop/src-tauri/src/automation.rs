@@ -297,12 +297,21 @@ pub fn start(db: &mut Connection, root: &Path, project: &str, body: &Value) -> R
             "SELECT * FROM ContinuationPlan WHERE id=? AND projectId=?",
             &[json!(plan_id), json!(project)],
         )?;
-        one(
+        if query(
             db,
-            "SELECT id FROM MemoryEntry WHERE projectId=? AND isCurrent=1 LIMIT 1",
+            "SELECT id FROM Chapter WHERE projectId=? LIMIT 1",
             &[json!(project)],
-        )
-        .map_err(|_| "请先完成理解分析，积累故事记忆。".to_string())?;
+        )?
+        .is_empty()
+            && query(
+                db,
+                "SELECT id FROM MemoryEntry WHERE projectId=? AND isCurrent=1 LIMIT 1",
+                &[json!(project)],
+            )?
+            .is_empty()
+        {
+            return Err("请先导入原著或积累故事记忆。".into());
+        }
         let outline: Value =
             serde_json::from_str(plan["outlineJson"].as_str().unwrap_or("[]")).unwrap_or(json!([]));
         if outline.as_array().is_none_or(Vec::is_empty) {

@@ -88,6 +88,7 @@ function Chapters() {
 type MemoryData = Workspace & {
   memory: { entries: import("@/lib/memory-view").MemoryEntryView[]; counts: Record<string, number>; conflicts: import("@/lib/memory-view").KeyConflict[] };
   knowledge: import("@/lib/memory-view").KnowledgeView[];
+  plans: import("@/lib/continuation-view").ContinuationPlanView[];
 };
 
 function Memory() {
@@ -95,6 +96,7 @@ function Memory() {
   return <MemoryWorkbench key={data.project.id} projectId={data.project.id} projectName={data.project.name}
     initialEntries={data.memory.entries} initialCounts={data.memory.counts} initialConflicts={data.memory.conflicts} initialKnowledge={data.knowledge}
     chapters={data.chapters.map((chapter, i) => ({ id: chapter.id, index: i + 1, title: chapter.rawTitle }))}
+    plans={data.plans.map((plan) => ({ id: plan.id, direction: plan.direction }))}
     focusEntryId={new URLSearchParams(location.hash.split("?")[1] ?? "").get("entry")} />;
 }
 
@@ -132,6 +134,7 @@ function Analysis() {
 type ContinuationData = Workspace & {
   profiles: import("@/lib/ai/profiles").ProfileView[];
   plans: import("@/lib/continuation-view").ContinuationPlanView[];
+  creation: import("@/lib/continuation-view").CreationSettingsView;
   run: import("@/lib/ai/runner").RunStatusView | null;
   taskRuns: Record<string, import("@/lib/ai/runner").RunStatusView | null>;
   hasMemory: boolean;
@@ -145,17 +148,18 @@ function Continuation() {
   const progress = workflows.find((w) => w.projectId === data.project.id && w.kind === "continue" && w.status !== "canceled");
   const tasks: import("@/lib/ai/tasks/registry").TaskSummary[]=[
     {type:"direction",label:"生成续写方向",scope:"project",unitLabel:"项",
-      description:"依据记忆与最近原文，提出 3 个差异明显的续写方向供你择一。",requirement:"memory"},
+      description:"依据创作起点、创作要求、记忆与原文，提出 3 个差异明显的创作方向供你择一。",requirement:data.chapters.length > 0 ? null : "memory"},
     {type:"outline",label:"生成章纲",scope:"project",unitLabel:"项",
       description:"为已选定的方向排出接下来若干章的章纲，写入该方向并递增其版本。",requirement:"plan"},
     {type:"draft",label:"生成草稿",scope:"project",unitLabel:"项",
       description:"按章纲逐章写出续写草稿，上一章会作为前情注入；草稿可人工编辑。",requirement:"outline"},
     {type:"continuity-check",label:"检查连续性",scope:"project",unitLabel:"项",
-      description:"逐章核对续写草稿与既有记忆、原文是否自洽，产出待核对的问题与证据。",requirement:"drafts"},
+      description:"逐章核对续写草稿与起点前原著硬事实、创作要求及本分支正文是否自洽。",requirement:"drafts"},
     {type:"draft-memory",label:"提取记忆变化",scope:"project",unitLabel:"项",
-      description:"从续写草稿里提取相对既有记忆的增量，产出待确认的记忆提案。",requirement:"drafts"},
+      description:"从续写草稿里提取本分支的记忆变化，产出归属该方向的创作记忆提案。",requirement:"drafts"},
   ];
   return <><ContinuationPanel key={data.project.id} projectId={data.project.id} projectName={data.project.name}
+    chapters={data.chapters} initialCreation={data.creation}
     profiles={data.profiles} tasks={tasks} initialPlans={data.plans} initialRun={data.run}
     taskRuns={data.taskRuns} hasMemory={data.hasMemory} initialStage={data.run?.taskType ?? null}
     onAutoContinue={automatic.request} automationActive={active}
@@ -209,12 +213,13 @@ function ErrorPage() {
 
 const workspaceLoader = ({ params }: { params: Record<string, string | undefined> }) => api<Workspace>(`/api/projects/${params.id}/workspace`);
 const memoryLoader = async ({ params }: { params: Record<string, string | undefined> }): Promise<MemoryData> => {
-  const [workspace, memory, knowledge] = await Promise.all([
+  const [workspace, memory, knowledge, plans] = await Promise.all([
     workspaceLoader({ params }),
     api<MemoryData["memory"]>(`/api/projects/${params.id}/memory`),
     api<{ knowledge: MemoryData["knowledge"] }>(`/api/projects/${params.id}/knowledge`),
+    api<{ plans: MemoryData["plans"] }>(`/api/projects/${params.id}/plans`),
   ]);
-  return { ...workspace, memory, knowledge: knowledge.knowledge };
+  return { ...workspace, memory, knowledge: knowledge.knowledge, plans: plans.plans };
 };
 const analysisLoader = async ({ params }: { params: Record<string, string | undefined> }): Promise<AnalysisData> => {
   const id = params.id;
@@ -237,14 +242,15 @@ function newestRun(runs:Record<string,import("@/lib/ai/runner").RunStatusView|nu
 }
 const continuationLoader=async ({params}:{params:Record<string,string|undefined>}):Promise<ContinuationData>=>{
   const id=params.id;
-  const [workspace,profiles,plans,latest,memory]=await Promise.all([
+  const [workspace,profiles,plans,creation,latest,memory]=await Promise.all([
     workspaceLoader({params}),
     api<{profiles:ContinuationData["profiles"]}>("/api/model-profiles"),
     api<{plans:ContinuationData["plans"]}>(`/api/projects/${id}/plans`),
+    api<{creation:ContinuationData["creation"]}>(`/api/projects/${id}/creation`),
     api<{taskRuns:ContinuationData["taskRuns"]}>(`/api/projects/${id}/analysis`),
     api<{counts:Record<string,number>}>(`/api/projects/${id}/memory`),
   ]);
-  return {...workspace,profiles:profiles.profiles,plans:plans.plans,taskRuns:latest.taskRuns,
+  return {...workspace,profiles:profiles.profiles,plans:plans.plans,creation:creation.creation,taskRuns:latest.taskRuns,
     run:newestRun(latest.taskRuns,["direction","outline","draft","continuity-check","draft-memory"]),
     hasMemory:Object.values(memory.counts).some((count)=>count>0)};
 };

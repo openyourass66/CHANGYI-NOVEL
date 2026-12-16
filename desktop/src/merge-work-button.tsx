@@ -22,9 +22,15 @@ export function MergeWorkButton({ work }: { work: Work }) {
     finally { setBusy(false); }
   }
   return <>
-    <Button variant="outline" size="sm" disabled={busy || merged || !work.sourceProjectId} onClick={() => setOpen(true)}>
+    <Button
+      variant="outline"
+      size="sm"
+      disabled={busy || merged || !work.sourceProjectId || Boolean(work.isBranch)}
+      title={work.isBranch ? "中间章节起步的创作分支首期暂不支持并入原著" : undefined}
+      onClick={() => setOpen(true)}
+    >
       {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : merged ? <Check className="size-4" /> : <BookPlus className="size-4" />}
-      {merged ? "已并入原作" : busy ? "正在并入…" : work.sourceProjectId ? "一键并入原作" : "原作已删除"}
+      {merged ? "已并入原作" : busy ? "正在并入…" : work.isBranch ? "分支暂不支持并入" : work.sourceProjectId ? "一键并入原作" : "原作已删除"}
     </Button>
     {conflicts > 0 && work.sourceProjectId && <Link className="text-xs underline" to={`/projects/${work.sourceProjectId}/analysis`}>查看记忆冲突</Link>}
     <AlertDialog open={open} onOpenChange={setOpen}><AlertDialogContent><AlertDialogHeader>
