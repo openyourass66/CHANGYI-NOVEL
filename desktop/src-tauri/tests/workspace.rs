@@ -450,6 +450,7 @@ fn chapter_analysis_calls_local_model_and_creates_reviewable_proposal() {
             .clone();
         if run["status"] == "done" {
             assert_eq!(run["progress"]["produced"], 1);
+            assert_eq!(run["usage"]["totalTokens"], 100);
             break;
         }
         if run["status"] == "failed" {

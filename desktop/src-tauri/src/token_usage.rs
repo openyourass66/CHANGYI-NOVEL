@@ -75,6 +75,27 @@ pub fn finish(db: &Connection, request_id: &str, data: &Value, provider: &str) -
     Ok(())
 }
 
+/// Sum every request attempt recorded for one analysis run, including failed
+/// requests and retries that are absent from the single successful response
+/// usage returned to the task runner.
+pub fn run_usage(db: &Connection, run_id: &str) -> Result<Value> {
+    let rows = query(
+        db,
+        "SELECT input,output,total FROM NativeTokenUsage WHERE runId=?",
+        &[json!(run_id)],
+    )?;
+    let sum = |key: &str| -> u64 {
+        rows.iter()
+            .filter_map(|row| row[key].as_u64())
+            .sum::<u64>()
+    };
+    Ok(json!({
+        "promptTokens": sum("input"),
+        "completionTokens": sum("output"),
+        "totalTokens": sum("total"),
+    }))
+}
+
 fn totals(rows: &[Value], model: Option<&str>) -> Value {
     let rows: Vec<_> = rows
         .iter()

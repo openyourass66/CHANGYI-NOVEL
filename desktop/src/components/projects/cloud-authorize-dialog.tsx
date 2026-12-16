@@ -51,6 +51,16 @@ export function CloudAuthorizeDialog({
               <dd className="col-span-2">{preview.taskLabel}</dd>
               <dt className="text-muted-foreground">数据范围</dt>
               <dd className="col-span-2">
+                {preview.taskType === "chapter-extract" &&
+                  preview.chapterCount !== undefined && (
+                    <span>
+                      {preview.chapterCount} 章
+                      {(preview.skippedCount ?? 0) > 0
+                        ? `（跳过已分析 ${preview.skippedCount} 章）`
+                        : ""}
+                      {" · "}
+                    </span>
+                  )}
                 {preview.unitCount} {preview.unitLabel} · {preview.totalChars} 字
                 <span className="text-muted-foreground">
                   （预计提示约 {preview.estimatedPromptChars} 字）

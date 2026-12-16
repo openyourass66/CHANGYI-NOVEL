@@ -590,15 +590,23 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
         "lmstudio" => "LM Studio",
         _ => &profile.provider,
     };
+    let automation = crate::automation::settings(db, project_id)?;
+    let note = if task == "chapter-extract" && automation["autoSynthesis"] == true {
+        if automation["autoAccept"] == true {
+            "本次授权包含逐章分析和随后自动执行的全书统合；所选章节原文、已有记忆、最近原文及本次产生的分析记忆将发送给此模型。整个流程完成后提醒一次。"
+        } else {
+            "本次授权包含逐章分析；若有待审阅记忆会先暂停，等待你审阅并采纳后再继续全书统合。所选章节原文、已有记忆、最近原文及本次产生的分析记忆将发送给此模型。"
+        }
+    } else {
+        task_note(task)
+    };
     Ok(
         json!({"preview":{"taskType":task,"taskLabel":task_label(task),"provider":profile.provider,
         "providerLabel":provider_label,"model":profile.model,"isLocal":profile.is_local,
         "unitCount":units.len(),"unitLabel":unit_label(task),"totalChars":total,
         "chapterCount":prepared.chapters,"skippedCount":prepared.skipped,
         "estimatedPromptChars":total+units.len()*if task=="chapter-extract"{1200}else{900},
-        "sampleText":sample,"note":if task=="chapter-extract" && crate::automation::settings(db,project_id)?["autoSynthesis"]==true {
-            "本次授权包含逐章分析和随后自动执行的全书统合；所选章节原文、已有记忆、最近原文及本次产生的分析记忆将发送给此模型。整个流程完成后提醒一次。"
-        } else {task_note(task)}}}),
+        "sampleText":sample,"note":note}}),
     )
 }
 
@@ -978,20 +986,21 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
                 &[json!(run_id)],
             )?;
             if state["status"] == "canceled" {
+                let latest = crate::token_usage::run_usage(db, run_id)?;
+                execute(
+                    db,
+                    "UPDATE AnalysisRun SET usageJson=?,updatedAt=? WHERE id=?",
+                    &[json!(latest.to_string()), json!(now()), json!(run_id)],
+                )?;
                 return Ok(());
             }
             match outcome {
-                Ok((produced, one_usage)) => {
+                Ok((produced, _)) => {
                     if stored["payload"]["autoAccept"] == true {
                         crate::automation::accept_run(db, run_id)?;
                     }
                     progress["produced"] =
                         json!(progress["produced"].as_u64().unwrap_or(0) + produced as u64);
-                    for field in ["promptTokens", "completionTokens", "totalTokens"] {
-                        let total = usage[field].as_u64().unwrap_or(0)
-                            + one_usage[field].as_u64().unwrap_or(0);
-                        usage[field] = json!(total);
-                    }
                     if chapter.is_some() {
                         execute(
                             db,
@@ -1021,6 +1030,7 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
                     }
                 }
             }
+            usage = crate::token_usage::run_usage(db, run_id)?;
             progress["doneIds"]
                 .as_array_mut()
                 .ok_or("任务进度损坏。")?
@@ -1200,6 +1210,12 @@ fn process_chapter_batches(
             &[json!(run_id)],
         )?;
         if state["status"] == "canceled" {
+            *usage = crate::token_usage::run_usage(db, run_id)?;
+            execute(
+                db,
+                "UPDATE AnalysisRun SET usageJson=?,updatedAt=? WHERE id=?",
+                &[json!(usage.to_string()), json!(now()), json!(run_id)],
+            )?;
             return Ok(true);
         }
         let mut accepted = false;
@@ -1214,19 +1230,13 @@ fn process_chapter_batches(
                 Err(error) => (Vec::new(), Err(error)),
             };
             let result = match outcome {
-                Ok((output, one_usage)) => apply_chapter_batch(db, run_id, &chapters, &output)
-                    .map(|count| (count, one_usage)),
+                Ok((output, _)) => apply_chapter_batch(db, run_id, &chapters, &output),
                 Err(error) => Err(error),
             };
             match result {
-                Ok((produced, one_usage)) => {
+                Ok(produced) => {
                     progress["produced"] =
                         json!(progress["produced"].as_u64().unwrap_or(0) + produced as u64);
-                    for field in ["promptTokens", "completionTokens", "totalTokens"] {
-                        let total = usage[field].as_u64().unwrap_or(0)
-                            + one_usage[field].as_u64().unwrap_or(0);
-                        usage[field] = json!(total);
-                    }
                     for chapter in &chapters {
                         execute(
                             db,
@@ -1260,6 +1270,7 @@ fn process_chapter_batches(
                 .push(json!(unit_id));
             progress["unitsDone"] = json!(progress["doneIds"].as_array().map_or(0, Vec::len));
         }
+        *usage = crate::token_usage::run_usage(db, run_id)?;
         if accepted && auto_accept {
             crate::automation::accept_run(db, run_id)?;
         }
