@@ -15,7 +15,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
@@ -112,6 +112,11 @@ export function AnalysisPanel({
   const [selected, setSelected] = useState<Set<string>>(
     () => new Set(chapters.map((c) => c.id)),
   );
+  const [rangeStart, setRangeStart] = useState("1");
+  const [rangeEnd, setRangeEnd] = useState(() => String(chapters.length || 1));
+  const [chapterFilter, setChapterFilter] = useState("");
+  const [onlySelected, setOnlySelected] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(80);
   const [targetQuery, setTargetQuery] = useState("");
   const [targetPreview, setTargetPreview] = useState<RunPreview | null>(null);
   const [previewingTarget, setPreviewingTarget] = useState(false);
@@ -206,6 +211,45 @@ export function AnalysisPanel({
     [chapters, selected],
   );
   const selectedChars = selectedChapters.reduce((sum, c) => sum + c.charCount, 0);
+
+  const filteredChapters = useMemo(() => {
+    const q = chapterFilter.trim().toLowerCase();
+    return chapters.filter((c) => {
+      if (onlySelected && !selected.has(c.id)) return false;
+      if (!q) return true;
+      return (
+        String(c.index).includes(q) ||
+        c.title.toLowerCase().includes(q)
+      );
+    });
+  }, [chapters, chapterFilter, onlySelected, selected]);
+
+  function applyRange(replace: boolean) {
+    const total = chapters.length;
+    if (total === 0) return;
+    const start = Number(rangeStart.trim());
+    const end = Number(rangeEnd.trim());
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 1 ||
+      end > total ||
+      start > end
+    ) {
+      notify.error(`请输入有效的全书顺序号区间（1–${total}，且起始不大于结束）。`);
+      return;
+    }
+    setSelected((prev) => {
+      const next = replace ? new Set<string>() : new Set(prev);
+      for (let i = start - 1; i < end; i++) {
+        next.add(chapters[i].id);
+      }
+      return next;
+    });
+    notify.success(
+      `${replace ? "已仅选" : "已追加选中"}全书第 ${start}–${end} 章（共 ${end - start + 1} 章）`,
+    );
+  }
 
   function toggleChapter(id: string) {
     setSelected((prev) => {
@@ -400,10 +444,23 @@ export function AnalysisPanel({
           )}
 
           {isChapterScope && (isRangeTask || mode === "range") && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-medium">选择章节</span>
-                <div className="flex gap-2">
+            <div className="space-y-2.5 rounded-lg border bg-muted/20 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-sm font-medium">
+                  选择章节（已选 {selectedChapters.length} / {chapters.length} 章，约 {selectedChars.toLocaleString()} 字）
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant={onlySelected ? "secondary" : "ghost"}
+                    size="sm"
+                    onClick={() => {
+                      setOnlySelected((v) => !v);
+                      setVisibleLimit(80);
+                    }}
+                  >
+                    仅看已选
+                  </Button>
                   <Button
                     type="button"
                     variant="ghost"
@@ -422,29 +479,103 @@ export function AnalysisPanel({
                   </Button>
                 </div>
               </div>
-              <ScrollArea className="h-56 rounded-md border">
-                <ul className="divide-y">
-                  {chapters.map((c) => (
-                    <li key={c.id} className="flex items-center gap-3 px-3 py-2">
-                      <Checkbox
-                        id={`ch-${c.id}`}
-                        checked={selected.has(c.id)}
-                        onCheckedChange={() => toggleChapter(c.id)}
-                      />
-                      <label
-                        htmlFor={`ch-${c.id}`}
-                        className="flex flex-1 cursor-pointer items-center justify-between gap-2 text-sm"
-                      >
-                        <span className="truncate">
-                          第 {c.index} 章 · {c.title}
-                        </span>
-                        <span className="shrink-0 text-xs text-muted-foreground">
-                          {c.charCount} 字
-                        </span>
-                      </label>
-                    </li>
-                  ))}
-                </ul>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-muted-foreground">按全书序号快选：第</span>
+                <Input
+                  aria-label="起始全书序号"
+                  type="number"
+                  min={1}
+                  max={chapters.length}
+                  value={rangeStart}
+                  onChange={(e) => setRangeStart(e.target.value)}
+                  className="h-8 w-20"
+                />
+                <span className="text-xs text-muted-foreground">至</span>
+                <Input
+                  aria-label="结束全书序号"
+                  type="number"
+                  min={1}
+                  max={chapters.length}
+                  value={rangeEnd}
+                  onChange={(e) => setRangeEnd(e.target.value)}
+                  className="h-8 w-20"
+                />
+                <span className="text-xs text-muted-foreground">章</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => applyRange(true)}
+                >
+                  仅选该区间
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => applyRange(false)}
+                >
+                  追加该区间
+                </Button>
+                <Input
+                  aria-label="筛选章名或序号"
+                  type="text"
+                  value={chapterFilter}
+                  onChange={(e) => {
+                    setChapterFilter(e.target.value);
+                    setVisibleLimit(80);
+                  }}
+                  placeholder="搜序号或章名（如：细雨）"
+                  className="h-8 min-w-[160px] flex-1"
+                />
+              </div>
+
+              <ScrollArea className="h-56 rounded-md border bg-background">
+                {filteredChapters.length === 0 ? (
+                  <p className="p-6 text-center text-xs text-muted-foreground">
+                    没有匹配的章节。
+                  </p>
+                ) : (
+                  <>
+                    <ul className="divide-y">
+                      {filteredChapters.slice(0, visibleLimit).map((c) => (
+                        <li key={c.id} className="flex items-center gap-3 px-3 py-2">
+                          <input
+                            type="checkbox"
+                            id={`ch-${c.id}`}
+                            checked={selected.has(c.id)}
+                            onChange={() => toggleChapter(c.id)}
+                            className="size-4 shrink-0 cursor-pointer accent-primary"
+                          />
+                          <label
+                            htmlFor={`ch-${c.id}`}
+                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 text-sm"
+                          >
+                            <span className="truncate">
+                              全书第 {c.index} 章 · {c.title}
+                            </span>
+                            <span className="shrink-0 text-xs text-muted-foreground">
+                              {c.charCount} 字
+                            </span>
+                          </label>
+                        </li>
+                      ))}
+                    </ul>
+                    {filteredChapters.length > visibleLimit && (
+                      <div className="border-t p-2 text-center">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setVisibleLimit((n) => n + 100)}
+                        >
+                          显示更多（剩余 {filteredChapters.length - visibleLimit} 章，建议使用上方区间快选或搜索）
+                        </Button>
+                      </div>
+                    )}
+                  </>
+                )}
               </ScrollArea>
             </div>
           )}
