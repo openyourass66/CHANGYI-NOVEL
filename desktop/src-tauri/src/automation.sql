@@ -26,17 +26,20 @@ CREATE TABLE IF NOT EXISTS NativeTaskNotice (
 );
 CREATE TABLE IF NOT EXISTS NativeGlobalAutomation (
  id INTEGER PRIMARY KEY CHECK(id=1),
- autoAccept INTEGER NOT NULL DEFAULT 0,
+ autoAccept INTEGER NOT NULL DEFAULT 1,
  autoSynthesis INTEGER NOT NULL DEFAULT 1
 );
 INSERT OR IGNORE INTO NativeGlobalAutomation(id,autoAccept,autoSynthesis)
- SELECT 1,COALESCE(MIN(autoAccept),0),COALESCE(MIN(autoSynthesis),1) FROM NativeAutomationSettings;
+ SELECT 1,COALESCE(MIN(autoAccept),1),COALESCE(MIN(autoSynthesis),1) FROM NativeAutomationSettings;
 CREATE TABLE IF NOT EXISTS NativeSettingMigration (
  id INTEGER PRIMARY KEY
 );
 UPDATE NativeGlobalAutomation SET autoAccept=0
  WHERE id=1 AND NOT EXISTS (SELECT 1 FROM NativeSettingMigration WHERE id=1);
 INSERT OR IGNORE INTO NativeSettingMigration(id) VALUES(1);
+UPDATE NativeGlobalAutomation SET autoAccept=1
+ WHERE id=1 AND NOT EXISTS (SELECT 1 FROM NativeSettingMigration WHERE id=2);
+INSERT OR IGNORE INTO NativeSettingMigration(id) VALUES(2);
 CREATE TABLE IF NOT EXISTS NativeAnalysisSettings (
  id INTEGER PRIMARY KEY CHECK(id=1),
  modelProfileId TEXT,

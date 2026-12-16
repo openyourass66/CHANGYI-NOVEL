@@ -143,7 +143,7 @@ fn patch_analysis_settings(db: &Connection, body: &Value) -> Result<Value> {
 }
 
 pub fn accept_run(db: &mut Connection, run: &str) -> Result<()> {
-    for row in query(db,"SELECT id FROM MemoryProposal WHERE runId=? AND draftId IS NULL AND state='pending' ORDER BY createdAt,id", &[json!(run)])? {
+    for row in query(db,"SELECT id FROM MemoryProposal WHERE runId=? AND state='pending' ORDER BY createdAt,id", &[json!(run)])? {
         crate::proposals::accept(db,row["id"].as_str().ok_or("提案编号无效。")?)?;
     }
     Ok(())
@@ -372,7 +372,7 @@ pub fn start(db: &mut Connection, root: &Path, project: &str, body: &Value) -> R
         {
             steps.push(json!({"taskType":"draft","payload":{"planId":plan_id}}));
         }
-        for task in ["continuity-check", "draft-memory"] {
+        for task in ["continuity-check", "continuity-fix", "draft-memory"] {
             steps.push(json!({"taskType":task,"payload":{"planId":plan_id}}));
         }
     } else {
@@ -485,6 +485,25 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
         let run_id = if let Some(run) = row["runId"].as_str() {
             run.to_string()
         } else {
+            if step["taskType"] == "continuity-fix" {
+                let project_id = row["projectId"].as_str().ok_or("项目不存在。")?;
+                let plan_id = step["payload"]["planId"].as_str().unwrap_or("");
+                let needing = crate::draft_tasks::drafts_needing_fix(
+                    db,
+                    project_id,
+                    plan_id,
+                    None,
+                    &step["payload"],
+                )?;
+                if needing.is_empty() {
+                    execute(
+                        db,
+                        "UPDATE NativeWorkflow SET step=step+1,runId=NULL,updatedAt=? WHERE id=? AND status='running'",
+                        &[json!(now()), json!(workflow)],
+                    )?;
+                    continue;
+                }
+            }
             let tx = db.transaction().map_err(|e| e.to_string())?;
             // Recheck cancellation while holding the write transaction.
             if one(

@@ -13,9 +13,9 @@ export type Workflow = AutomaticContinuationProgress & {
 
 export const taskLabels: Record<string, string> = {
   "chapter-extract": "逐章理解", "book-synthesis": "全书统合", outline: "生成章纲",
-  draft: "生成草稿", "continuity-check": "检查连续性", "draft-memory": "提取记忆变化", direction: "确定续写方向",
+  draft: "生成草稿", "continuity-check": "检查连续性", "continuity-fix": "修订连续性问题", "draft-memory": "提取记忆变化", direction: "确定续写方向",
 };
-export const continuationStages = ["direction", "outline", "draft", "continuity-check", "draft-memory"];
+export const continuationStages = ["direction", "outline", "draft", "continuity-check", "continuity-fix", "draft-memory"];
 
 export function workflowProgress(workflow: Workflow) {
   const steps = workflow.steps ?? [];

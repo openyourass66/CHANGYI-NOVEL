@@ -52,6 +52,7 @@ import {
 } from "@/lib/continuation-view";
 import type {
   BranchMode,
+  ContinuityIssueView,
   ContinuationPlanView,
   CreationSettingsView,
   DraftChapterView,
@@ -86,6 +87,7 @@ const PRODUCED_LABEL: Record<string, string> = {
   outline: "章",
   draft: "章",
   "continuity-check": "处问题",
+  "continuity-fix": "章已修订",
   "draft-memory": "条提案",
 };
 
@@ -379,7 +381,10 @@ export function ContinuationPanel({
   const [profileId, setProfileId] = useState(
     () => profiles.find((p) => p.isDefault)?.id ?? profiles[0]?.id ?? "",
   );
-  const [taskType, setTaskType] = useState(() => initialStage ?? tasks[0]?.type ?? "direction");
+  const [taskType, setTaskType] = useState(() => {
+    if (initialStage === "continuity-fix") return "continuity-check";
+    return initialStage ?? tasks[0]?.type ?? "direction";
+  });
   const [outlineCount, setOutlineCount] = useState(5);
   const [outlineMode, setOutlineMode] = useState<"auto" | "manual">("auto");
   const [appendOutlineChoice, setAppendOutlineChoice] = useState(false);
@@ -404,6 +409,7 @@ export function ContinuationPanel({
   const [loadedDraftScope, setLoadedDraftScope] = useState<string | null>(null);
   const [loadedDraftError, setLoadedDraftError] = useState<string | null>(null);
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [editingDraftIssues, setEditingDraftIssues] = useState<ContinuityIssueView[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
   const [previousData, setPreviousData] = useState({ plans: initialPlans, runs: initialTaskRuns });
   const [previousAutomation, setPreviousAutomation] = useState<AutomaticContinuationProgress | undefined>(undefined);
@@ -421,7 +427,9 @@ export function ContinuationPanel({
         setPlans((previous) => [plan, ...previous.filter((item) => item.id !== plan.id)]);
       }
       if (automationProgress.status === "running") {
-        if (automationProgress.currentTask) setTaskType(automationProgress.currentTask);
+        if (automationProgress.currentTask) {
+          setTaskType(automationProgress.currentTask === "continuity-fix" ? "continuity-check" : automationProgress.currentTask);
+        }
         if (automationProgress.planId) setSelectedPlanId(automationProgress.planId);
       }
       if (previousAutomation?.run?.id !== automationProgress.run?.id || previousAutomation?.run?.progress.unitsDone !== automationProgress.run?.progress.unitsDone || previousAutomation?.status !== automationProgress.status) {
@@ -497,11 +505,26 @@ export function ContinuationPanel({
   }, [showDrafts, draftRequestKey, draftScope, targetPlanId, projectId]);
 
   /** 某一步骤要展示的运行：进行中的那次优先，否则用该步骤的服务端最近一次。 */
-  function runForStage(key: string): RunStatusView | null {
-    if (automationProgress?.status === "running" && automationProgress.planId === targetPlanId && automationProgress.currentTask === key) {
-      return automationProgress.run?.taskType === key ? automationProgress.run : automationProgress.taskRuns?.[key] ?? null;
+  function matchesStageTask(runTask: string | null | undefined, stageKey: string): boolean {
+    if (!runTask) return false;
+    if (stageKey === "continuity-check") {
+      return runTask === "continuity-check" || runTask === "continuity-fix";
     }
-    const candidates = [taskRuns[key], hookRun?.taskType === key ? hookRun : null, automationProgress?.taskRuns?.[key], automationProgress?.run?.taskType === key ? automationProgress.run : null];
+    return runTask === stageKey;
+  }
+
+  function runForStage(key: string): RunStatusView | null {
+    if (automationProgress?.status === "running" && automationProgress.planId === targetPlanId && matchesStageTask(automationProgress.currentTask, key)) {
+      const activeKey = automationProgress.currentTask ?? key;
+      return automationProgress.run?.taskType === activeKey ? automationProgress.run : automationProgress.taskRuns?.[activeKey] ?? null;
+    }
+    const keys = key === "continuity-check" ? ["continuity-check", "continuity-fix"] : [key];
+    const candidates = keys.flatMap((k) => [
+      taskRuns[k],
+      hookRun?.taskType === k ? hookRun : null,
+      automationProgress?.taskRuns?.[k],
+      automationProgress?.run?.taskType === k ? automationProgress.run : null,
+    ]);
     return candidates.reduce<RunStatusView | null>((latest, candidate) => {
       if (!candidate || (candidate.payload.planId && candidate.payload.planId !== targetPlanId)) return latest;
       return !latest || candidate.createdAt >= latest.createdAt ? candidate : latest;
@@ -528,12 +551,16 @@ export function ContinuationPanel({
             : null;
     const automated = automationProgress?.planId === targetPlanId ? automationProgress : null;
     const automatedSteps = automated?.steps ?? [];
-    const automatedIndex = automatedSteps.findIndex((step) => step.taskType === t.type);
-    const authoritative = automated && (automated.status === "running" || !stageRun || stageRun.id === automated.taskRuns?.[t.type]?.id);
-    const currentAutomated = authoritative && automated.currentTask === t.type && ["running", "failed", "stalled"].includes(automated.status);
+    const automatedIndices = automatedSteps
+      .map((step, idx) => (matchesStageTask(step.taskType, t.type) ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const automatedIndex = automatedIndices[0] ?? -1;
+    const automatedLastIndex = automatedIndices[automatedIndices.length - 1] ?? -1;
+    const authoritative = automated && (automated.status === "running" || !stageRun || stageRun.id === automated.taskRuns?.[stageRun.taskType]?.id);
+    const currentAutomated = authoritative && matchesStageTask(automated.currentTask, t.type) && ["running", "failed", "stalled"].includes(automated.status);
     const saving = currentAutomated && automated.status === "running" && automatedSteps.length > 0 && (automated.step ?? 0) >= automatedSteps.length;
     const reused = authoritative && automatedIndex < 0 && ((t.type === "outline" && (targetPlan?.outline.length ?? 0) > 0) || (t.type === "draft" && (targetPlan?.draftCount ?? 0) > 0));
-    const completedAutomatically = authoritative && automatedIndex >= 0 && automatedIndex < (automated.step ?? 0);
+    const completedAutomatically = authoritative && automatedLastIndex >= 0 && automatedLastIndex < (automated.step ?? 0);
     const automaticStatus = saving ? "done" : currentAutomated ? automated.status === "running" ? "running" : automated.status === "failed" ? "failed" : "stalled" : completedAutomatically || reused ? "done" : null;
     return {
       key: t.type,
@@ -637,6 +664,28 @@ export function ContinuationPanel({
       taskType: "draft",
       profileId,
       payload: { planId: targetPlanId, outlineIndex: draft.index },
+    });
+  }
+
+  async function fixContinuityAll() {
+    if (!targetPlanId) return;
+    await startRun({
+      taskType: "continuity-fix",
+      profileId,
+      payload: { planId: targetPlanId },
+    });
+  }
+
+  async function fixContinuityDraft(draftId: string, issueId?: string) {
+    if (!targetPlanId) return;
+    await startRun({
+      taskType: "continuity-fix",
+      profileId,
+      payload: {
+        planId: targetPlanId,
+        draftId,
+        ...(issueId ? { issueIds: [issueId] } : {}),
+      },
     });
   }
 
@@ -1008,12 +1057,14 @@ export function ContinuationPanel({
 
       {/* 运行状态（常驻） */}
       <RunStatusPanel
-        taskLabel={activeTask?.label ?? "续写任务"}
+        taskLabel={displayRun?.taskLabel ?? activeTask?.label ?? "续写任务"}
         run={displayRun}
-        producedLabel={PRODUCED_LABEL[taskType] ?? "项"}
+        producedLabel={PRODUCED_LABEL[displayRun?.taskType ?? taskType] ?? "项"}
         idleHint={
-          automationProgress?.status === "running" && automationProgress.currentTask === taskType
-            ? "自动续写正在准备本步骤，进度会自动更新。"
+          automationProgress?.status === "running" && matchesStageTask(automationProgress.currentTask, taskType)
+            ? automationProgress.currentTask === "continuity-fix"
+              ? "正在自动修订严重与警告级连续性问题并复检，进度会自动更新。"
+              : "自动续写正在准备本步骤，进度会自动更新。"
             : taskType === "direction"
             ? "可以添加自定义方向，或使用上方的 AI 生成候选方向。"
             : blocked
@@ -1421,7 +1472,7 @@ export function ContinuationPanel({
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={() => setEditingDraftId(d.id)}
+                          onClick={() => { setEditingDraftIssues([]); setEditingDraftId(d.id); }}
                         >
                           <Pencil className="size-4" />
                           阅读 / 编辑
@@ -1442,6 +1493,9 @@ export function ContinuationPanel({
         kind={isContinuityTask ? "continuity" : "memory"} reloadKey={reloadKey}
         loadingDrafts={draftsLoading} draftsError={draftsError} disabled={runActive}
         onRefresh={() => setReloadKey((value) => value + 1)}
+        onFixAll={isContinuityTask ? () => void fixContinuityAll() : undefined}
+        onFixIssue={isContinuityTask ? (draftId, issueId) => void fixContinuityDraft(draftId, issueId) : undefined}
+        onEditDraft={isContinuityTask ? (draftId, draftIssues) => { setEditingDraftIssues(draftIssues); setEditingDraftId(draftId); } : undefined}
       />}
 
       <AlertDialog
@@ -1489,21 +1543,30 @@ export function ContinuationPanel({
           }} />
       )}
 
-      {taskType === "draft" && editingDraft && (
+      {editingDraft && (
         <DraftEditor
           key={`${editingDraft.id}-${editingDraft.version}`}
           draft={editingDraft}
           open
           regenerating={runActive}
-          onOpenChange={(o) => !o && setEditingDraftId(null)}
-          onSaved={(saved) =>
-            setDrafts((prev) => prev.map((d) => (d.id === saved.id ? saved : d)))
-          }
+          issues={editingDraftIssues}
+          onOpenChange={(o) => { if (!o) { setEditingDraftId(null); setEditingDraftIssues([]); } }}
+          onSaved={(saved) => {
+            setDrafts((prev) => prev.map((d) => (d.id === saved.id ? saved : d)));
+            setReloadKey((k) => k + 1);
+          }}
           onDeleted={(id) => {
             setDrafts((prev) => prev.filter((d) => d.id !== id));
             setEditingDraftId(null);
+            setEditingDraftIssues([]);
           }}
           onRegenerate={() => void regenerateDraft(editingDraft)}
+          onFixIssues={editingDraftIssues.length > 0 ? () => {
+            const targetId = editingDraft.id;
+            setEditingDraftId(null);
+            setEditingDraftIssues([]);
+            void fixContinuityDraft(targetId);
+          } : undefined}
           onExportText={onExportText}
         />
       )}

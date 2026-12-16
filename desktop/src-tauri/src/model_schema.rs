@@ -209,6 +209,10 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
             text(value, "content", 1, 200000, true)?;
             validate_draft(value["content"].as_str().unwrap_or(""))?;
         }
+        "continuity-fix" => {
+            text(value, "title", 0, 120, false)?;
+            text(value, "content", 100, 200000, true)?;
+        }
         "continuity-check" => {
             for row in rows(value, "issues", 0, 12, true)? {
                 choice(

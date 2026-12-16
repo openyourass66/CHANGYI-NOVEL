@@ -163,10 +163,10 @@ function Continuation() {
       description:"为已选定的方向排出接下来若干章的章纲，写入该方向并递增其版本。",requirement:"plan"},
     {type:"draft",label:"生成草稿",scope:"project",unitLabel:"项",
       description:"按章纲逐章写出续写草稿，上一章会作为前情注入；草稿可人工编辑。",requirement:"outline"},
-    {type:"continuity-check",label:"检查连续性",scope:"project",unitLabel:"项",
-      description:"逐章核对续写草稿与起点前原著硬事实、创作要求及本分支正文是否自洽。",requirement:"drafts"},
+    {type:"continuity-check",label:"检查与修订连续性",scope:"project",unitLabel:"项",
+      description:"逐章核对续写草稿与原著硬事实、创作要求及本分支正文是否自洽；发现严重或警告级矛盾可由 AI 自动修订并复检。",requirement:"drafts"},
     {type:"draft-memory",label:"提取记忆变化",scope:"project",unitLabel:"项",
-      description:"从续写草稿里提取本分支的记忆变化，产出归属该方向的创作记忆提案。",requirement:"drafts"},
+      description:"从定稿的续写草稿中提取本分支记忆变化；无冲突条目按设置自动写入创作记忆。",requirement:"drafts"},
   ];
   return <><ContinuationPanel key={data.project.id} projectId={data.project.id} projectName={data.project.name}
     chapters={data.chapters} initialCreation={data.creation}
@@ -261,7 +261,7 @@ const continuationLoader=async ({params}:{params:Record<string,string|undefined>
     api<{counts:Record<string,number>}>(`/api/projects/${id}/memory`),
   ]);
   return {...workspace,profiles:profiles.profiles,plans:plans.plans,creation:creation.creation,taskRuns:latest.taskRuns,
-    run:newestRun(latest.taskRuns,["direction","outline","draft","continuity-check","draft-memory"]),
+    run:newestRun(latest.taskRuns,["direction","outline","draft","continuity-check","continuity-fix","draft-memory"]),
     hasMemory:Object.values(memory.counts).some((count)=>count>0)};
 };
 const router = createHashRouter([{

@@ -46,7 +46,7 @@ function terminal(w: Workflow) { return ["done", "failed", "stalled"].includes(w
 function message(w: Workflow) {
   if (w.status === "stalled") return "任务已中断，可继续未完成部分";
   if (w.status === "failed") return w.error || w.run?.error || "任务未能完成，请处理后继续";
-  if (w.kind === "continue") return "续写完成，已保存到作品库；检查问题和记忆提案可在续写规划中查看";
+  if (w.kind === "continue") return "续写完成，已自动检查修订并保存到作品库；残余问题或冲突记忆可在续写规划中查看";
   if (w.kind === "understand") return "理解分析完成；冲突及待审阅记忆可在理解分析中查看";
   return w.currentTask === "direction" ? "候选方向已生成，请选择续写方向" : `${labels[w.currentTask ?? ""] ?? "任务"}完成`;
 }
@@ -186,7 +186,7 @@ export function AutomationSettings() {
   return <Card className="mb-4"><CardContent className="space-y-3 pt-5">
     <h2 className="font-medium">自动化配置</h2>
     <div className="flex flex-wrap gap-x-8 gap-y-3">
-      {([["autoAccept","自动全部采纳分析记忆"],["autoSynthesis","分析后自动统合全书"]] as const).map(([field,label]) => <label key={field} className="flex min-h-11 cursor-pointer items-center gap-2 text-sm"><input type="checkbox" checked={settings?.[field] ?? false} disabled={!settings || busy} onChange={(e) => void change(field,e.target.checked)} />{label}</label>)}
+      {([["autoAccept","自动采纳无冲突记忆（含原著提取与续写新记忆）"],["autoSynthesis","分析后自动统合全书"]] as const).map(([field,label]) => <label key={field} className="flex min-h-11 cursor-pointer items-center gap-2 text-sm"><input type="checkbox" checked={settings?.[field] ?? false} disabled={!settings || busy} onChange={(e) => void change(field,e.target.checked)} />{label}</label>)}
     </div>
     <p className="text-xs text-muted-foreground">配置自动保存，对所有项目的新任务生效。人工修改冲突留待处理。</p>
     <div className="border-t pt-3">
@@ -304,7 +304,7 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
     const args = { planId, profileId, outlineCount };
     if (profile.isLocal) { await start(args,false); return; }
     const { preview: result } = await api<{preview: RunPreview}>(`/api/projects/${projectId}/analysis/preview`, "POST", { taskType: "direction", profileId });
-    setPreview({ ...result, taskLabel: "自动续写完整流程", note: `本次授权包含章纲、缺失章节正文、连续性检查和记忆变化提取。已有章纲会复用，否则${outlineCount === null ? "由模型根据剧情智能安排章数" : `规划 ${outlineCount} 章`}。数据包括已有故事记忆、最近原文、方向说明、章纲及本方向已生成的正文。失败后可继续未完成部分。` });
+    setPreview({ ...result, taskLabel: "自动续写完整流程", note: `本次授权包含章纲、缺失章节正文、连续性检查、严重/警告矛盾自动修订与复检，以及记忆变化提取（无冲突新记忆按设置自动入库）。已有章纲会复用，否则${outlineCount === null ? "由模型根据剧情智能安排章数" : `规划 ${outlineCount} 章`}。数据包括已有故事记忆、最近原文、方向说明、章纲及本方向已生成的正文。失败后可继续未完成部分。` });
     setPending(args);
   };
   const dialog = <CloudAuthorizeDialog open={Boolean(pending)} preview={preview} authorizing={busy} onOpenChange={(open) => { if (!open) setPending(null); }} onConfirm={() => {

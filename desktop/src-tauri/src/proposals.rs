@@ -12,7 +12,7 @@ pub fn route(
     let result = match (method, parts) {
         ("GET", ["api", "projects", project_id, "proposals"]) => list(db, project_id, path),
         ("POST", ["api", "projects", project_id, "proposals", "accept-all"]) => {
-            accept_all(db, project_id)
+            accept_all(db, project_id, path)
         }
         ("POST", ["api", "proposals", proposal_id, "accept"]) => accept(db, proposal_id),
         ("POST", ["api", "proposals", proposal_id, "reject"]) => reject(db, proposal_id),
@@ -341,11 +341,22 @@ fn reject(db: &mut Connection, proposal_id: &str) -> Result<Value> {
     Ok(response)
 }
 
-fn accept_all(db: &mut Connection, project_id: &str) -> Result<Value> {
+fn accept_all(db: &mut Connection, project_id: &str, path: &str) -> Result<Value> {
     exists_project(db, project_id)?;
-    let pending = query(db,
-        "SELECT id FROM MemoryProposal WHERE projectId=? AND state='pending' ORDER BY createdAt ASC",
-        &[json!(project_id)])?;
+    let plan_id = path.split_once('?').and_then(|(_, params)| {
+        url::form_urlencoded::parse(params.as_bytes())
+            .find(|(key, _)| key == "planId")
+            .map(|(_, value)| value.into_owned())
+    });
+    let pending = if let Some(plan_id) = plan_id.filter(|s| !s.trim().is_empty()) {
+        query(db,
+            "SELECT id FROM MemoryProposal WHERE projectId=? AND planId=? AND state='pending' ORDER BY createdAt ASC",
+            &[json!(project_id), json!(plan_id)])?
+    } else {
+        query(db,
+            "SELECT id FROM MemoryProposal WHERE projectId=? AND state='pending' ORDER BY createdAt ASC",
+            &[json!(project_id)])?
+    };
     let mut accepted = 0;
     let mut conflicted = 0;
     for row in pending {

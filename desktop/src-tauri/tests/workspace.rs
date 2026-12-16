@@ -1657,13 +1657,7 @@ fn automatic_understanding_accepts_memory_then_synthesizes_with_one_overall_noti
     let settings = f
         .request("GET", "/api/settings/automation", Value::Null)
         .unwrap();
-    assert_eq!(settings, json!({"autoAccept":false,"autoSynthesis":true}));
-    f.request(
-        "PATCH",
-        "/api/settings/automation",
-        json!({"autoAccept":true}),
-    )
-    .unwrap();
+    assert_eq!(settings, json!({"autoAccept":true,"autoSynthesis":true}));
     let profile = automation_profile(&mut f, &address);
     let started = f
         .request(
@@ -1710,6 +1704,12 @@ fn automatic_continuation_retries_only_missing_work_and_keeps_draft_memory_pendi
         json!({"items":[{"category":"chapter-note","key":"","title":"","content":"主角和同伴归来。"}]}),
     ]);
     let mut f = Fixture::new();
+    f.request(
+        "PATCH",
+        "/api/settings/automation",
+        json!({"autoAccept":false}),
+    )
+    .unwrap();
     let p = f.create();
     f.import(&p, "他回到故乡。");
     f.request("POST",&format!("/api/projects/{p}/memory"),json!({"category":"character","key":"hero","title":"主角","content":"已回故乡","status":"confirmed","citations":[]})).unwrap();
@@ -1811,6 +1811,101 @@ fn automatic_continuation_retries_only_missing_work_and_keeps_draft_memory_pendi
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 9);
     assert!(requests[0].contains("接下来 2 章"));
+}
+
+#[test]
+fn automatic_continuation_fixes_continuity_issues_rechecks_and_auto_accepts_memory() {
+    let bad_draft_1 = format!("林舟手持折扇踏入城门，{}", "月色冷清，街巷寂静无声。".repeat(170));
+    let fixed_draft_1 = format!("林舟手持长剑踏入城门，{}", "月色冷清，街巷寂静无声。".repeat(170));
+    let good_draft_2 = format!("林舟与苏青在城东客栈会合，{}", "灯火微明，二人低声商议对策。".repeat(155));
+    let (address, server) = automation_mock(vec![
+        // 1. outline (2 chapters)
+        automation_outline(),
+        // 2-3. draft chapter 1 & 2
+        json!({"title":"启程","content":bad_draft_1}),
+        json!({"title":"归来","content":good_draft_2}),
+        // 4-5. continuity-check chapter 1 (1 error) & chapter 2 (0 issues)
+        json!({"issues":[{"category":"设定","severity":"error","description":"原著设定林舟惯用长剑而非折扇。","draftExcerpts":["林舟手持折扇踏入城门"],"memoryRefs":[],"draftRefs":[]}]}),
+        json!({"issues":[]}),
+        // 6. continuity-fix chapter 1 (revises draft 1)
+        json!({"title":"启程","content":fixed_draft_1}),
+        // 7. immediate post-fix continuity-check for chapter 1 (0 issues)
+        json!({"issues":[]}),
+        // 8-9. draft-memory chapter 1 & 2 (auto-accepted by default)
+        json!({"items":[{"category":"character","key":"林舟武器","title":"林舟武器","content":"林舟手持长剑入城。","state":"open"}]}),
+        json!({"items":[{"category":"thread","key":"城东密议","title":"城东密议","content":"林舟与苏青在客栈商议对策。","state":"open"}]}),
+    ]);
+    let mut f = Fixture::new();
+    let p = f.create();
+    f.import(&p, "林舟自幼习剑，随身只佩长剑。");
+    f.request(
+        "POST",
+        &format!("/api/projects/{p}/memory"),
+        json!({"category":"character","key":"hero","title":"林舟","content":"惯用长剑","status":"confirmed","citations":[]}),
+    )
+    .unwrap();
+    let plan = f
+        .request(
+            "POST",
+            &format!("/api/projects/{p}/plans"),
+            json!({"direction":"入城追查","summary":"林舟入城与苏青会合"}),
+        )
+        .unwrap()["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let profile = automation_profile(&mut f, &address);
+    let started = f
+        .request(
+            "POST",
+            &format!("/api/projects/{p}/workflows"),
+            json!({"kind":"continue","profileId":profile,"planId":plan,"outlineCount":2}),
+        )
+        .unwrap();
+    let workflow = started["workflowId"].as_str().unwrap();
+    let completed = wait_workflow(&mut f, workflow, "done");
+    assert_eq!(completed["currentTask"], "draft-memory");
+    assert_eq!(completed["taskRuns"]["continuity-fix"]["status"], "done");
+    let drafts = f
+        .request(
+            "GET",
+            &format!("/api/projects/{p}/plans/{plan}/drafts"),
+            Value::Null,
+        )
+        .unwrap();
+    assert_eq!(drafts["drafts"][0]["version"], 2);
+    assert!(drafts["drafts"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("林舟手持长剑踏入城门"));
+    assert_eq!(drafts["drafts"][1]["version"], 1);
+    let issues = f
+        .request("GET", &format!("/api/projects/{p}/issues"), Value::Null)
+        .unwrap();
+    assert_eq!(issues["issues"].as_array().unwrap().len(), 0);
+    let proposals = f
+        .request("GET", &format!("/api/projects/{p}/proposals"), Value::Null)
+        .unwrap();
+    assert_eq!(proposals["counts"]["accepted"], 2);
+    assert!(proposals["counts"]["pending"].is_null());
+    let creation_memories = database::query(
+        &f.db,
+        "SELECT id,content FROM MemoryEntry WHERE projectId=? AND layer='creation' AND planId=? AND isCurrent=1",
+        &[json!(p), json!(plan)],
+    )
+    .unwrap();
+    assert_eq!(creation_memories.len(), 2);
+    let archived = f.request("GET", "/api/works", Value::Null).unwrap();
+    let work_id = archived["works"][0]["id"].as_str().unwrap();
+    let work_detail = f
+        .request("GET", &format!("/api/works/{work_id}"), Value::Null)
+        .unwrap();
+    assert!(work_detail["work"]["chapters"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("林舟手持长剑踏入城门"));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 9);
 }
 
 fn merge_fixture() -> (Fixture, String, String, String) {

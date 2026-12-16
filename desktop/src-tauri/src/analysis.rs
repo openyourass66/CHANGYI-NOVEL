@@ -117,7 +117,7 @@ fn latest(db: &Connection, project_id: &str) -> Result<Value> {
         &[json!(project_id)],
     )?;
     let recent=query(db,
-        "SELECT id,taskType FROM AnalysisRun WHERE projectId=? AND taskType IN ('chapter-extract','range-understanding','targeted-understanding','book-synthesis','direction','outline','draft','continuity-check','draft-memory') ORDER BY createdAt DESC",
+        "SELECT id,taskType FROM AnalysisRun WHERE projectId=? AND taskType IN ('chapter-extract','range-understanding','targeted-understanding','book-synthesis','direction','outline','draft','continuity-check','continuity-fix','draft-memory') ORDER BY createdAt DESC",
         &[json!(project_id)])?;
     let mut task_runs = serde_json::Map::new();
     let mut newest = None;
@@ -270,6 +270,7 @@ fn task_type(body: &Value) -> Result<&str> {
         "outline",
         "draft",
         "continuity-check",
+        "continuity-fix",
         "draft-memory",
     ]
     .contains(&task)
@@ -288,6 +289,7 @@ fn task_label(task: &str) -> &str {
         "outline" => "生成章纲",
         "draft" => "生成草稿",
         "continuity-check" => "检查连续性",
+        "continuity-fix" => "修订连续性问题",
         "draft-memory" => "提取记忆变化",
         _ => "逐章抽取",
     }
@@ -295,7 +297,7 @@ fn task_label(task: &str) -> &str {
 fn unit_label(task: &str) -> &str {
     if matches!(task, "chapter-extract" | "range-understanding") {
         "批"
-    } else if matches!(task, "draft" | "continuity-check" | "draft-memory") {
+    } else if matches!(task, "draft" | "continuity-check" | "continuity-fix" | "draft-memory") {
         "章节"
     } else {
         "项"
@@ -316,8 +318,9 @@ fn task_note(task: &str) -> &str {
         "outline" => "依据选定方向与已确认记忆，生成接下来若干章的章纲。",
         "draft" => "依据已选定的方向和章纲逐章生成草稿，结合本方向此前正文的相关片段作为前情；正文须为 1800–3500 字，不含空白。",
         "continuity-check" => "逐章核对草稿与记忆、原文及同方向其他续写章节是否自洽；相关片段将发送给模型，节选之外的内容不在检查范围内；重新检查会替换上一轮问题。",
+        "continuity-fix" => "根据连续性检查指出的严重与警告级矛盾定向修订对应章节草稿，并在修订保存后自动复检该章。",
         "draft-memory" => {
-            "从草稿提取新事实和变化，同时参考本方向此前正文避免重复；相关片段将发送给模型。作者审阅后才写入记忆；重新提取会替换尚未处理的提案。"
+            "从草稿提取新事实和变化，同时参考本方向此前正文避免重复；相关片段将发送给模型。无冲突记忆可按设置自动入库，人工修改的条目会保留并提示裁决。"
         }
         _ => "分批抽取：章节笔记、人物（含认知）、设定、悬念与术语，每条附原文出处；默认跳过已分析章节。",
     }
@@ -476,6 +479,27 @@ fn task_units(
             .is_empty()
         {
             return Err("还没有可供参考的章节或记忆条目，请先导入原著。".into());
+        }
+        if task == "continuity-fix" {
+            let payload = &body["payload"];
+            let draft_id = payload["draftId"].as_str();
+            let plan_id = if draft_id.is_some() {
+                String::new()
+            } else {
+                resolve_plan_id(db, project_id, payload)?
+            };
+            let drafts = crate::draft_tasks::drafts_needing_fix(
+                db, project_id, &plan_id, draft_id, payload,
+            )?;
+            if drafts.is_empty() {
+                return Err("当前没有待修订的严重或警告级连续性问题。".into());
+            }
+            let units = drafts.into_iter().map(|row| { let number = crate::chapter_titles::draft_number(db, &row)?; Ok(json!({
+                "id":format!("fix-{}",row["id"].as_str().unwrap_or("")),
+                "rawTitle":format!("第 {} 章 · {}",number,crate::chapter_titles::display_title(&row["title"])),
+                "content":row["content"],"index":row["index"],"planId":row["planId"],"outlineItemJson":row["outlineItemJson"]
+            })) }).collect::<Result<Vec<_>>>()?;
+            return Ok(PreparedUnits::plain(units));
         }
         if matches!(task, "continuity-check" | "draft-memory") {
             let payload = &body["payload"];
@@ -655,7 +679,7 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
                 ctx.total_chars + direction.encode_utf16().count(),
                 format!("【已选定的续写方向】\n{direction}"),
             )
-        } else if matches!(task, "draft" | "continuity-check" | "draft-memory") {
+        } else if matches!(task, "draft" | "continuity-check" | "continuity-fix" | "draft-memory") {
             let mut total = 0;
             for unit in &units {
                 let plan_id = if let Some(plan) = unit["planId"].as_str() {
@@ -676,7 +700,7 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
                     project_id,
                     &plan_id,
                     unit["index"].as_i64().unwrap_or(1),
-                    task == "continuity-check",
+                    matches!(task, "continuity-check" | "continuity-fix"),
                     &focus,
                 )?;
                 total += context.total_chars
@@ -817,7 +841,11 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
     };
     if matches!(
         task,
-        "chapter-extract" | "range-understanding" | "targeted-understanding" | "book-synthesis"
+        "chapter-extract"
+            | "range-understanding"
+            | "targeted-understanding"
+            | "book-synthesis"
+            | "draft-memory"
     ) {
         payload["autoAccept"] = if body["workflowId"].is_null() {
             crate::automation::settings(db, project_id)?["autoAccept"].clone()
@@ -841,6 +869,7 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
         "outline" => "outline@3",
         "draft" => "draft@3",
         "continuity-check" => "continuity-check@3",
+        "continuity-fix" => "continuity-fix@1",
         "draft-memory" => "draft-memory@2",
         _ => "book-synthesis@1",
     };
@@ -1173,6 +1202,14 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
                 "continuity-check" => {
                     crate::draft_tasks::run(db, &profile, run_id, project_id, unit_id, true)
                 }
+                "continuity-fix" => crate::draft_tasks::fix(
+                    db,
+                    &profile,
+                    run_id,
+                    project_id,
+                    unit_id,
+                    &stored["payload"],
+                ),
                 "draft-memory" => {
                     crate::draft_tasks::run(db, &profile, run_id, project_id, unit_id, false)
                 }

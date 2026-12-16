@@ -326,3 +326,227 @@ fn draft_evidence(row: &Value, excerpt: &str) -> Option<Value> {
         json!({"kind":"draft","draftId":row["id"],"excerpt":excerpt,"startOffset":start,"endOffset":start+excerpt.encode_utf16().count()}),
     )
 }
+
+fn issue_ids_from(payload: &Value) -> Vec<String> {
+    payload["issueIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn target_issues_for_draft(
+    db: &Connection,
+    project_id: &str,
+    draft_id: &str,
+    issue_ids: &[String],
+) -> Result<Vec<Value>> {
+    let rows = query(
+        db,
+        "SELECT * FROM ContinuityIssue WHERE projectId=? AND draftId=? AND status IN ('open','accepted') ORDER BY CASE severity WHEN 'error' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, createdAt ASC",
+        &[json!(project_id), json!(draft_id)],
+    )?;
+    if !issue_ids.is_empty() {
+        return Ok(rows
+            .into_iter()
+            .filter(|row| {
+                row["id"]
+                    .as_str()
+                    .is_some_and(|id| issue_ids.iter().any(|wanted| wanted == id))
+            })
+            .collect());
+    }
+    Ok(rows
+        .into_iter()
+        .filter(|row| matches!(row["severity"].as_str(), Some("error" | "warning")))
+        .collect())
+}
+
+pub fn drafts_needing_fix(
+    db: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    draft_id: Option<&str>,
+    payload: &Value,
+) -> Result<Vec<Value>> {
+    let drafts = if let Some(draft_id) = draft_id {
+        vec![one(
+            db,
+            "SELECT * FROM DraftChapter WHERE id=? AND projectId=?",
+            &[json!(draft_id), json!(project_id)],
+        )?]
+    } else {
+        query(
+            db,
+            "SELECT * FROM DraftChapter WHERE projectId=? AND planId=? ORDER BY \"index\"",
+            &[json!(project_id), json!(plan_id)],
+        )?
+    };
+    let issue_ids = issue_ids_from(payload);
+    let mut needing = Vec::new();
+    for draft in drafts {
+        let Some(id) = draft["id"].as_str() else {
+            continue;
+        };
+        if !target_issues_for_draft(db, project_id, id, &issue_ids)?.is_empty() {
+            needing.push(draft);
+        }
+    }
+    Ok(needing)
+}
+
+pub fn fix(
+    db: &mut Connection,
+    profile: &model::Profile,
+    run_id: &str,
+    project_id: &str,
+    unit_id: &str,
+    payload: &Value,
+) -> Result<(usize, Value)> {
+    let draft_id = unit_id.strip_prefix("fix-").ok_or("草稿修订编号无效。")?;
+    let draft = one(
+        db,
+        "SELECT * FROM DraftChapter WHERE id=? AND projectId=?",
+        &[json!(draft_id), json!(project_id)],
+    )?;
+    let issue_ids = issue_ids_from(payload);
+    let issues = target_issues_for_draft(db, project_id, draft_id, &issue_ids)?;
+    if issues.is_empty() {
+        return Ok((0, json!({})));
+    }
+    let plan_id = draft["planId"].as_str().ok_or("草稿方向无效。")?;
+    let scope = context::CreationScope::from_plan(db, project_id, plan_id)?;
+    let focus = format!(
+        "{}\n{}\n{}\n{}",
+        scope.requirement, draft["title"], draft["outlineItemJson"], draft["content"]
+    );
+    let ctx = context::build_scoped(db, project_id, 3, &focus, &scope)?;
+    let history = context::draft_history(
+        db,
+        project_id,
+        plan_id,
+        draft["index"].as_i64().ok_or("草稿章序无效。")?,
+        true,
+        &focus,
+    )?;
+
+    let mut issue_lines = Vec::new();
+    for (idx, issue) in issues.iter().enumerate() {
+        let sev = match issue["severity"].as_str() {
+            Some("error") => "严重",
+            Some("warning") => "警告",
+            _ => "提示",
+        };
+        let mut block = format!(
+            "{}. [{}｜{}] {}",
+            idx + 1,
+            sev,
+            issue["category"].as_str().unwrap_or("其他"),
+            issue["description"].as_str().unwrap_or("")
+        );
+        let evidence: Vec<Value> =
+            serde_json::from_str(issue["evidenceJson"].as_str().unwrap_or("[]"))
+                .unwrap_or_default();
+        for ev in evidence {
+            if let Some(excerpt) = ev["excerpt"].as_str().filter(|s| !s.trim().is_empty()) {
+                block.push_str(&format!("\n   - 证据片段：{}", excerpt.trim()));
+            }
+            if let Some(entry_id) = ev["entryId"].as_str() {
+                if let Ok(mem) = one(
+                    db,
+                    "SELECT title,content FROM MemoryEntry WHERE id=? AND projectId=?",
+                    &[json!(entry_id), json!(project_id)],
+                ) {
+                    block.push_str(&format!(
+                        "\n   - 记忆依据（{}）：{}",
+                        mem["title"].as_str().unwrap_or("记忆"),
+                        mem["content"].as_str().unwrap_or("")
+                    ));
+                }
+            }
+        }
+        issue_lines.push(block);
+    }
+
+    let extra_instruction = payload["instruction"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\n\n【作者补充修订意见】\n{s}"))
+        .unwrap_or_default();
+
+    let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
+        "你是一名小说编辑，负责根据连续性检查指出的具体矛盾，定向修订当前续写草稿。必须严格遵守起点及之前的原著硬事实、创作要求、故事记忆以及同方向其他已生成章节的正文。保留本章原有的核心剧情推进、章纲节拍、叙事文风与完整篇幅（保持 1800–3500 字左右，不要删减成梗概），只修正存在矛盾的细节、时间线、因果或人物认知。只返回 JSON：{\"title\": string, \"content\": string}。"
+    } else {
+        "你是一名小说编辑，负责根据连续性检查指出的具体矛盾，定向修订当前续写草稿。必须严格遵守既有故事记忆与同方向其他已生成章节的正文。保留本章原有的核心剧情推进、章纲节拍、叙事文风与完整篇幅（保持 1800–3500 字左右，不要删减成梗概），只修正存在矛盾的细节、时间线、因果或人物认知。只返回 JSON：{\"title\": string, \"content\": string}。"
+    };
+
+    let number = crate::chapter_titles::draft_number(db, &draft)?;
+    let current_title = crate::chapter_titles::display_title(&draft["title"]);
+    let prompt = format!(
+        "{}\n\n【同方向其他续写正文（带章序，可能节选）】\n{}\n\n【本章章纲】\n{}\n\n【待修正的连续性问题】\n{}{}\n\n【当前草稿：第 {} 章《{}》】\n{}\n\n请修订上述所有矛盾并输出完整的新版正文，只返回 JSON：{{\"title\": string, \"content\": string}}。",
+        ctx.text,
+        history.text,
+        draft["outlineItemJson"].as_str().unwrap_or("{}"),
+        issue_lines.join("\n"),
+        extra_instruction,
+        number,
+        current_title,
+        draft["content"].as_str().unwrap_or("")
+    );
+
+    let (output, fix_usage) = model::request_tracked(
+        db,
+        run_id,
+        profile,
+        system,
+        &prompt,
+        8192,
+        "continuity-fix",
+    )?;
+
+    let new_content = output["content"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 100)
+        .ok_or("修订后的正文为空或过短，已保留原草稿。")?;
+    let new_title = output["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| draft["title"].as_str().map(str::to_string));
+
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    if one(
+        &tx,
+        "SELECT status FROM AnalysisRun WHERE id=?",
+        &[json!(run_id)],
+    )?["status"]
+        == "canceled"
+    {
+        return Err("任务已取消。".into());
+    }
+    let current = one(
+        &tx,
+        "SELECT version,content FROM DraftChapter WHERE id=? AND projectId=?",
+        &[json!(draft_id), json!(project_id)],
+    )?;
+    if current["version"] != draft["version"] || current["content"] != draft["content"] {
+        return Err("草稿已修改，请重新运行。".into());
+    }
+    execute(
+        &tx,
+        "UPDATE DraftChapter SET title=?,content=?,version=version+1,updatedAt=? WHERE id=?",
+        &[json!(new_title), json!(new_content), json!(now()), json!(draft_id)],
+    )?;
+    tx.commit().map_err(|e| e.to_string())?;
+
+    // 修订保存后立即对该章做一次连续性复检，刷新问题列表与检查状态。
+    let _ = run(db, profile, run_id, project_id, &format!("check-{draft_id}"), true)?;
+    Ok((1, fix_usage))
+}
