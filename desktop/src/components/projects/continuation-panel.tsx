@@ -512,39 +512,46 @@ export function ContinuationPanel({
                 此前设置的创作起点章节已不存在，已回退到当前末章，请确认并重新保存。
               </p>
             )}
-            <div className="grid gap-4 md:grid-cols-[280px_minmax(0,1fr)]">
-              <div className="space-y-1.5">
+            <div className="grid gap-4 md:grid-cols-[minmax(0,300px)_minmax(0,1fr)]">
+              <div className="min-w-0 space-y-1.5">
                 <Label htmlFor="cn-start-chapter">创作起点</Label>
                 <Select
                   value={startChapterId}
                   onValueChange={setStartChapterId}
                   disabled={runActive || savingCreation}
                 >
-                  <SelectTrigger id="cn-start-chapter">
+                  <SelectTrigger id="cn-start-chapter" className="w-full min-w-0 max-w-full overflow-hidden">
                     <SelectValue placeholder="选择创作起点章节" />
                   </SelectTrigger>
-                  <SelectContent>
-                    {chapters.map((ch) => (
-                      <SelectItem key={ch.id} value={ch.id}>
-                        第 {ch.normalizedIndex} 章 · {ch.rawTitle}
-                        {ch.id === lastChapterId ? "（默认末章）" : ""}
-                      </SelectItem>
-                    ))}
+                  <SelectContent position="popper" className="max-h-72 max-w-[min(90vw,420px)]">
+                    {chapters.map((ch) => {
+                      const title = ch.rawTitle.trim();
+                      const label = title.startsWith("第")
+                        ? title
+                        : `第 ${ch.normalizedIndex} 章 · ${title}`;
+                      return (
+                        <SelectItem key={ch.id} value={ch.id}>
+                          {label}
+                          {ch.id === lastChapterId ? "（默认末章）" : ""}
+                        </SelectItem>
+                      );
+                    })}
                   </SelectContent>
                 </Select>
                 <p className="text-xs text-muted-foreground">
                   从中间章节起步时，新章从起点下一章起编号，作为独立创作分支。
                 </p>
               </div>
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
                   <Label htmlFor="cn-requirement">创作要求（可选）</Label>
-                  <span className="text-xs text-muted-foreground">
+                  <span className="shrink-0 text-xs text-muted-foreground">
                     {requirement.length} / 10000
                   </span>
                 </div>
                 <Textarea
                   id="cn-requirement"
+                  className="w-full min-w-0"
                   rows={3}
                   value={requirement}
                   disabled={runActive || savingCreation}
@@ -592,10 +599,10 @@ export function ContinuationPanel({
               <p className="text-xs text-muted-foreground">{activeTask?.description}</p>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label htmlFor="cn-profile">模型档案</Label>
               <Select value={profileId} onValueChange={setProfileId}>
-                <SelectTrigger id="cn-profile">
+                <SelectTrigger id="cn-profile" className="w-full min-w-0 max-w-full overflow-hidden">
                   <SelectValue placeholder="选择模型档案" />
                 </SelectTrigger>
                 <SelectContent>
@@ -622,7 +629,7 @@ export function ContinuationPanel({
                     onValueChange={(v) => setSelectedPlanId(v)}
                     disabled={plans.length === 0 || runActive}
                   >
-                    <SelectTrigger id="cn-plan">
+                    <SelectTrigger id="cn-plan" className="w-full min-w-0 max-w-full overflow-hidden">
                       <SelectValue placeholder="尚无方向" />
                     </SelectTrigger>
                     <SelectContent>
@@ -659,7 +666,7 @@ export function ContinuationPanel({
                     onValueChange={(value) => setOutlineMode(value as "auto" | "manual")}
                     disabled={runActive}
                   >
-                    <SelectTrigger id="cn-count">
+                    <SelectTrigger id="cn-count" className="w-full min-w-0 max-w-full overflow-hidden">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>

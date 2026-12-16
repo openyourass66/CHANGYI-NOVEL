@@ -326,7 +326,7 @@ export function MemoryWorkbench({
                   aria-label="按方向筛选创作记忆"
                   value={planFilter}
                   onChange={(e) => selectPlanFilter(e.target.value)}
-                  className="h-8 rounded-md border bg-background px-2 text-xs"
+                  className="h-8 max-w-[200px] truncate rounded-md border bg-background px-2 text-xs"
                 >
                   <option value={ALL}>全部方向</option>
                   {plans.map((p) => (

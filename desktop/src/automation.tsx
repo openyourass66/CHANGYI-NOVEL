@@ -193,7 +193,7 @@ export function AutomationSettings() {
             disabled={!analysis || busy}
             onValueChange={(value) => void changeAnalysis({ modelProfileId: value === "task" ? null : value })}
           >
-            <SelectTrigger id="analysis-profile"><SelectValue placeholder="跟随任务所选" /></SelectTrigger>
+            <SelectTrigger id="analysis-profile" className="w-full min-w-0 max-w-full overflow-hidden"><SelectValue placeholder="跟随任务所选" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="task">跟随任务所选</SelectItem>
               {profiles.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}（{p.model}）</SelectItem>)}

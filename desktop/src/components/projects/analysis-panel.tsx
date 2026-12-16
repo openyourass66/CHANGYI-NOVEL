@@ -344,10 +344,10 @@ export function AnalysisPanel({
               <p className="text-xs text-muted-foreground">{activeTask?.description}</p>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label htmlFor="an-profile">模型档案</Label>
               <Select value={profileId} onValueChange={setProfileId}>
-                <SelectTrigger id="an-profile">
+                <SelectTrigger id="an-profile" className="w-full min-w-0 max-w-full overflow-hidden">
                   <SelectValue placeholder="选择模型档案" />
                 </SelectTrigger>
                 <SelectContent>
