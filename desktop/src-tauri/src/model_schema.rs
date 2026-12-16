@@ -110,6 +110,27 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
                 }
             }
         }
+        "targeted-understanding" => {
+            for item in rows(value, "items", 0, 30, true)? {
+                choice(
+                    item,
+                    "category",
+                    &["character", "story-bible", "timeline", "thread", "glossary", "summary"],
+                    true,
+                )?;
+                text(item, "key", 1, 120, false)?;
+                text(item, "title", 1, 200, true)?;
+                text(item, "content", 1, 2000, true)?;
+                choice(
+                    item,
+                    "status",
+                    &["confirmed", "inferred", "unknown", "open", "advanced", "resolved", "uncertain"],
+                    false,
+                )?;
+                text(item, "chapterId", 1, 120, false)?;
+                text(item, "excerpt", 0, 300, false)?;
+            }
+        }
         "chapter-extract-v2" => {
             let chapters = rows(value, "chapters", 1, 8, true)?;
             for item in chapters {

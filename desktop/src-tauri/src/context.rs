@@ -517,6 +517,72 @@ fn relevance(text: &str, focus: &HashSet<String>) -> usize {
     terms(text).intersection(focus).count()
 }
 
+#[derive(Clone, Debug)]
+pub struct TargetedChapter {
+    pub chapter_id: String,
+    pub ordinal: usize,
+    pub title: String,
+    pub excerpt: String,
+    pub chars: usize,
+}
+
+/// 按检索目标从原著章节中选出最相关的章节并按预算节选，不发送整本小说。
+pub fn retrieve_targeted_chapters(
+    chapters: &[Value],
+    query_text: &str,
+    max_chapters: usize,
+    per_chapter_budget: usize,
+    total_budget: usize,
+) -> Vec<TargetedChapter> {
+    let query = terms(query_text);
+    if query.is_empty() || chapters.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, usize)> = chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            let title = row["rawTitle"].as_str().unwrap_or("");
+            let content = row["content"].as_str().unwrap_or("");
+            let score = relevance(title, &query) * 10 + relevance(content, &query);
+            (score > 0).then_some((i, score))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(max_chapters.max(1));
+    scored.sort_by_key(|(i, _)| *i);
+
+    let mut result = Vec::new();
+    let mut used = 0usize;
+    for (i, _) in scored {
+        let remaining = total_budget.saturating_sub(used);
+        if remaining < 200 {
+            break;
+        }
+        let row = &chapters[i];
+        let Some(chapter_id) = row["id"].as_str() else {
+            continue;
+        };
+        let title = crate::chapter_titles::original_title(row);
+        let ordinal = row["ordinal"].as_u64().map(|n| n as usize).unwrap_or(i + 1);
+        let budget = remaining.min(per_chapter_budget);
+        let body = excerpt(row["content"].as_str().unwrap_or(""), query_text, budget);
+        if body.trim().is_empty() {
+            continue;
+        }
+        let chars = body.encode_utf16().count();
+        used += chars;
+        result.push(TargetedChapter {
+            chapter_id: chapter_id.to_string(),
+            ordinal,
+            title,
+            excerpt: body,
+            chars,
+        });
+    }
+    result
+}
+
 /// 在容量受限时保留相关原文片段，省略处明确标记，不生成或改写事实。
 pub fn excerpt(text: &str, focus: &str, budget: usize) -> String {
     if text.encode_utf16().count() <= budget {

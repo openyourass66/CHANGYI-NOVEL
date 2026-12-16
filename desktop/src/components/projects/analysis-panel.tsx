@@ -19,6 +19,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
+import { Textarea } from "@/components/ui/textarea";
+import type { RunPreview } from "@/lib/ai/preview";
 import {
   Select,
   SelectContent,
@@ -110,6 +112,9 @@ export function AnalysisPanel({
   const [selected, setSelected] = useState<Set<string>>(
     () => new Set(chapters.map((c) => c.id)),
   );
+  const [targetQuery, setTargetQuery] = useState("");
+  const [targetPreview, setTargetPreview] = useState<RunPreview | null>(null);
+  const [previewingTarget, setPreviewingTarget] = useState(false);
   const [taskRuns, setTaskRuns] = useState(initialTaskRuns);
   const [actionBusy, setActionBusy] = useState(false);
 
@@ -119,6 +124,8 @@ export function AnalysisPanel({
   const [acting, setActing] = useState<string | null>(null);
 
   const activeTask = tasks.find((t) => t.type === taskType) ?? tasks[0];
+  const isRangeTask = taskType === "range-understanding";
+  const isTargetedTask = taskType === "targeted-understanding";
   const isChapterScope = activeTask?.scope === "chapter";
 
   const refreshProposals = useCallback(async () => {
@@ -209,16 +216,54 @@ export function AnalysisPanel({
     });
   }
 
-  /** 逐章任务才带章节范围；整项目任务返回 undefined。 */
+  /** 逐章任务才带章节范围；范围理解必须显式传入选中章节。 */
   function scopeIds(): string[] | undefined {
     if (!isChapterScope) return undefined;
+    if (isRangeTask) return chapters.filter((c) => selected.has(c.id)).map((c) => c.id);
     if (mode === "all") return undefined;
     return chapters.filter((c) => selected.has(c.id)).map((c) => c.id);
   }
 
+  async function previewTargeted() {
+    const q = targetQuery.trim();
+    if (!q) {
+      notify.error("请输入检索目标（人物、事件或创作要求）。");
+      return;
+    }
+    setPreviewingTarget(true);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/analysis/preview`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          taskType: "targeted-understanding",
+          profileId,
+          payload: { query: q },
+        }),
+      });
+      const data = (await res.json()) as { preview?: RunPreview; error?: string };
+      if (!res.ok || !data.preview) throw new Error(data.error ?? "预览失败");
+      setTargetPreview(data.preview);
+    } catch (error) {
+      setTargetPreview(null);
+      notify.error(error instanceof Error ? error.message : "预览失败");
+    } finally {
+      setPreviewingTarget(false);
+    }
+  }
+
   async function start() {
+    if (isTargetedTask) {
+      const q = targetQuery.trim();
+      if (!q) {
+        notify.error("请输入针对性理解的目标（人物、事件或创作要求）。");
+        return;
+      }
+      await startRun({ taskType, profileId, payload: { query: q } });
+      return;
+    }
     const ids = scopeIds();
-    if (isChapterScope && mode === "range" && (!ids || ids.length === 0)) {
+    if ((isRangeTask || (isChapterScope && mode === "range")) && (!ids || ids.length === 0)) {
       notify.error("请选择至少一个章节。");
       return;
     }
@@ -319,7 +364,7 @@ export function AnalysisPanel({
             </div>
           </div>
 
-          {isChapterScope && (
+          {isChapterScope && !isRangeTask && (
             <div className="space-y-1.5">
               <Label>分析范围</Label>
               <div className="flex gap-2">
@@ -348,7 +393,13 @@ export function AnalysisPanel({
             </div>
           )}
 
-          {isChapterScope && mode === "range" && (
+          {isRangeTask && (
+            <p className="text-xs text-muted-foreground">
+              范围理解：已选 {selectedChapters.length} 章，约 {selectedChars} 字（仅发送所选章节，不发送范围外内容）。
+            </p>
+          )}
+
+          {isChapterScope && (isRangeTask || mode === "range") && (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-sm font-medium">选择章节</span>
@@ -395,6 +446,59 @@ export function AnalysisPanel({
                   ))}
                 </ul>
               </ScrollArea>
+            </div>
+          )}
+
+          {isTargetedTask && (
+            <div className="space-y-2.5 rounded-lg border bg-muted/20 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="an-target-query">检索目标（人物、事件或创作要求）</Label>
+                <span className="text-xs text-muted-foreground">
+                  {targetQuery.length} / 2000
+                </span>
+              </div>
+              <Textarea
+                id="an-target-query"
+                rows={3}
+                value={targetQuery}
+                disabled={runActive || busy}
+                onChange={(e) => {
+                  setTargetQuery(e.target.value);
+                  setTargetPreview(null);
+                }}
+                placeholder="例如：林舟与青铜令牌的来历、苏青在江南的伏笔"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-muted-foreground">
+                  系统会先在本地检索相关章节并按预算节选，只把命中片段发送给模型，不发送整本小说。
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={previewingTarget || runActive || !targetQuery.trim() || profiles.length === 0}
+                  onClick={() => void previewTargeted()}
+                >
+                  {previewingTarget ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                  预览命中章节
+                </Button>
+              </div>
+              {targetPreview && (
+                <div className="space-y-1.5 rounded-md border bg-background p-3 text-xs">
+                  <p className="font-medium">
+                    预计命中 {targetPreview.chapterCount ?? 0} 章 · 节选 {targetPreview.totalChars} 字（预计提示约 {targetPreview.estimatedPromptChars} 字）
+                  </p>
+                  {targetPreview.matchedChapters && targetPreview.matchedChapters.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {targetPreview.matchedChapters.map((label, i) => (
+                        <Badge key={i} variant="secondary" className="text-xs font-normal">
+                          {label}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

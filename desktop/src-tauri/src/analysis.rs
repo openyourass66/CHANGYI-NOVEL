@@ -263,6 +263,8 @@ fn task_type(body: &Value) -> Result<&str> {
     let task = body["taskType"].as_str().unwrap_or("chapter-extract");
     if ![
         "chapter-extract",
+        "range-understanding",
+        "targeted-understanding",
         "book-synthesis",
         "direction",
         "outline",
@@ -279,6 +281,8 @@ fn task_type(body: &Value) -> Result<&str> {
 
 fn task_label(task: &str) -> &str {
     match task {
+        "range-understanding" => "范围理解",
+        "targeted-understanding" => "针对性理解",
         "book-synthesis" => "全书统合",
         "direction" => "生成续写方向",
         "outline" => "生成章纲",
@@ -289,7 +293,7 @@ fn task_label(task: &str) -> &str {
     }
 }
 fn unit_label(task: &str) -> &str {
-    if task == "chapter-extract" {
+    if matches!(task, "chapter-extract" | "range-understanding") {
         "批"
     } else if matches!(task, "draft" | "continuity-check" | "draft-memory") {
         "章节"
@@ -299,6 +303,12 @@ fn unit_label(task: &str) -> &str {
 }
 fn task_note(task: &str) -> &str {
     match task {
+        "range-understanding" => {
+            "仅理解选定章节范围，分批抽取人物、设定、悬念与术语并标注来源章节；不发送范围外章节，结果进入统一审阅。"
+        }
+        "targeted-understanding" => {
+            "按人物、事件或创作要求从原著检索相关章节并按预算节选理解，产出带来源章节的原著记忆提案；不发送整本小说。"
+        }
         "book-synthesis" => {
             "统合已有记忆与最近原文，产出全书概要、结局状态、未决线索和续写约束；结果标记为推断。"
         }
@@ -313,17 +323,129 @@ fn task_note(task: &str) -> &str {
     }
 }
 
+fn targeted_query(body: &Value) -> Result<String> {
+    let raw = body["payload"]["query"]
+        .as_str()
+        .or_else(|| body["query"].as_str())
+        .or_else(|| body["payload"]["target"].as_str())
+        .or_else(|| body["target"].as_str())
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        return Err("请输入针对性理解的目标（人物、事件或创作要求）。".into());
+    }
+    if raw.encode_utf16().count() > 2000 {
+        return Err("检索目标长度不能超过 2000 字。".into());
+    }
+    Ok(raw.to_string())
+}
+
+fn targeted_units(db: &Connection, project_id: &str, body: &Value) -> Result<PreparedUnits> {
+    one(
+        db,
+        "SELECT id FROM NovelProject WHERE id=?",
+        &[json!(project_id)],
+    )?;
+    let query_text = targeted_query(body)?;
+    let chapters = query(
+        db,
+        "SELECT id,rawTitle,normalizedIndex,content,splitMethod,flagsJson FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        &[json!(project_id)],
+    )?;
+    let selected = body["chapterIds"].as_array().map(|rows| {
+        rows.iter()
+            .filter_map(Value::as_str)
+            .collect::<HashSet<_>>()
+    });
+    if let Some(selected) = &selected {
+        if selected.len() != body["chapterIds"].as_array().map_or(0, Vec::len)
+            || selected
+                .iter()
+                .any(|id| !chapters.iter().any(|row| row["id"] == **id))
+        {
+            return Err("章节范围包含重复或不属于当前项目的章节。".into());
+        }
+    }
+    let pool: Vec<Value> = chapters
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut row)| {
+            row["ordinal"] = json!(i + 1);
+            row
+        })
+        .filter(|row| {
+            selected
+                .as_ref()
+                .is_none_or(|set| set.contains(row["id"].as_str().unwrap_or("")))
+        })
+        .collect();
+    if pool.is_empty() {
+        return Err("没有可检索的原著章节。".into());
+    }
+    let matched = context::retrieve_targeted_chapters(&pool, &query_text, 8, 2400, 14000);
+    if matched.is_empty() {
+        return Err("在原著中未检索到与目标直接相关的章节，请尝试更换或补充关键词（如人物名、地点或事件）。".into());
+    }
+    let total_chars: usize = matched.iter().map(|m| m.chars).sum();
+    let chapter_ids: Vec<Value> = matched.iter().map(|m| json!(m.chapter_id)).collect();
+    let chapter_labels: Vec<Value> = matched
+        .iter()
+        .map(|m| json!(format!("第 {} 章 · {}", m.ordinal, m.title)))
+        .collect();
+    let excerpts: Vec<Value> = matched
+        .iter()
+        .map(|m| {
+            json!({
+                "chapterId": m.chapter_id,
+                "ordinal": m.ordinal,
+                "title": m.title,
+                "excerpt": m.excerpt
+            })
+        })
+        .collect();
+    let sample = matched
+        .first()
+        .map(|m| m.excerpt.chars().take(400).collect::<String>())
+        .unwrap_or_default();
+    let unit = json!({
+        "id": "targeted-1",
+        "rawTitle": format!("针对性理解（命中 {} 章）", matched.len()),
+        "label": format!("针对性理解（命中 {} 章）", matched.len()),
+        "query": query_text,
+        "chapterIds": chapter_ids,
+        "chapterLabels": chapter_labels,
+        "excerpts": excerpts,
+        "chars": total_chars,
+        "sample": sample,
+        "content": ""
+    });
+    Ok(PreparedUnits {
+        units: vec![unit],
+        chapters: matched.len(),
+        skipped: 0,
+    })
+}
+
 fn task_units(
     db: &Connection,
     project_id: &str,
     body: &Value,
     task: &str,
 ) -> Result<PreparedUnits> {
-    if task == "chapter-extract" {
+    if matches!(task, "chapter-extract" | "range-understanding") {
+        if task == "range-understanding"
+            && body["chapterIds"]
+                .as_array()
+                .is_none_or(|rows| rows.is_empty())
+        {
+            return Err("请先选择要理解的章节范围。".into());
+        }
         let settings = crate::automation::analysis_settings(db)?;
         let batch_size = settings["batchSize"].as_u64().unwrap_or(3).clamp(1, 8) as usize;
         let skip_analyzed = settings["skipAnalyzed"] == true;
         return chapter_units(db, project_id, body, batch_size, skip_analyzed);
+    } else if task == "targeted-understanding" {
+        return targeted_units(db, project_id, body);
     } else {
         one(
             db,
@@ -496,7 +618,18 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
     let profile = model::resolve(db, root, &profile_id)?;
     let prepared = task_units(db, project_id, body, task)?;
     let units = prepared.units.clone();
-    let (total, sample) = if task != "chapter-extract" {
+    let (total, sample) = if task == "targeted-understanding" {
+        let total = units
+            .first()
+            .and_then(|row| row["chars"].as_u64())
+            .unwrap_or(0) as usize;
+        let sample = units
+            .first()
+            .and_then(|row| row["sample"].as_str())
+            .unwrap_or("")
+            .to_string();
+        (total, sample)
+    } else if !matches!(task, "chapter-extract" | "range-understanding") {
         let ctx = context::build(
             db,
             project_id,
@@ -616,12 +749,21 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
     } else {
         task_note(task)
     };
+    let matched_chapters = if task == "targeted-understanding" {
+        units
+            .first()
+            .and_then(|u| u["chapterLabels"].as_array().cloned())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok(
         json!({"preview":{"taskType":task,"taskLabel":task_label(task),"provider":profile.provider,
         "providerLabel":provider_label,"model":profile.model,"isLocal":profile.is_local,
         "unitCount":units.len(),"unitLabel":unit_label(task),"totalChars":total,
         "chapterCount":prepared.chapters,"skippedCount":prepared.skipped,
-        "estimatedPromptChars":total+units.len()*if task=="chapter-extract"{1200}else{900},
+        "matchedChapters":matched_chapters,
+        "estimatedPromptChars":total+units.len()*if matches!(task,"chapter-extract"|"range-understanding"){1200}else{900},
         "sampleText":sample,"note":note}}),
     )
 }
@@ -648,7 +790,9 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
     {
         return Err("该项目已有运行中的任务，请先完成或取消。".into());
     }
-    let units = if task == "chapter-extract" {
+    let units = if matches!(task, "chapter-extract" | "range-understanding") {
+        prepared.units.clone()
+    } else if task == "targeted-understanding" {
         prepared.units.clone()
     } else {
         prepared
@@ -658,16 +802,21 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
             .collect::<Vec<_>>()
     };
     let analysis = crate::automation::analysis_settings(db)?;
-    let mut payload = if task == "chapter-extract" {
+    let mut payload = if matches!(task, "chapter-extract" | "range-understanding") {
         json!({"chapterIds":body["chapterIds"],"skipAnalyzed":analysis["skipAnalyzed"],
             "batchSize":analysis["batchSize"],"concurrency":analysis["concurrency"]})
+    } else if task == "targeted-understanding" {
+        json!({"query": targeted_query(body)?, "chapterIds": body["chapterIds"]})
     } else {
         body["payload"]
             .as_object()
             .map(|_| body["payload"].clone())
             .unwrap_or(json!({}))
     };
-    if matches!(task, "chapter-extract" | "book-synthesis") {
+    if matches!(
+        task,
+        "chapter-extract" | "range-understanding" | "targeted-understanding" | "book-synthesis"
+    ) {
         payload["autoAccept"] = if body["workflowId"].is_null() {
             crate::automation::settings(db, project_id)?["autoAccept"].clone()
         } else {
@@ -684,6 +833,8 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
     let at = now();
     let prompt_version = match task {
         "chapter-extract" => "chapter-extract@2",
+        "range-understanding" => "range-understanding@1",
+        "targeted-understanding" => "targeted-understanding@1",
         "direction" => "direction@2",
         "outline" => "outline@3",
         "draft" => "draft@3",
@@ -922,10 +1073,14 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
     execute(db,"UPDATE AnalysisRun SET status='running',startedAt=COALESCE(startedAt,?),error=NULL,updatedAt=? WHERE id=?",
         &[json!(now()),json!(now()),json!(run_id)])?;
     let mut usage = parse(&run, "usageJson");
-    let batch_mode = run["taskType"] == "chapter-extract"
-        && run["promptVersion"]
-            .as_str()
-            .is_some_and(|value| value.starts_with("chapter-extract@2"));
+    let batch_mode = matches!(
+        run["taskType"].as_str(),
+        Some("chapter-extract" | "range-understanding")
+    ) && run["promptVersion"]
+        .as_str()
+        .is_some_and(|value| {
+            value.starts_with("chapter-extract@2") || value.starts_with("range-understanding@1")
+        });
     if batch_mode {
         let project_id = run["projectId"].as_str().ok_or("任务项目无效。")?;
         if process_chapter_batches(
@@ -986,6 +1141,9 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
                     run_id,
                     chapter.as_ref().ok_or("章节不存在。")?,
                 ),
+                "targeted-understanding" => {
+                    run_targeted_understanding(db, &profile, run_id, project_id, unit)
+                }
                 "book-synthesis" => run_book(db, &profile, run_id, project_id),
                 "direction" => run_direction(db, &profile, run_id, project_id),
                 "outline" => run_outline(db, &profile, run_id, project_id, &stored["payload"]),
@@ -1732,6 +1890,118 @@ fn run_chapter(
                     .map(|s| vec![s.to_string()])
                     .unwrap_or_default(),
             )?;
+            count += 1;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((count, usage))
+}
+
+fn run_targeted_understanding(
+    db: &mut Connection,
+    profile: &model::Profile,
+    run_id: &str,
+    project_id: &str,
+    unit: &Value,
+) -> Result<(usize, Value)> {
+    let query_text = unit["query"].as_str().unwrap_or("").trim();
+    let excerpts = unit["excerpts"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+        .ok_or("针对性理解缺少检索片段。")?;
+    let mut blocks = Vec::new();
+    let mut chapter_map = HashMap::new();
+    for item in excerpts {
+        let cid = item["chapterId"].as_str().unwrap_or("");
+        let ordinal = item["ordinal"].as_u64().unwrap_or(0);
+        let title = item["title"].as_str().unwrap_or("");
+        let body = item["excerpt"].as_str().unwrap_or("");
+        if let Ok(row) = one(
+            db,
+            "SELECT * FROM Chapter WHERE id=? AND projectId=?",
+            &[json!(cid), json!(project_id)],
+        ) {
+            chapter_map.insert(cid.to_string(), row);
+        }
+        blocks.push(format!(
+            "### [chapterId={cid}] 第 {ordinal} 章 · {title}\n{body}"
+        ));
+    }
+    let system = "你是一名严谨的小说文本分析师，正在执行「针对性理解」。只依据提供的目标和节选原文提取与目标高度相关的原著事实（人物、设定、时间线、悬念、术语或概要），不得编造未出现的事实。每条必须标注来源 chapterId，如能引用原文片段请填写逐字 excerpt。";
+    let prompt = format!(
+        "【理解目标】\n{query_text}\n\n【检索命中的原著相关片段】\n{}\n\n请只返回 JSON：{{\"items\":[{{\"category\":\"character|story-bible|timeline|thread|glossary|summary\",\"key\":string,\"title\":string,\"content\":string,\"status\":\"confirmed|inferred|open|advanced|resolved|uncertain\",\"chapterId\":string,\"excerpt\":string}}]}}。最多 20 条，只提取与理解目标直接相关的信息，不重复无意义流水账。",
+        blocks.join("\n\n")
+    );
+    let (output, usage) = model::request_tracked(
+        db,
+        run_id,
+        profile,
+        system,
+        &prompt,
+        4096,
+        "targeted-understanding",
+    )?;
+    if one(
+        db,
+        "SELECT status FROM AnalysisRun WHERE id=?",
+        &[json!(run_id)],
+    )?["status"]
+        == "canceled"
+    {
+        return Err("任务已取消。".into());
+    }
+    let items = output["items"]
+        .as_array()
+        .ok_or("针对性理解返回格式无效。")?;
+    let fallback_chapter = excerpts
+        .first()
+        .and_then(|e| e["chapterId"].as_str())
+        .and_then(|cid| chapter_map.get(cid));
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    for item in items.iter().take(20) {
+        let Some(category) = item["category"].as_str() else {
+            continue;
+        };
+        let title = item["title"].as_str().unwrap_or("").trim();
+        let content = item["content"].as_str().unwrap_or("").trim();
+        if title.is_empty() || content.is_empty() {
+            continue;
+        }
+        let key = item["key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(title);
+        let status = item["status"].as_str().unwrap_or(if category == "thread" {
+            "open"
+        } else {
+            "confirmed"
+        });
+        let chapter = item["chapterId"]
+            .as_str()
+            .and_then(|cid| chapter_map.get(cid))
+            .or(fallback_chapter);
+        let Some(chapter) = chapter else {
+            continue;
+        };
+        let excerpt_vec = item["excerpt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+        if proposal(
+            &tx,
+            run_id,
+            chapter,
+            category,
+            key,
+            title,
+            content,
+            status,
+            &excerpt_vec,
+        )? {
             count += 1;
         }
     }

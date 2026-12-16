@@ -116,8 +116,16 @@ function Analysis() {
     id: chapter.id, index: index + 1, title: chapter.rawTitle, charCount: chapter.charCount,
   }));
   const tasks: import("@/lib/ai/tasks/registry").TaskSummary[] = [{
-    type: "chapter-extract", label: "逐章抽取", scope: "chapter" as const, unitLabel: "章",
+    type: "chapter-extract", label: "逐章抽取", scope: "chapter" as const, unitLabel: "批",
     description: "逐章理解原文，产出章节笔记、事件、人物、设定、悬念与术语提案。",
+    requirement: null,
+  },{
+    type: "range-understanding", label: "范围理解", scope: "chapter" as const, unitLabel: "批",
+    description: "仅理解选定章节范围，分批产出带来源章节的原著记忆提案，不发送范围外章节。",
+    requirement: null,
+  },{
+    type: "targeted-understanding", label: "针对性理解", scope: "project" as const, unitLabel: "项",
+    description: "按人物、事件或创作要求检索相关原著章节并按预算节选理解，不发送整本小说。",
     requirement: null,
   },{
     type: "book-synthesis", label: "全书统合", scope: "project", unitLabel: "项",
@@ -233,7 +241,7 @@ const analysisLoader = async ({ params }: { params: Record<string, string | unde
   ]);
   return { ...workspace, profiles: profiles.profiles, analysisProfileId: analysisSettings.modelProfileId,
     proposals: proposals.proposals, counts: proposals.counts,
-    run: newestRun(latest.taskRuns,["chapter-extract","book-synthesis"]), taskRuns: latest.taskRuns,
+    run: newestRun(latest.taskRuns,["chapter-extract","range-understanding","targeted-understanding","book-synthesis"]), taskRuns: latest.taskRuns,
     totalMemory: Object.values(memory.counts).reduce((sum, count) => sum + count, 0) };
 };
 function newestRun(runs:Record<string,import("@/lib/ai/runner").RunStatusView|null>,types:string[]) {

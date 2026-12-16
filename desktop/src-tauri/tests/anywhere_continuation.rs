@@ -756,3 +756,300 @@ fn middle_start_flow_draft_memory_isolation_and_branch_work_merge_rules() {
         .len();
     assert!(orig_left >= 2);
 }
+
+#[test]
+fn range_understanding_processes_only_selected_chapters_and_deduplicates() {
+    let mut f = Fixture::new();
+    let (project, ch) = import_novel(
+        &mut f,
+        "范围理解测试",
+        &[
+            ("第1章 山门初启", "林舟在青山门前见到掌门陈清。"),
+            ("第2章 古碑刻字", "陈清指着古碑告诉林舟祖师遗训。"),
+            ("第3章 远行北境", "范围外第三章剧情：北境风雪漫天。"),
+            ("第4章 冰原古殿", "范围外第四章剧情：冰原深处现古殿。"),
+        ],
+    );
+
+    let (base_url, prompts) = spawn_mock(vec![json!({
+        "chapters": [
+            {
+                "chapterId": ch[0],
+                "summary": "林舟在青山门见到掌门陈清。",
+                "excerpt": "林舟在青山门前见到掌门陈清。",
+                "characters": [{"name": "陈清", "state": "青山门掌门", "excerpt": "林舟在青山门前见到掌门陈清。"}],
+                "settings": [],
+                "threads": [],
+                "glossary": []
+            },
+            {
+                "chapterId": ch[1],
+                "summary": "陈清讲述古碑祖师遗训。",
+                "excerpt": "陈清指着古碑告诉林舟祖师遗训。",
+                "characters": [],
+                "settings": [{"name": "古碑", "detail": "刻有祖师遗训", "excerpt": "陈清指着古碑告诉林舟祖师遗训。"}],
+                "threads": [],
+                "glossary": []
+            }
+        ]
+    })]);
+
+    let profile = f
+        .request(
+            "POST",
+            "/api/model-profiles",
+            json!({
+                "name": "本地测试",
+                "provider": "openai-compatible",
+                "model": "mock-range",
+                "baseUrl": base_url,
+                "isLocal": true,
+                "isDefault": true
+            }),
+        )
+        .unwrap()["profile"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 空范围应拒绝
+    assert!(f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis/preview"),
+            json!({"taskType": "range-understanding", "profileId": profile, "chapterIds": []})
+        )
+        .is_err());
+
+    // 预览仅包含所选 2 章
+    let preview = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis/preview"),
+            json!({
+                "taskType": "range-understanding",
+                "profileId": profile,
+                "chapterIds": [ch[0], ch[1]]
+            }),
+        )
+        .unwrap()["preview"]
+        .clone();
+    assert_eq!(preview["chapterCount"], 2);
+    assert_eq!(preview["unitLabel"], "批");
+
+    // 启动范围理解
+    let run_id = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType": "range-understanding",
+                "profileId": profile,
+                "chapterIds": [ch[0], ch[1]]
+            }),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(wait_run(&mut f, &run_id)["status"], "done");
+
+    // 断言未发送范围外第 3、4 章原文
+    let sent = prompts.lock().unwrap()[0].clone();
+    assert!(sent.contains("林舟在青山门前见到掌门陈清"));
+    assert!(sent.contains("陈清指着古碑告诉林舟祖师遗训"));
+    assert!(!sent.contains("北境风雪漫天"));
+    assert!(!sent.contains("冰原深处现古殿"));
+
+    // 提案归属原著层且带来源章节
+    let proposals = f
+        .request("GET", &format!("/api/projects/{project}/proposals"), Value::Null)
+        .unwrap()["proposals"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!proposals.is_empty());
+    assert!(proposals
+        .iter()
+        .all(|p| p["layer"] == "original" && p["planId"].is_null()));
+    assert!(proposals
+        .iter()
+        .all(|p| !p["sourceChapters"].as_array().unwrap().is_empty()));
+
+    // 默认开启跳过已分析后，再次对同一范围运行会被跳过（0 请求）
+    assert!(f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType": "range-understanding",
+                "profileId": profile,
+                "chapterIds": [ch[0], ch[1]]
+            }),
+        )
+        .is_err());
+}
+
+#[test]
+fn targeted_understanding_retrieves_budgeted_chapters_and_feeds_scoped_facts() {
+    let mut f = Fixture::new();
+    let long_ch2 = format!(
+        "{}玄铁令只能由青山掌门开启，背面刻有水纹暗记。{}",
+        "山路蜿蜒。".repeat(300),
+        "林间雾气渐散。".repeat(300)
+    );
+    let (project, ch) = import_novel(
+        &mut f,
+        "针对性理解测试",
+        &[
+            ("第1章 初入山门", "林舟拜入青山门。"),
+            ("第2章 玄铁令秘闻", &long_ch2),
+            ("第3章 山下市集", "林舟在山下买米买布。"),
+            ("第4章 客栈夜雨", "雨夜客栈灯火通明。"),
+            ("第5章 京城大比", "京城武林大比拉开帷幕，群雄汇聚。"),
+        ],
+    );
+
+    let reply = json!({
+        "items": [{
+            "category": "glossary",
+            "key": "玄铁令",
+            "title": "玄铁令",
+            "content": "玄铁令只能由青山掌门开启，背面刻有水纹暗记。",
+            "status": "confirmed",
+            "chapterId": ch[1],
+            "excerpt": "玄铁令只能由青山掌门开启"
+        }]
+    });
+    let (base_url, prompts) = spawn_mock(vec![reply.clone(), reply]);
+
+    let profile = f
+        .request(
+            "POST",
+            "/api/model-profiles",
+            json!({
+                "name": "本地测试",
+                "provider": "openai-compatible",
+                "model": "mock-targeted",
+                "baseUrl": base_url,
+                "isLocal": true,
+                "isDefault": true
+            }),
+        )
+        .unwrap()["profile"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 空目标报错
+    assert!(f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis/preview"),
+            json!({"taskType": "targeted-understanding", "profileId": profile, "payload": {"query": "   "}})
+        )
+        .is_err());
+
+    // 预览应只命中第2章且受预算控制
+    let preview = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis/preview"),
+            json!({
+                "taskType": "targeted-understanding",
+                "profileId": profile,
+                "payload": {"query": "玄铁令 水纹暗记"}
+            }),
+        )
+        .unwrap()["preview"]
+        .clone();
+    assert_eq!(preview["chapterCount"], 1);
+    assert!(preview["totalChars"].as_u64().unwrap() <= 2400);
+    assert!(preview["matchedChapters"][0]
+        .as_str()
+        .unwrap()
+        .contains("玄铁令秘闻"));
+
+    // 第一次运行针对性理解
+    let run1 = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType": "targeted-understanding",
+                "profileId": profile,
+                "payload": {"query": "玄铁令 水纹暗记"}
+            }),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(wait_run(&mut f, &run1)["status"], "done");
+    let sent = prompts.lock().unwrap()[0].clone();
+    assert!(sent.contains("玄铁令只能由青山掌门开启"));
+    assert!(!sent.contains("京城武林大比"));
+
+    // 采纳后写入原著层并携带来源 ch[1]
+    let proposals = f
+        .request("GET", &format!("/api/projects/{project}/proposals"), Value::Null)
+        .unwrap()["proposals"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(proposals.len(), 1);
+    let pid = proposals[0]["id"].as_str().unwrap();
+    f.request("POST", &format!("/api/proposals/{pid}/accept"), Value::Null)
+        .unwrap();
+
+    // 相同目标再次运行不会生成重复提案
+    let run2 = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType": "targeted-understanding",
+                "profileId": profile,
+                "payload": {"query": "玄铁令 水纹暗记"}
+            }),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run2_status = wait_run(&mut f, &run2);
+    assert_eq!(run2_status["status"], "done");
+    assert_eq!(run2_status["progress"]["produced"], 0);
+
+    // 验证该记忆在任意起点创作中按来源章节自动判定事实/参考：
+    // 起点=第3章（> 第2章）-> 归为硬事实
+    let scope_after = CreationScope {
+        start_chapter_id: Some(ch[2].clone()),
+        start_chapter_number: Some(3),
+        requirement: "追查玄铁令".into(),
+        plan_id: None,
+    };
+    let ctx_after =
+        context::build_scoped(&f.db, &project, 1, "玄铁令", &scope_after).unwrap();
+    let (facts_after, _) = ctx_after
+        .text
+        .split_once("【起点之后的原著（仅供参考")
+        .unwrap_or((&ctx_after.text, ""));
+    assert!(facts_after.contains("玄铁令只能由青山掌门开启"));
+
+    // 起点=第1章（< 第2章）-> 不得进入硬事实，仅出现在参考段
+    let scope_before = CreationScope {
+        start_chapter_id: Some(ch[0].clone()),
+        start_chapter_number: Some(1),
+        requirement: "追查玄铁令".into(),
+        plan_id: None,
+    };
+    let ctx_before =
+        context::build_scoped(&f.db, &project, 1, "玄铁令", &scope_before).unwrap();
+    let (facts_before, ref_before) = ctx_before
+        .text
+        .split_once("【起点之后的原著（仅供参考")
+        .expect("should contain reference section");
+    assert!(!facts_before.contains("玄铁令只能由青山掌门开启"));
+    assert!(ref_before.contains("玄铁令只能由青山掌门开启"));
+}

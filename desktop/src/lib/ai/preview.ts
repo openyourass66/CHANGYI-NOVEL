@@ -8,6 +8,7 @@ export type RunPreview = {
   unitCount: number;
   chapterCount?: number;
   skippedCount?: number;
+  matchedChapters?: string[];
   unitLabel: string;
   totalChars: number;
   estimatedPromptChars: number;

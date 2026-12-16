@@ -20,6 +20,8 @@ export type RunPayload = {
   /** 章纲规划的目标章节数（缺省由任务决定）。 */
   outlineCount?: number;
   outlineMode?: "auto" | "manual";
+  /** 针对性理解的检索目标（人物、事件或创作要求）。 */
+  query?: string;
 };
 
 /** 一个处理单元。逐章任务的单元即章节；整项目任务的单元由任务自定义。 */
