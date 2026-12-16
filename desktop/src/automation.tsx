@@ -57,6 +57,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
   const [dismissed, setDismissed] = useState<string[]>([]);
   const [completed, setCompleted] = useState<Record<string, number>>({});
   const seen = useRef(new Set<string>());
+  const lastSnapshot = useRef("");
   const initialized = useRef(false);
   const revalidator = useRevalidator();
   const refresh = useRef(revalidator.revalidate); refresh.current = revalidator.revalidate;
@@ -71,7 +72,12 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
       try {
         const { workflows: rows } = await api<{ workflows: Workflow[] }>("/api/workflows");
         if (!active) return;
-        setWorkflows(rows); setError("");
+        const snapshot = JSON.stringify(rows);
+        if (snapshot !== lastSnapshot.current) {
+          lastSnapshot.current = snapshot;
+          setWorkflows(rows);
+        }
+        setError("");
         let sound = false; let changed = false;
         for (const row of rows) {
           const key = `${row.id}:${row.status}:${row.updatedAt ?? row.run?.finishedAt ?? ""}`;

@@ -253,11 +253,13 @@ fn view_chapter(row: &mut Value, content: bool) {
 pub fn chapters(db: &Connection, project_id: &str) -> Result<Vec<Value>> {
     let mut rows = query(
         db,
-        "SELECT * FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        "SELECT id,projectId,sourceDocumentId,volumeNumber,volumeTitle,rawTitle,normalizedIndex,startOffset,endOffset,sortOrder,splitMethod,parseConfidence,flagsJson,analysisStatus,createdAt,updatedAt,CASE WHEN endOffset>=startOffset THEN endOffset-startOffset ELSE LENGTH(content) END AS charCount FROM Chapter WHERE projectId=? ORDER BY sortOrder",
         &[json!(project_id)],
     )?;
     for row in &mut rows {
-        view_chapter(row, false);
+        row["rawTitle"] = json!(crate::chapter_titles::original_title(row));
+        row["flags"] =
+            serde_json::from_str(row["flagsJson"].as_str().unwrap_or("[]")).unwrap_or(json!([]));
     }
     Ok(rows)
 }
