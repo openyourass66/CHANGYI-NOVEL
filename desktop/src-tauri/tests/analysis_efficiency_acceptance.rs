@@ -331,17 +331,29 @@ fn handle_connection(
     let setting_row = json!({"name": "旧宅", "detail": setting, "excerpt": "山谷里的风穿过旧宅。"});
     let thread_row = json!({"title": "渡口封锁", "detail": thread, "state": "open", "excerpt": "旧友在渡口等候。"});
     let glossary_row = json!({"term": "归乡", "definition": glossary, "excerpt": "他回到故乡。"});
+    let batch_characters = json!([
+        {
+            "name": "主角", "state": state,
+            "knowledge": [{"infoItem": info, "relation": "known"}]
+        },
+        {
+            "name": "旧友", "state": "在渡口等候主角，态度谨慎。",
+            "knowledge": [{"infoItem": "知道渡口封锁的内情", "relation": "misbelieved"}]
+        }
+    ]);
+    let batch_setting_row = json!({"name": "旧宅", "detail": setting});
+    let batch_thread_row = json!({"title": "渡口封锁", "detail": thread, "state": "open"});
+    let batch_glossary_row = json!({"term": "归乡", "definition": glossary});
 
     let answer = if is_batch {
-        let items: Vec<Value> = (1..=chapters)
-            .map(|index| {
+        let items: Vec<Value> = (0..chapters)
+            .map(|_| {
                 json!({
-                    "index": index,
-                    "chapterNote": {"summary": summary, "excerpt": "他回到故乡。"},
-                    "characters": characters,
-                    "settings": [setting_row],
-                    "threads": [thread_row],
-                    "glossary": [glossary_row]
+                    "summary": summary, "excerpt": "他回到故乡。",
+                    "characters": batch_characters,
+                    "settings": [batch_setting_row],
+                    "threads": [batch_thread_row],
+                    "glossary": [batch_glossary_row]
                 })
             })
             .collect();
@@ -659,7 +671,7 @@ fn acceptance_analysis_efficiency_and_quota_savings() {
     assert_eq!(new_inc_sum.requests, 1);
     assert!(new_inc_sum.chapters == 3);
     assert_eq!(old_stats[0].max_tokens, 4096);
-    assert_eq!(new_stats[0].max_tokens, 7680);
+    assert_eq!(new_stats[0].max_tokens, 6300);
     assert!(new_sum.prompt_chars < old_sum.prompt_chars);
     assert!(new_sum.total_tokens < old_sum.total_tokens);
     assert!(new_elapsed < old_elapsed);

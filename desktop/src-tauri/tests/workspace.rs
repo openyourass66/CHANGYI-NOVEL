@@ -122,7 +122,7 @@ fn interrupted_run_resumes_and_canceled_request_does_not_write_proposals() {
             let output = if attempt == 0 {
                 json!({"chapterNote":{"summary":"主角归乡。","excerpt":"回到故乡"}})
             } else {
-                json!({"chapters":[{"index":1,"chapterNote":{"summary":"主角归乡。","excerpt":"回到故乡"},"characters":[],"settings":[],"threads":[],"glossary":[]}]})
+                json!({"chapters":[{"summary":"主角归乡。","excerpt":"回到故乡","characters":[],"settings":[],"threads":[],"glossary":[]}]})
             };
             let payload =
                 json!({"choices":[{"message":{"content":output.to_string()}}]}).to_string();
@@ -398,7 +398,7 @@ fn chapter_analysis_calls_local_model_and_creates_reviewable_proposal() {
             let answer = if attempt == 0 {
                 json!({"chapters":[]})
             } else {
-                json!({"chapters":[{"index":1,"chapterNote":{"summary":"主角回到故乡。","excerpt":"回到故乡"},"characters":[],"settings":[],"threads":[],"glossary":[]}]})
+                json!({"chapters":[{"summary":"主角回到故乡。","excerpt":"回到故乡","characters":[],"settings":[],"threads":[],"glossary":[]}]})
             };
             let payload=json!({"choices":[{"message":{"content":answer.to_string()}}],"usage":{"prompt_tokens":20,"completion_tokens":30,"total_tokens":50}}).to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
@@ -1630,7 +1630,7 @@ fn automation_draft(title: &str) -> Value {
 #[test]
 fn automatic_understanding_accepts_memory_then_synthesizes_with_one_overall_notice() {
     let (address, server) = automation_mock(vec![
-        json!({"chapters":[{"index":1,"chapterNote":{"summary":"主角回到故乡。","excerpt":"回到故乡"},"characters":[],"settings":[],"threads":[],"glossary":[]}]}),
+        json!({"chapters":[{"summary":"主角回到故乡。","excerpt":"回到故乡","characters":[],"settings":[],"threads":[],"glossary":[]}]}),
         json!({"overview":"主角已归乡。","endingState":"抵达故乡。","unresolved":[],"constraints":[],"choices":[],"ambiguities":[]}),
     ]);
     let mut f = Fixture::new();
@@ -1902,7 +1902,7 @@ fn automatic_workflow_requires_cloud_authorization_and_protects_model_changes_on
 #[test]
 fn automatic_acceptance_protects_author_edits_and_does_not_accept_older_proposals() {
     let (address, server) = automation_mock(vec![
-        json!({"chapters":[{"index":1,"chapterNote":{"summary":"模型笔记。","excerpt":"回到故乡"},"characters":[],"settings":[],"threads":[],"glossary":[]}]}),
+        json!({"chapters":[{"summary":"模型笔记。","excerpt":"回到故乡","characters":[],"settings":[],"threads":[],"glossary":[]}]}),
     ]);
     let mut f = Fixture::new();
     let p = f.create();
@@ -2561,16 +2561,14 @@ fn analysis_batches_skips_and_deduplicates_memory() {
                 panic!("unexpected batch prompt: {request}");
             };
             batches.push(count);
-            let items = (1..=count)
-                .map(|index| {
+            let items = (0..count)
+                .map(|_| {
                     json!({
-                        "index": index,
-                        "chapterNote": {"summary":"主角回到故乡。","excerpt":"回到故乡"},
+                        "summary":"主角回到故乡。","excerpt":"回到故乡",
                         "characters": [{
                             "name":"主角",
                             "state":"归乡",
-                            "excerpt":"回到故乡",
-                            "knowledge": [{"infoItem":"故乡在北","relation":"known","excerpt":"回到故乡"}]
+                            "knowledge": [{"infoItem":"故乡在北","relation":"known"}]
                         }],
                         "settings": [],
                         "threads": [],

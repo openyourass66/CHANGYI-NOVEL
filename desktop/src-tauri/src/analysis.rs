@@ -1062,18 +1062,18 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
 }
 
 fn chapter_batch_prompt(chapters: &[Value]) -> (String, String, u32) {
-    let system = "你是一名严谨的小说文本分析师。唯一依据是章节原文。原文即正典，不得编造。每项结论必须附有逐字出现的 excerpt。人物认知区分 known（已知）、misbelieved（误信）、unknown（未知）。只记录对后续续写有用的新增信息，没有值得长期记忆的变化可以返回空数组。同一人物、设定、线索、术语使用固定名称作为 key。只输出 JSON。".to_string();
+    let system = "你是一名严谨的小说文本分析师。唯一依据是章节原文。原文即正典，不得编造。只记录对后续续写有用的关键变化，宁缺毋滥；没有值得长期记忆的变化就留空数组。同一人物、设定、线索、术语使用固定名称作为 key。人物认知区分 known（已知）、misbelieved（误信）、unknown（未知）。只输出一个 JSON 对象，不要输出解释。".to_string();
     let mut prompt = format!("请分析以下 {} 章的原文。\n", chapters.len());
     for (index, chapter) in chapters.iter().enumerate() {
         prompt.push_str(&format!(
-            "\n章节序号 {}：{}\n原文：\n———\n{}\n———\n",
+            "\n章节 {}：{}\n原文：\n———\n{}\n———\n",
             index + 1,
             chapter["rawTitle"].as_str().unwrap_or(""),
             chapter["content"].as_str().unwrap_or("")
         ));
     }
-    prompt.push_str("\n请只输出 JSON：{\"chapters\":[{\"index\":number,\"chapterNote\":{\"summary\":string,\"excerpt\":string},\"characters\":[{\"name\":string,\"state\":string,\"knowledge\":[{\"infoItem\":string,\"relation\":\"known\"|\"misbelieved\"|\"unknown\",\"excerpt\":string}],\"excerpt\":string}],\"settings\":[{\"name\":string,\"detail\":string,\"excerpt\":string}],\"threads\":[{\"title\":string,\"detail\":string,\"state\":\"open\"|\"advanced\"|\"resolved\"|\"uncertain\",\"excerpt\":string}],\"glossary\":[{\"term\":string,\"definition\":string,\"excerpt\":string}]}]}\n要求：chapters 必须覆盖上面全部章节，index 与章节序号一致；chapterNote.summary 概括本章关键进展（不超过 1500 字）；characters 最多 12 个，settings、threads、glossary 各最多 12 条；每条结论只写本章新增或发生变化的有效信息，简洁具体，不写流水账和无关描写；所有 excerpt 必须从对应章节原文逐字复制。");
-    let max_tokens = (2048 * chapters.len() as u32 + 1536).min(8192).max(2048);
+    prompt.push_str("\n请严格按以下结构输出 JSON，不要输出其他文字：\n{\"chapters\":[{\"summary\":string,\"excerpt\":string,\"characters\":[{\"name\":string,\"state\":string,\"knowledge\":[{\"infoItem\":string,\"relation\":\"known\"|\"misbelieved\"|\"unknown\"}]}],\"settings\":[{\"name\":string,\"detail\":string}],\"threads\":[{\"title\":string,\"detail\":string,\"state\":\"open\"|\"advanced\"|\"resolved\"|\"uncertain\"}],\"glossary\":[{\"term\":string,\"definition\":string}]}]}\n要求：\n1. chapters 数组必须与上面章节顺序一一对应、长度相等；不要输出 index 或其他字段。\n2. summary 概括本章对后续续写有用的关键进展，不超过 400 字；excerpt 必须从本章原文逐字连续复制（不得改写、省略或调整标点、换行），不超过 150 字，用作本章笔记出处；可以直接摘取 10–30 字的原句。\n3. characters 最多 4 个（state 不超过 120 字，knowledge 最多 3 条，infoItem 不超过 60 字）；settings、threads 各最多 2 条，每项 detail 不超过 100 字；glossary 最多 1 条，definition 不超过 80 字；没有就留空数组。\n4. 每条内容简洁具体，不超过 120 字；只写本章新增或发生变化的有效信息，不写流水账和无关描写；普通过场人物、临时物品、一次性招式不要记录。\n5. 除每章的 summary 和 excerpt 外，其他条目不要再附带 excerpt。");
+    let max_tokens = (1800 * chapters.len() as u32 + 900).min(8192).max(2304);
     (system, prompt, max_tokens)
 }
 
@@ -1289,21 +1289,11 @@ fn apply_chapter_batch(
         return Err("模型返回的章节数量与输入不一致。".into());
     }
     let mut ordered = Vec::with_capacity(chapters.len());
-    for (position, chapter) in chapters.iter().enumerate() {
-        let expected = (position + 1) as u64;
-        let item = items
-            .iter()
-            .find(|item| item["index"].as_u64() == Some(expected))
-            .ok_or("模型返回的章节序号不完整。")?;
-        let note = &item["chapterNote"];
-        note["summary"]
+    for (chapter, item) in chapters.iter().zip(items.iter()) {
+        item["summary"]
             .as_str()
             .filter(|value| !value.trim().is_empty())
             .ok_or("模型未生成章节笔记。")?;
-        note["excerpt"]
-            .as_str()
-            .filter(|excerpt| chapter["content"].as_str().unwrap_or("").contains(excerpt))
-            .ok_or("章节笔记缺少有效原文出处。")?;
         ordered.push((chapter, item));
     }
     let tx = db.transaction().map_err(|e| e.to_string())?;
@@ -1315,8 +1305,18 @@ fn apply_chapter_batch(
         _ => "未知",
     };
     for (chapter, item) in ordered {
-        let note = &item["chapterNote"];
-        let note_excerpt = note["excerpt"].as_str().unwrap_or("");
+        let excerpts = item["excerpt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|excerpt| {
+                !excerpt.is_empty()
+                    && chapter["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains(excerpt)
+            })
+            .map(|excerpt| vec![excerpt.to_string()])
+            .unwrap_or_default();
         if proposal(
             &tx,
             run_id,
@@ -1324,13 +1324,13 @@ fn apply_chapter_batch(
             "chapter-note",
             &format!("ch:{}", chapter["id"].as_str().unwrap_or("")),
             &format!("笔记：{}", chapter["rawTitle"].as_str().unwrap_or("")),
-            note["summary"].as_str().unwrap_or(""),
+            item["summary"].as_str().unwrap_or(""),
             "confirmed",
-            &[note_excerpt.to_string()],
+            &excerpts,
         )? {
             count += 1;
         }
-        for item in item["characters"].as_array().into_iter().flatten().take(12) {
+        for item in item["characters"].as_array().into_iter().flatten().take(8) {
             let Some(name) = item["name"]
                 .as_str()
                 .filter(|value| !value.trim().is_empty())
@@ -1358,15 +1358,6 @@ fn apply_chapter_batch(
             if content.trim().is_empty() {
                 continue;
             }
-            let mut excerpts = item["excerpt"]
-                .as_str()
-                .map(|excerpt| vec![excerpt.to_string()])
-                .unwrap_or_default();
-            excerpts.extend(
-                knowledge
-                    .iter()
-                    .filter_map(|row| row["excerpt"].as_str().map(str::to_string)),
-            );
             if proposal(
                 &tx,
                 run_id,
@@ -1376,12 +1367,12 @@ fn apply_chapter_batch(
                 name,
                 &content,
                 "confirmed",
-                &excerpts,
+                &[],
             )? {
                 count += 1;
             }
         }
-        for item in item["settings"].as_array().into_iter().flatten().take(12) {
+        for item in item["settings"].as_array().into_iter().flatten().take(4) {
             if let (Some(name), Some(detail)) = (item["name"].as_str(), item["detail"].as_str()) {
                 if proposal(
                     &tx,
@@ -1392,16 +1383,13 @@ fn apply_chapter_batch(
                     name,
                     detail,
                     "confirmed",
-                    &item["excerpt"]
-                        .as_str()
-                        .map(|excerpt| vec![excerpt.to_string()])
-                        .unwrap_or_default(),
+                    &[],
                 )? {
                     count += 1;
                 }
             }
         }
-        for item in item["threads"].as_array().into_iter().flatten().take(12) {
+        for item in item["threads"].as_array().into_iter().flatten().take(4) {
             if let (Some(title), Some(detail)) = (item["title"].as_str(), item["detail"].as_str()) {
                 let status = match item["state"].as_str() {
                     Some("advanced") => "advanced",
@@ -1418,16 +1406,13 @@ fn apply_chapter_batch(
                     title,
                     detail,
                     status,
-                    &item["excerpt"]
-                        .as_str()
-                        .map(|excerpt| vec![excerpt.to_string()])
-                        .unwrap_or_default(),
+                    &[],
                 )? {
                     count += 1;
                 }
             }
         }
-        for item in item["glossary"].as_array().into_iter().flatten().take(12) {
+        for item in item["glossary"].as_array().into_iter().flatten().take(2) {
             if let (Some(term), Some(definition)) =
                 (item["term"].as_str(), item["definition"].as_str())
             {
@@ -1440,10 +1425,7 @@ fn apply_chapter_batch(
                     term,
                     definition,
                     "confirmed",
-                    &item["excerpt"]
-                        .as_str()
-                        .map(|excerpt| vec![excerpt.to_string()])
-                        .unwrap_or_default(),
+                    &[],
                 )? {
                     count += 1;
                 }

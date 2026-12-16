@@ -113,22 +113,13 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
         "chapter-extract-v2" => {
             let chapters = rows(value, "chapters", 1, 8, true)?;
             for item in chapters {
-                if !item["index"]
-                    .as_u64()
-                    .is_some_and(|index| (1..=8).contains(&index))
-                {
-                    return Err("index 取值无效".into());
-                }
-                let note = &item["chapterNote"];
-                text(note, "summary", 1, 1500, true)?;
-                text(note, "excerpt", 1, 300, true)?;
-                for row in rows(item, "characters", 0, 12, false)? {
-                    text(row, "name", 1, 80, true)?;
-                    text(row, "state", 0, 400, false)?;
-                    text(row, "excerpt", 1, 300, true)?;
-                    for knowledge in rows(row, "knowledge", 0, 8, false)? {
-                        text(knowledge, "infoItem", 1, 200, true)?;
-                        text(knowledge, "excerpt", 1, 300, true)?;
+                text(item, "summary", 1, 600, true)?;
+                text(item, "excerpt", 1, 250, true)?;
+                for row in rows(item, "characters", 0, 8, false)? {
+                    text(row, "name", 1, 60, true)?;
+                    text(row, "state", 0, 250, false)?;
+                    for knowledge in rows(row, "knowledge", 0, 5, false)? {
+                        text(knowledge, "infoItem", 1, 120, true)?;
                         choice(
                             knowledge,
                             "relation",
@@ -138,14 +129,13 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
                     }
                 }
                 for (field, name, detail, name_max, detail_max, max) in [
-                    ("settings", "name", "detail", 100, 600, 12),
-                    ("threads", "title", "detail", 100, 600, 12),
-                    ("glossary", "term", "definition", 80, 400, 12),
+                    ("settings", "name", "detail", 60, 200, 4),
+                    ("threads", "title", "detail", 60, 200, 4),
+                    ("glossary", "term", "definition", 60, 150, 2),
                 ] {
                     for row in rows(item, field, 0, max, false)? {
                         text(row, name, 1, name_max, true)?;
                         text(row, detail, 1, detail_max, true)?;
-                        text(row, "excerpt", 1, 300, true)?;
                         if field == "threads" {
                             choice(
                                 row,

@@ -217,6 +217,14 @@ fn request_inner(
             .into());
         }
         let content = content.unwrap();
+        let finish_reason = if profile.provider == "anthropic" {
+            data["stop_reason"].as_str().unwrap_or("")
+        } else {
+            data["choices"][0]["finish_reason"].as_str().unwrap_or("")
+        };
+        if matches!(finish_reason, "length" | "max_tokens") {
+            return Err("模型输出达到长度上限，任务被截断。请减小每批章节数或缩小任务范围。".into());
+        }
         match extract_json(content).and_then(|parsed| {
             crate::model_schema::validate(task, &parsed)?;
             Ok(parsed)
