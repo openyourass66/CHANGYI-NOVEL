@@ -113,10 +113,14 @@ export function AnalysisPanel({
     if (analysisProfileId && profiles.some((p) => p.id === analysisProfileId)) return analysisProfileId;
     return profiles.find((p) => p.isDefault)?.id ?? profiles[0]?.id ?? "";
   });
-  const [taskType, setTaskType] = useState(
-    () => initialStage ?? tasks[0]?.type ?? "chapter-extract",
+  const [taskType, setTaskType] = useState(() => {
+    if (initialStage === "range-understanding") return "chapter-extract";
+    if (initialStage && tasks.some((t) => t.type === initialStage)) return initialStage;
+    return tasks[0]?.type ?? "chapter-extract";
+  });
+  const [mode, setMode] = useState<"all" | "range">(() =>
+    initialStage === "range-understanding" ? "range" : "all",
   );
-  const [mode, setMode] = useState<"all" | "range">("all");
   const [rangeStartInput, setRangeStartInput] = useState("1");
   const [rangeEndInput, setRangeEndInput] = useState(() => String(chapters.length || 1));
   const [targetQuery, setTargetQuery] = useState("");
@@ -131,9 +135,9 @@ export function AnalysisPanel({
   const [acting, setActing] = useState<string | null>(null);
 
   const activeTask = tasks.find((t) => t.type === taskType) ?? tasks[0];
-  const isRangeTask = taskType === "range-understanding";
   const isTargetedTask = taskType === "targeted-understanding";
   const isChapterScope = activeTask?.scope === "chapter";
+  const isRangeMode = isChapterScope && mode === "range";
 
   const refreshProposals = useCallback(async () => {
     try {
@@ -172,9 +176,24 @@ export function AnalysisPanel({
 
   const busy = runBusy || actionBusy;
 
+  /** 判断运行记录是否属于当前卡片（章节理解同时归属全书抽取与范围理解）。 */
+  function matchesStage(runTaskType: string, stageKey: string): boolean {
+    if (stageKey === "chapter-extract") {
+      return runTaskType === "chapter-extract" || runTaskType === "range-understanding";
+    }
+    return runTaskType === stageKey;
+  }
+
   /** 某一步骤要展示的运行：进行中的那次优先，否则用该步骤的服务端最近一次。 */
   function runForStage(key: string): RunStatusView | null {
-    if (hookRun && hookRun.taskType === key) return hookRun;
+    if (hookRun && matchesStage(hookRun.taskType, key)) return hookRun;
+    if (key === "chapter-extract") {
+      const candidates = [taskRuns["chapter-extract"], taskRuns["range-understanding"]].filter(
+        (r): r is RunStatusView => Boolean(r),
+      );
+      if (candidates.length === 0) return null;
+      return candidates.sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null;
+    }
     return taskRuns[key] ?? null;
   }
 
@@ -188,14 +207,20 @@ export function AnalysisPanel({
   const stages: Stage[] = tasks.map((t) => {
     const stageRun = runForStage(t.type);
     const met = requirementMet(t.requirement, requirementState);
+    const fallbackMeta =
+      t.requirement === "memory"
+        ? `已有 ${totalMemory} 条记忆`
+        : t.type === "chapter-extract"
+          ? "支持全书或指定区间"
+          : t.type === "targeted-understanding"
+            ? "按人物、事件或创作要求检索"
+            : null;
     return {
       key: t.type,
       label: t.label,
       description: t.description,
       status: stageStatusOf(stageRun),
-      meta:
-        stageMetaOf(stageRun) ??
-        (t.requirement === "memory" ? `已有 ${totalMemory} 条记忆` : null),
+      meta: stageMetaOf(stageRun) ?? fallbackMeta,
       hint: met || !t.requirement ? null : REQUIREMENT_HINT[t.requirement],
     };
   });
@@ -204,7 +229,7 @@ export function AnalysisPanel({
   const displayRun = runForStage(taskType);
   // 只有被 hook 跟踪的那次运行才可取消/继续（服务端渲染的历史运行是只读的）。
   const runActions =
-    hookRun && hookRun.taskType === taskType
+    hookRun && matchesStage(hookRun.taskType, taskType)
       ? { busy, onCancel: () => void cancel(), onResume: () => void resume() }
       : null;
 
@@ -257,11 +282,9 @@ export function AnalysisPanel({
     [selectedChapters],
   );
 
-  /** 逐章任务才带章节范围；范围理解必须显式传入选中区间。 */
+  /** 章节理解在指定范围模式下传入选中区间，全书模式不传区间。 */
   function scopeIds(): string[] | undefined {
-    if (!isChapterScope) return undefined;
-    if (isRangeTask) return selectedChapters.map((c) => c.id);
-    if (mode === "all") return undefined;
+    if (!isRangeMode) return undefined;
     return selectedChapters.map((c) => c.id);
   }
 
@@ -304,8 +327,12 @@ export function AnalysisPanel({
       return;
     }
     const ids = scopeIds();
-    if ((isRangeTask || (isChapterScope && mode === "range")) && (rangeError || !ids || ids.length === 0)) {
-      notify.error(rangeError ?? "请选择有效的起止章节范围。");
+    if (isRangeMode) {
+      if (rangeError || !ids || ids.length === 0) {
+        notify.error(rangeError ?? "请选择有效的起止章节范围。");
+        return;
+      }
+      await startRun({ taskType: "range-understanding", profileId, chapterIds: ids });
       return;
     }
     await startRun({ taskType, profileId, chapterIds: ids });
@@ -363,11 +390,11 @@ export function AnalysisPanel({
       <header className="space-y-1.5">
         <h1 className="text-2xl font-semibold tracking-tight">{projectName}</h1>
         <p className="text-sm text-muted-foreground">
-          按步骤理解原文：先逐章抽取积累记忆，再统合全书。提案经你审阅后才写入记忆。
+          按需选择理解方式：可按全书或指定区间抽取，也可针对特定人物/事件检索；已有记忆后可按需统合全书。提案经你审阅后才写入记忆。
         </p>
       </header>
 
-      {/* 步骤轨 + 当前步骤配置 */}
+      {/* 模式切换 + 当前配置 */}
       <Card>
         <CardContent className="space-y-4 py-5">
           <StageRail
@@ -375,6 +402,7 @@ export function AnalysisPanel({
             activeKey={taskType}
             onSelect={setTaskType}
             disabled={runActive}
+            numbered={false}
           />
 
           <Separator />
@@ -405,7 +433,7 @@ export function AnalysisPanel({
             </div>
           </div>
 
-          {isChapterScope && !isRangeTask && (
+          {isChapterScope && (
             <div className="space-y-1.5">
               <Label>分析范围</Label>
               <div className="flex gap-2">
@@ -428,19 +456,13 @@ export function AnalysisPanel({
               </div>
               <p className="text-xs text-muted-foreground">
                 {mode === "all"
-                  ? `共 ${chapters.length} 章，约 ${chapters.reduce((s, c) => s + c.charCount, 0)} 字`
-                  : `已选 ${selectedChapters.length} 章，约 ${selectedChars} 字`}
+                  ? `共 ${chapters.length} 章，约 ${chapters.reduce((s, c) => s + c.charCount, 0).toLocaleString()} 字`
+                  : `已选 ${selectedChapters.length} 章，约 ${selectedChars.toLocaleString()} 字（仅发送所选区间，不发送范围外内容）`}
               </p>
             </div>
           )}
 
-          {isRangeTask && (
-            <p className="text-xs text-muted-foreground">
-              范围理解：已选 {selectedChapters.length} 章，约 {selectedChars} 字（仅发送所选章节，不发送范围外内容）。
-            </p>
-          )}
-
-          {isChapterScope && (isRangeTask || mode === "range") && (
+          {isRangeMode && (
             <div className="space-y-3 rounded-lg border bg-muted/20 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-sm font-medium">
@@ -632,7 +654,7 @@ export function AnalysisPanel({
               ) : (
                 <Play className="size-4" />
               )}
-              开始{activeTask?.label ?? "分析"}
+              开始{isRangeMode ? "范围理解" : (activeTask?.label ?? "分析")}
             </Button>
           </div>
         </CardContent>
@@ -640,13 +662,13 @@ export function AnalysisPanel({
 
       {/* 运行状态（常驻，即使没跑过也显示状态说明） */}
       <RunStatusPanel
-        taskLabel={activeTask?.label ?? "分析"}
+        taskLabel={displayRun?.taskLabel ?? activeTask?.label ?? "分析"}
         run={displayRun}
         producedLabel="条提案"
         idleHint={
           blocked
-            ? `这个步骤还没有运行过。${blocked}。`
-            : "这个步骤还没有运行过，配置好后点上面的「开始」。"
+            ? `当前方式还没有运行记录。${blocked}。`
+            : "当前方式还没有运行记录，配置好后点击上方开始按钮。"
         }
         actions={runActions}
       />

@@ -56,11 +56,14 @@ export function StageRail({
   activeKey,
   onSelect,
   disabled = false,
+  numbered = true,
 }: {
   stages: Stage[];
   activeKey: string;
   onSelect: (key: string) => void;
   disabled?: boolean;
+  /** 是否展示 1/2/3 顺序编号。并列可选的模式切换可关闭编号。 */
+  numbered?: boolean;
 }) {
   return (
     <ol role="list" className="flex flex-wrap gap-2">
@@ -72,7 +75,7 @@ export function StageRail({
               type="button"
               onClick={() => onSelect(stage.key)}
               disabled={disabled}
-              aria-current={active ? "step" : undefined}
+              aria-current={active ? (numbered ? "step" : "true") : undefined}
               className={cn(
                 "flex min-h-11 w-full items-start gap-2.5 rounded-lg border p-3 text-left transition-colors duration-150",
                 "focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
@@ -81,16 +84,18 @@ export function StageRail({
                 disabled && "pointer-events-none",
               )}
             >
-              <span
-                className={cn(
-                  "mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border text-xs font-medium tabular-nums",
-                  active ? "border-ring text-foreground" : "border-border text-muted-foreground",
-                  stage.status === "running" && "border-primary bg-primary text-primary-foreground motion-safe:animate-pulse",
-                )}
-                aria-hidden
-              >
-                {i + 1}
-              </span>
+              {numbered && (
+                <span
+                  className={cn(
+                    "mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border text-xs font-medium tabular-nums",
+                    active ? "border-ring text-foreground" : "border-border text-muted-foreground",
+                    stage.status === "running" && "border-primary bg-primary text-primary-foreground motion-safe:animate-pulse",
+                  )}
+                  aria-hidden
+                >
+                  {i + 1}
+                </span>
+              )}
 
               <span className="min-w-0 flex-1 space-y-1">
                 <span className="flex flex-wrap items-center gap-x-2 gap-y-1">

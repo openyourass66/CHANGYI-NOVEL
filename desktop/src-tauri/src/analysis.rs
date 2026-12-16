@@ -117,7 +117,7 @@ fn latest(db: &Connection, project_id: &str) -> Result<Value> {
         &[json!(project_id)],
     )?;
     let recent=query(db,
-        "SELECT id,taskType FROM AnalysisRun WHERE projectId=? AND taskType IN ('chapter-extract','book-synthesis','direction','outline','draft','continuity-check','draft-memory') ORDER BY createdAt DESC",
+        "SELECT id,taskType FROM AnalysisRun WHERE projectId=? AND taskType IN ('chapter-extract','range-understanding','targeted-understanding','book-synthesis','direction','outline','draft','continuity-check','draft-memory') ORDER BY createdAt DESC",
         &[json!(project_id)])?;
     let mut task_runs = serde_json::Map::new();
     let mut newest = None;
@@ -976,6 +976,8 @@ pub(crate) fn status(db: &Connection, run_id: &str) -> Result<Value> {
         } else {
             "章"
         }
+    } else if run["taskType"] == "range-understanding" {
+        "批"
     } else if run["taskType"] == "draft" {
         "章"
     } else {
