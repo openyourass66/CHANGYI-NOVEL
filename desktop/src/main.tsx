@@ -31,7 +31,7 @@ if (isTauri()) document.documentElement.dataset.nativeDesktop = "true";
 let startupChecked = false;
 
 type Workspace = {
-  project: { id: string; name: string; genre: string | null };
+  project: { id: string; name: string; genre: string | null; fork?: import("@/components/projects/project-fork").ForkOrigin };
   source: { fileName: string; format: string; byteSize: number; encoding: string | null; importedAt: string } | null;
   chapters: ChapterSummary[];
 };
@@ -172,7 +172,7 @@ function Continuation() {
       description:"从定稿的续写草稿中提取本分支记忆变化；无冲突条目按设置自动写入创作记忆。",requirement:"drafts"},
   ];
   return <><ContinuationPanel key={data.project.id} projectId={data.project.id} projectName={data.project.name}
-    chapters={data.chapters} initialCreation={data.creation}
+    origin={data.project.fork} chapters={data.chapters} initialCreation={data.creation}
     profiles={data.profiles} tasks={tasks} initialPlans={data.plans} initialRun={data.run}
     taskRuns={data.taskRuns} hasMemory={data.hasMemory} initialStage={data.run?.taskType ?? null}
     onAutoContinue={automatic.request} automationActive={active}

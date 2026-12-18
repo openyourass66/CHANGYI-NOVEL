@@ -115,7 +115,11 @@ pub fn dispatch(db: &mut Connection, root: &Path, req: &ApiRequest) -> Result<Va
             Ok(json!({"project": project(db, project_id)?}))
         }
         ("GET", ["api", "projects", project_id, "workspace"]) => {
-            let p = project(db, project_id)?;
+            let mut p = project(db, project_id)?;
+            if let Some(id) = p["fork"]["sourceProjectId"].as_str() {
+                let exists = !query(db, "SELECT id FROM NovelProject WHERE id=?", &[json!(id)])?.is_empty();
+                p["fork"]["sourceExists"] = json!(exists);
+            }
             let source = query(
                 db,
                 "SELECT * FROM SourceDocument WHERE projectId=? ORDER BY importedAt DESC LIMIT 1",

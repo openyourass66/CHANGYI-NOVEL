@@ -47,6 +47,33 @@ async function createProject(page: import("@playwright/test").Page, name: string
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
 }
 
+test("从全书章号创建独立分支并查看原项目", async ({ page }) => {
+  await createProject(page, "北行原著");
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "北行.txt", mimeType: "text/plain",
+    buffer: Buffer.from("第一章 渡口\n林舟走到渡口。\n第二章 风雪\n大雪封山。\n第三章 归途\n林舟回家。"),
+  });
+  await page.getByRole("button", { name: "导入并解析" }).click();
+  await page.getByRole("button", { name: "知道了", exact: true }).click();
+  await page.getByRole("link", { name: "续写创作", exact: true }).click();
+  await page.getByRole("button", { name: "创建分支项目" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("全书章号").fill("3");
+  await expect(dialog).toContainText("已是末章");
+  await dialog.getByLabel("全书章号").fill(" ２ ");
+  await expect(dialog).toContainText("风雪");
+  await expect(dialog).not.toContainText("归途");
+  await dialog.getByLabel("新项目名称").fill("北行支线");
+  await dialog.getByLabel("创作要求（可选）").fill("继续向北");
+  await dialog.getByRole("button", { name: "创建并进入项目" }).click();
+  await expect(page.getByRole("heading", { name: "北行支线" })).toBeVisible();
+  await expect(page.getByText(/来自《北行原著》第 2 章/)).toBeVisible();
+  await expect(page.getByLabel("创作要求（可选）")).toHaveValue("继续向北");
+  await expect(page.getByRole("button", { name: "创建分支项目" })).toHaveCount(0);
+  await page.getByRole("link", { name: "查看原项目" }).click();
+  await expect(page.getByRole("heading", { name: "北行原著" })).toBeVisible();
+});
+
 test("project, document Worker, native database, chapter correction, and navigation", async ({ page }) => {
   await createProject(page, "迁移验收小说");
   await page.locator('input[type="file"]').setInputFiles({ name: "小说.txt", mimeType: "text/plain", buffer: Buffer.from("第一章 开始\n甲😀乙丙\n\n第二章 回来\n他回到了故乡。") });

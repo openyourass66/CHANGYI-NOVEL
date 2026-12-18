@@ -69,6 +69,7 @@ import type { TaskSummary } from "@/lib/ai/tasks/registry";
 import { toneClass } from "@/lib/domain";
 import { REQUIREMENT_HINT, requirementMet } from "@/lib/ai/requirements";
 import { stageMetaOf, stageStatusOf } from "@/lib/ai/progress-view";
+import { ProjectFork, type ForkOrigin } from "./project-fork";
 import { ProjectNav } from "@/components/projects/project-nav";
 import { CloudAuthorizeDialog } from "@/components/projects/cloud-authorize-dialog";
 import { ContinuationResults } from "@/components/projects/continuation-results";
@@ -403,9 +404,44 @@ const CreationSettingsCard = memo(function CreationSettingsCard({
   );
 });
 
+function EndingSettings({ projectId, initial, disabled }: { projectId: string; initial: string; disabled: boolean }) {
+  const [saved, setSaved] = useState(initial);
+  const [value, setValue] = useState(initial);
+  const [saving, setSaving] = useState(false);
+  async function save() {
+    setSaving(true);
+    try {
+      const response = await fetch(`/api/projects/${projectId}/creation`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requirement: value, startChapterId: null, branchMode: "free" }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.creation) throw new Error(result.error || "保存失败");
+      setSaved(result.creation.requirement);
+      setValue(result.creation.requirement);
+      notify.success("已保存创作要求，之后新建的方向将使用这些要求。");
+    } catch (e) {
+      notify.error(e instanceof Error ? e.message : "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+  return <Card aria-label="创作起点与要求配置">
+    <CardContent className="space-y-3 py-4">
+      <Label htmlFor="ending-requirement">创作要求（可选）</Label>
+      <Textarea id="ending-requirement" value={value} disabled={saving || disabled} onChange={e => setValue(e.target.value)} />
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-sm text-muted-foreground">要求只用于之后新建的方向，已有方向和草稿保持原有要求。</p>
+        <Button disabled={saving || disabled || value === saved} onClick={() => void save()}>保存配置</Button>
+      </div>
+    </CardContent>
+  </Card>;
+}
+
 export function ContinuationPanel({
   projectId,
   projectName,
+  origin,
   chapters = [],
   initialCreation = null,
   profiles,
@@ -422,6 +458,7 @@ export function ContinuationPanel({
 }: {
   projectId: string;
   projectName: string;
+  origin?: ForkOrigin;
   chapters?: ChapterSummary[];
   initialCreation?: CreationSettingsView | null;
   profiles: ProfileView[];
@@ -867,14 +904,19 @@ export function ContinuationPanel({
     <div className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 lg:px-6">
       <ProjectNav projectId={projectId} />
       <header className="space-y-1.5">
-        <h1 className="text-2xl font-semibold tracking-tight">{projectName}</h1>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-2xl font-semibold tracking-tight">{projectName}</h1>
+          <ProjectFork projectId={projectId} chapters={chapters} origin={origin} disabled={runActive || automationActive} />
+        </div>
         <p className="text-sm text-muted-foreground">
           {onAutoContinue ? "配置模型和章数后，选定方向即可自动完成章纲、正文、检查与记忆提取。已有章纲和正文会保留。" : "确定续写方向 → 排章纲 → 写草稿 → 核对并提取记忆变化。方向可以自己填写，也可以由 AI 生成。"}
         </p>
       </header>
 
       {/* 创作起点与创作要求（独立 memo 卡片，避免输入时重渲染整页） */}
-      {chapters.length > 0 && (
+      {origin ? (
+        <EndingSettings projectId={projectId} initial={initialCreation?.requirement ?? ""} disabled={runActive || automationActive} />
+      ) : chapters.length > 0 && (
         <CreationSettingsCard
           projectId={projectId}
           chapters={chapters}
