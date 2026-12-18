@@ -155,7 +155,7 @@ fn is_monotonic_normalized(chapters: &[Value]) -> bool {
     true
 }
 
-fn effective_chapter_number(chapters: &[Value], pos: usize) -> Option<i64> {
+pub(crate) fn effective_chapter_number(chapters: &[Value], pos: usize) -> Option<i64> {
     let row = chapters.get(pos)?;
     if is_monotonic_normalized(chapters) {
         row["normalizedIndex"].as_i64()
@@ -280,7 +280,7 @@ fn save_creation_settings(db: &mut Connection, project_id: &str, body: &Value) -
         if body["requirement"].is_null() {
             String::new()
         } else {
-            text(body, "requirement", 10000)?
+            trimmed_text(body, "requirement")?.to_owned()
         }
     } else {
         existing
@@ -372,11 +372,15 @@ fn list_plans(db: &Connection, project_id: &str) -> Result<Vec<Value>> {
         }).collect::<Result<Vec<_>>>()?)
 }
 
-fn text(body: &Value, field: &str, max: usize) -> Result<String> {
-    let value = body[field]
+fn trimmed_text<'a>(body: &'a Value, field: &str) -> Result<&'a str> {
+    body[field]
         .as_str()
-        .ok_or_else(|| format!("字段格式无效：{field}"))?
-        .trim();
+        .map(str::trim)
+        .ok_or_else(|| format!("字段格式无效：{field}"))
+}
+
+fn text(body: &Value, field: &str, max: usize) -> Result<String> {
+    let value = trimmed_text(body, field)?;
     if value.encode_utf16().count() > max {
         return Err(format!("字段过长：{field}"));
     }

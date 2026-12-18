@@ -73,7 +73,7 @@ pub fn dispatch(db: &mut Connection, root: &Path, req: &ApiRequest) -> Result<Va
         }
         if let ["api", "projects", project_id, rest @ ..] = parts.as_slice() {
             if crate::automation::active(db, project_id)?
-                && !matches!(rest, ["proposals", "accept-all"])
+                && !matches!(rest, ["proposals", "accept-all"] | ["plans", _, "fork"])
             {
                 return Err("自动流程正在运行，请先停止后再修改项目内容。".into());
             }
@@ -109,7 +109,10 @@ pub fn dispatch(db: &mut Connection, root: &Path, req: &ApiRequest) -> Result<Va
             Ok(json!({"project": project(db, &project_id)?}))
         }
         ("POST", ["api", "projects", project_id, "fork"]) => {
-            crate::project_fork::create(db, root, project_id, body)
+            crate::project_fork::create(db, root, project_id, None, body)
+        }
+        ("POST", ["api", "projects", project_id, "plans", plan_id, "fork"]) => {
+            crate::project_fork::create(db, root, project_id, Some(plan_id), body)
         }
         ("GET", ["api", "projects", project_id]) => {
             Ok(json!({"project": project(db, project_id)?}))

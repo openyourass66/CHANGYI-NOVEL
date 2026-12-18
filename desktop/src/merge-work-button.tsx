@@ -75,7 +75,7 @@ export function MergeWorkButton({ work }: { work: Work }) {
           <AlertDialogHeader>
             <AlertDialogTitle>将分支合并为独立新项目？</AlertDialogTitle>
             <AlertDialogDescription>
-              将「{work.sourceProjectName}」第 1{work.startChapterNumber ? `–${work.startChapterNumber}` : ""} 章原著正文与本分支的 {work.chapterCount ?? work.chapters?.length ?? 0} 章新内容合并为一个独立新项目，并自动带入起点前的原著记忆与本分支创作记忆。原项目保持原样，不受任何影响。
+              将原著截至创作起点的正文与本分支的 {work.chapterCount ?? work.chapters?.length ?? 0} 章新内容合并为独立项目。原著前段的记忆与本分支已采纳的记忆会一并复制，未裁决的分支提案可在新项目的故事记忆中继续审阅。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <div className="space-y-1.5 py-1">

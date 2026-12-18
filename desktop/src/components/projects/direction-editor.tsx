@@ -79,7 +79,7 @@ export function DirectionEditor({ projectId, plan, onClose, onSaved }: {
           <div className="space-y-2">
             <Label htmlFor="direction-summary">方向说明 <span className="text-destructive">*</span></Label>
             <Textarea id="direction-summary" value={summary} onChange={(event) => setSummary(event.target.value)}
-              className="min-h-56 leading-relaxed" maxLength={DIRECTION_SUMMARY_LIMIT} disabled={saving}
+              className="min-h-56 max-h-72 resize-none overflow-y-auto leading-relaxed" maxLength={DIRECTION_SUMMARY_LIMIT} disabled={saving}
               aria-required aria-invalid={Boolean(errors.summary)} aria-describedby="direction-summary-hint"
               placeholder="写下接下来希望如何发展，可以包含核心冲突、人物选择、想回收的伏笔，以及不希望出现的情节。" />
             <div id="direction-summary-hint" className="flex justify-between gap-3 text-xs text-muted-foreground">

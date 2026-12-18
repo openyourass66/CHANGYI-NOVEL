@@ -2962,7 +2962,7 @@ fn conflicted_proposal_can_be_force_accepted_preserving_history() {
 fn branch_work_forks_into_independent_project_without_modifying_original() {
     let mut f = Fixture::new();
     let p = f.create();
-    let raw = "第一章 起步\n林舟在青山镇学剑。\n\n第二章 抉择\n林舟在渡口拿到密信。\n\n第三章 原著赴京\n林舟按原著去了京城。\n\n第四章 原著结局\n林舟在京城封侯。";
+    let raw = "第一章 起步\n林舟在青山镇学剑。\n\n第二章 抉择\n林舟在渡口拿到密信。\n\n第一章 启程\n林舟准备启程。\n\n第二章 原著结局\n林舟在京城封侯。";
     f.request(
         "POST",
         &format!("/api/projects/{p}/import"),
@@ -2972,8 +2972,8 @@ fn branch_work_forks_into_independent_project_without_modifying_original() {
             "chapters":[
                 {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第一章 起步","normalizedIndex":1,"content":"林舟在青山镇学剑。","startOffset":0,"endOffset":10,"confidence":1.0,"flags":[]},
                 {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第二章 抉择","normalizedIndex":2,"content":"林舟在渡口拿到密信。","startOffset":10,"endOffset":20,"confidence":1.0,"flags":[]},
-                {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第三章 原著赴京","normalizedIndex":3,"content":"林舟按原著去了京城。","startOffset":20,"endOffset":30,"confidence":1.0,"flags":[]},
-                {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第四章 原著结局","normalizedIndex":4,"content":"林舟在京城封侯。","startOffset":30,"endOffset":40,"confidence":1.0,"flags":[]}
+                {"volumeNumber":2,"volumeTitle":"第二卷","rawTitle":"第一章 启程","normalizedIndex":1,"content":"林舟准备启程。","startOffset":20,"endOffset":30,"confidence":1.0,"flags":[]},
+                {"volumeNumber":2,"volumeTitle":"第二卷","rawTitle":"第二章 原著结局","normalizedIndex":2,"content":"林舟在京城封侯。","startOffset":30,"endOffset":40,"confidence":1.0,"flags":[]}
             ]
         }),
     )
@@ -2986,10 +2986,10 @@ fn branch_work_forks_into_independent_project_without_modifying_original() {
         .clone();
     assert_eq!(orig_chapters.len(), 4);
     let ch1 = orig_chapters[0]["id"].as_str().unwrap().to_string();
-    let ch2 = orig_chapters[1]["id"].as_str().unwrap().to_string();
-    let ch3 = orig_chapters[2]["id"].as_str().unwrap().to_string();
+    let start = orig_chapters[2]["id"].as_str().unwrap();
+    let later = orig_chapters[3]["id"].as_str().unwrap();
 
-    // 原著记忆：起点前（第 1-2 章）与起点后（第 3 章）
+    // 原著记忆分别引用起点前、起点后和跨起点的章节。
     f.request(
         "POST",
         &format!("/api/projects/{p}/memory"),
@@ -3005,21 +3005,42 @@ fn branch_work_forks_into_independent_project_without_modifying_original() {
         &format!("/api/projects/{p}/memory"),
         json!({
             "category":"timeline","key":"capital","title":"赴京事件",
-            "content":"原著第3章林舟赴京。","status":"confirmed",
-            "citations":[{"chapterId":ch3,"startOffset":0,"endOffset":5,"excerpt":"赴京"}]
+            "content":"原著后文林舟赴京。","status":"confirmed",
+            "citations":[{"chapterId":later,"startOffset":0,"endOffset":5,"excerpt":"赴京"}]
         }),
     )
     .unwrap();
 
-    // 构造从第 2 章起步的分支流程、分支创作记忆与作品
+    f.request(
+        "POST",
+        &format!("/api/projects/{p}/memory"),
+        json!({
+            "category":"timeline","key":"mixed","title":"混合出处","content":"林舟学剑，后来在京城封侯。","status":"confirmed",
+            "citations":[{"chapterId":ch1,"startOffset":0,"endOffset":5,"excerpt":"学剑"},{"chapterId":later,"startOffset":0,"endOffset":5,"excerpt":"封侯"}]
+        }),
+    ).unwrap();
+    let mixed_sources = f.request(
+        "POST",
+        &format!("/api/projects/{p}/memory"),
+        json!({
+            "category":"timeline","key":"mixed-sources","title":"混合来源章","content":"密信和后来的封侯有关。","status":"confirmed",
+            "citations":[{"chapterId":ch1,"startOffset":0,"endOffset":5,"excerpt":"学剑"}]
+        }),
+    ).unwrap();
+    database::execute(
+        &f.db, "UPDATE MemoryEntry SET sourceChaptersJson=? WHERE id=?",
+        &[json!(json!([ch1, later]).to_string()), mixed_sources["entry"]["id"].clone()],
+    ).unwrap();
+
+    // 从全书第 3 章（第二卷第 1 章）起步。
     let plan_id = database::id();
     let wf_id = database::id();
     let work_id = database::id();
     let at = database::now();
     database::execute(
         &f.db,
-        "INSERT INTO ContinuationPlan(id,projectId,direction,summary,status,startChapterId,startChapterNumber,branchMode,createdAt,updatedAt) VALUES(?,?,?,'转向江南','active',?,2,'free',?,?)",
-        &[json!(plan_id), json!(p), json!("转向江南"), json!(ch2), json!(at), json!(at)],
+        "INSERT INTO ContinuationPlan(id,projectId,direction,summary,status,startChapterId,startChapterNumber,branchMode,createdAt,updatedAt) VALUES(?,?,?,'转向江南','active',?,3,'free',?,?)",
+        &[json!(plan_id), json!(p), json!("转向江南"), json!(start), json!(at), json!(at)],
     )
     .unwrap();
     database::execute(
@@ -3043,8 +3064,8 @@ fn branch_work_forks_into_independent_project_without_modifying_original() {
     .unwrap();
     database::execute(
         &f.db,
-        "INSERT INTO NativeWork(id,workflowId,title,sourceProjectId,sourceProjectName,direction,generatedAt,startChapterId,startChapterNumber) VALUES(?,?,?,?,?,?,?,?,2)",
-        &[json!(work_id), json!(wf_id), json!("测试小说 · 转向江南"), json!(p), json!("测试小说"), json!("转向江南"), json!(at), json!(ch2)],
+        "INSERT INTO NativeWork(id,workflowId,title,sourceProjectId,sourceProjectName,direction,generatedAt,startChapterId,startChapterNumber) VALUES(?,?,?,?,?,?,?,?,3)",
+        &[json!(work_id), json!(wf_id), json!("测试小说 · 转向江南"), json!(p), json!("测试小说"), json!("转向江南"), json!(at), json!(start)],
     )
     .unwrap();
     database::execute(
@@ -3059,6 +3080,26 @@ fn branch_work_forks_into_independent_project_without_modifying_original() {
         &[json!(database::id()), json!(work_id)],
     )
     .unwrap();
+
+    for (key, snapshot_state, source_state) in [
+        ("linzhou", "pending", None),
+        ("disputed", "pending", Some("conflicted")),
+        ("dismissed", "pending", Some("rejected")),
+    ] {
+        let proposal_id = database::id();
+        if let Some(state) = source_state {
+            database::execute(
+                &f.db,
+                "INSERT INTO MemoryProposal(id,projectId,kind,category,key,content,status,state,reason,createdAt,updatedAt) VALUES(?,?,'add','character',?,'尚未采纳的内容','inferred',?,'需要人工确认',?,?)",
+                &[json!(proposal_id), json!(p), json!(key), json!(state), json!(at), json!(at)],
+            ).unwrap();
+        }
+        let snapshot = json!({"state":snapshot_state,"category":"character","key":key,"title":"待裁决内容","content":"尚未采纳的内容","status":"inferred"});
+        database::execute(
+            &f.db, "INSERT INTO NativeWorkMemory(id,workId,chapterIndex,sourceProposalId,payloadJson) VALUES(?,?,1,?,?)",
+            &[json!(database::id()), json!(work_id), json!(proposal_id), json!(snapshot.to_string())],
+        ).unwrap();
+    }
 
     // 确认作品状态为分支且支持派生新项目
     let works = f.request("GET", "/api/works", Value::Null).unwrap();
@@ -3079,18 +3120,19 @@ fn branch_work_forks_into_independent_project_without_modifying_original() {
     let new_project_id = forked["project"]["id"].as_str().unwrap().to_string();
     assert_eq!(forked["project"]["name"], "江南新分支");
 
-    // 验证新项目章节：原著第 1-2 章 + 分支 2 章 = 4 章，接续编号
+    // 派生后的新章沿用分支的全书章号。
     let new_chapters = f
         .request("GET", &format!("/api/projects/{new_project_id}/chapters"), Value::Null)
         .unwrap()["chapters"]
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(new_chapters.len(), 4);
-    assert!(new_chapters[2]["rawTitle"].as_str().unwrap().contains("夜下姑苏"));
-    assert!(new_chapters[3]["rawTitle"].as_str().unwrap().contains("雨夜相逢"));
+    assert_eq!(new_chapters.len(), 5);
+    assert_eq!(new_chapters[2]["normalizedIndex"], 1);
+    assert_eq!(new_chapters[3]["rawTitle"], "第4章 夜下姑苏");
+    assert_eq!(new_chapters[4]["rawTitle"], "第5章 雨夜相逢");
 
-    // 验证新项目记忆：包含分支更新后的 linzhou + 江南暗线，且不包含原著第 3 章赴京记忆
+    // 新项目只生效已采纳的分支记忆，并过滤涉及起点之后的原著记忆。
     let new_memories = f
         .request("GET", &format!("/api/projects/{new_project_id}/memory"), Value::Null)
         .unwrap()["entries"]
@@ -3101,6 +3143,22 @@ fn branch_work_forks_into_independent_project_without_modifying_original() {
     assert!(new_memories.iter().any(|m| m["key"] == "linzhou" && m["content"] == "林舟转赴江南追查旧案。"));
     assert!(new_memories.iter().any(|m| m["key"] == "jiangnan"));
     assert!(!new_memories.iter().any(|m| m["key"] == "capital"));
+    assert!(!new_memories.iter().any(|m| m["key"] == "mixed" || m["key"] == "mixed-sources"));
+
+    let proposals = f.request("GET", &format!("/api/projects/{new_project_id}/proposals"), Value::Null).unwrap();
+    assert_eq!(proposals["counts"]["pending"], 1);
+    assert_eq!(proposals["counts"]["conflicted"], 1);
+    let proposals = proposals["proposals"].as_array().unwrap();
+    let pending = proposals.iter().find(|p| p["key"] == "linzhou").unwrap();
+    assert_eq!(pending["chapterId"], new_chapters[3]["id"]);
+    assert_eq!(pending["targetEntryId"], new_memories.iter().find(|m| m["key"] == "linzhou").unwrap()["id"]);
+    assert!(!proposals.iter().any(|p| p["key"] == "dismissed"));
+    let accepted = f.request(
+        "POST",
+        &format!("/api/proposals/{}/accept", pending["id"].as_str().unwrap()),
+        Value::Null,
+    ).unwrap();
+    assert_eq!(accepted["proposal"]["state"], "accepted");
 
     // 验证原项目完全未受影响（仍是 4 章原著 + 原著赴京记忆仍在）
     let orig_after = f
@@ -3110,7 +3168,7 @@ fn branch_work_forks_into_independent_project_without_modifying_original() {
         .unwrap()
         .clone();
     assert_eq!(orig_after.len(), 4);
-    assert!(orig_after[2]["rawTitle"].as_str().unwrap().contains("原著赴京"));
+    assert_eq!(orig_after[3]["rawTitle"], "第二章 原著结局");
 
     // 验证幂等性：再次调用返回同一个新项目
     let again = f

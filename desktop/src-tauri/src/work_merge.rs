@@ -258,31 +258,21 @@ fn merge_memories(
     Ok((added, conflicts, skipped))
 }
 
-fn remap_citations(raw: &str, chapter_map: &HashMap<String, String>) -> (String, bool, bool) {
-    let items: Vec<Value> = serde_json::from_str(raw).unwrap_or_default();
-    let had_refs = items.iter().any(|item| item["chapterId"].as_str().is_some());
-    let mut mapped = Vec::new();
-    for mut item in items {
-        if let Some(cid) = item["chapterId"].as_str() {
-            if let Some(new_id) = chapter_map.get(cid) {
-                item["chapterId"] = json!(new_id);
-                mapped.push(item);
-            }
-        }
+fn remap_citations(raw: &str, chapter_map: &HashMap<String, String>) -> Option<String> {
+    let mut items: Vec<Value> = serde_json::from_str(raw).ok()?;
+    for item in &mut items {
+        let new_id = chapter_map.get(item["chapterId"].as_str()?)?;
+        item["chapterId"] = json!(new_id);
     }
-    let has_allowed = !mapped.is_empty();
-    (json!(mapped).to_string(), had_refs, has_allowed)
+    Some(json!(items).to_string())
 }
 
-fn remap_chapter_ids(raw: &str, chapter_map: &HashMap<String, String>) -> (String, bool, bool) {
-    let items: Vec<String> = serde_json::from_str(raw).unwrap_or_default();
-    let had_refs = !items.is_empty();
-    let mapped: Vec<String> = items
-        .into_iter()
-        .filter_map(|cid| chapter_map.get(&cid).cloned())
-        .collect();
-    let has_allowed = !mapped.is_empty();
-    (json!(mapped).to_string(), had_refs, has_allowed)
+fn remap_chapter_ids(raw: &str, chapter_map: &HashMap<String, String>) -> Option<String> {
+    let mut items: Vec<String> = serde_json::from_str(raw).ok()?;
+    for item in &mut items {
+        *item = chapter_map.get(item)?.clone();
+    }
+    Some(json!(items).to_string())
 }
 
 fn insert_or_supersede_memory(
@@ -486,11 +476,15 @@ pub(crate) fn fork_to_project(
     let new_project_id = id();
     let source_id = id();
     let Prefix { mut text, mut offset, chapter_map, rows: prefix_rows } = build_prefix(prefix_chapters);
-    let last_prefix_number = prefix_chapters
-        .iter()
-        .filter_map(|c| c["normalizedIndex"].as_i64())
-        .max()
-        .unwrap_or(prefix_chapters.len() as i64);
+    let last_prefix_number = work["startChapterNumber"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .or_else(|| {
+            cutoff.checked_sub(1).and_then(|pos| {
+                crate::continuation::effective_chapter_number(&original, pos)
+            })
+        })
+        .unwrap_or(0);
     let mut branch_rows = Vec::new();
     let mut work_chapter_map = HashMap::<i64, String>::new();
     for (idx, chapter) in work_chapters.iter().enumerate() {
@@ -615,18 +609,19 @@ pub(crate) fn fork_to_project(
             &[json!(source_project_id)],
         )?;
         for mem in prefix_memories {
-            let (mapped_cits, had_cit_refs, has_allowed_cit) = remap_citations(
+            // 混合引用的条目正文也可能包含起点之后的情节。
+            let Some(mapped_cits) = remap_citations(
                 mem["sourceCitationsJson"].as_str().unwrap_or("[]"),
                 &chapter_map,
-            );
-            let (mapped_srcs, had_src_refs, has_allowed_src) = remap_chapter_ids(
+            ) else {
+                continue;
+            };
+            let Some(mapped_srcs) = remap_chapter_ids(
                 mem["sourceChaptersJson"].as_str().unwrap_or("[]"),
                 &chapter_map,
-            );
-            // 仅引用了起点之后章节的记忆不带入新项目，避免污染分支世界线。
-            if (had_cit_refs || had_src_refs) && !(has_allowed_cit || has_allowed_src) {
+            ) else {
                 continue;
-            }
+            };
             if insert_or_supersede_memory(
                 &tx,
                 &new_project_id,
@@ -679,60 +674,111 @@ pub(crate) fn fork_to_project(
             }
         }
 
-        // 3. 补充作品快照中尚未写入的非拒绝记忆（例如关闭自动采纳时留下的待处理提案）
+        // 3. 保留归档提案的裁决状态，优先使用原项目中的最新裁决。
         for snapshot in query(
             &tx,
-            "SELECT * FROM NativeWorkMemory WHERE workId=? ORDER BY chapterIndex,id",
-            &[json!(work_id)],
+            "SELECT w.*,p.state AS currentState,p.reason AS currentReason FROM NativeWorkMemory w LEFT JOIN MemoryProposal p ON p.id=w.sourceProposalId AND p.projectId=? WHERE w.workId=? ORDER BY w.chapterIndex,w.id",
+            &[json!(source_project_id), json!(work_id)],
         )? {
-            let memory: Value =
-                serde_json::from_str(snapshot["payloadJson"].as_str().unwrap_or("{}"))
-                    .unwrap_or(json!({}));
-            if memory["state"] == "rejected" {
+            let Ok(memory) = serde_json::from_str::<Value>(
+                snapshot["payloadJson"].as_str().unwrap_or("{}"),
+            ) else {
                 continue;
-            }
-            let chapter_id = snapshot["chapterIndex"]
+            };
+            let state = snapshot["currentState"].as_str().or(memory["state"].as_str());
+            let Some(chapter_id) = snapshot["chapterIndex"]
                 .as_i64()
                 .and_then(|idx| work_chapter_map.get(&idx))
-                .cloned();
-            let cits = chapter_id
-                .as_ref()
-                .map(|cid| json!([{"chapterId":cid,"startOffset":0,"endOffset":0,"excerpt":""}]).to_string())
-                .unwrap_or_else(|| "[]".into());
-            let srcs = chapter_id
-                .as_ref()
-                .map(|cid| json!([cid]).to_string())
-                .unwrap_or_else(|| "[]".into());
-            if insert_or_supersede_memory(
-                &tx,
-                &new_project_id,
-                &memory["category"],
-                &memory["key"],
-                &memory["title"],
-                &memory["content"],
-                &memory["status"],
-                &cits,
-                &srcs,
-                false,
-                at,
-            )? {
-                memory_added += 1;
+            else {
+                continue;
+            };
+            let cits = json!([{
+                "chapterId": chapter_id, "startOffset": 0, "endOffset": 0, "excerpt": ""
+            }]).to_string();
+            let srcs = json!([chapter_id]).to_string();
+            match state {
+                Some(state @ ("pending" | "conflicted")) => {
+                    let target = query(
+                        &tx,
+                        "SELECT id FROM MemoryEntry WHERE projectId=? AND layer='original' AND category=? AND key=? AND isCurrent=1",
+                        &[
+                            json!(new_project_id),
+                            memory["category"].clone(),
+                            memory["key"].clone(),
+                        ],
+                    )?
+                    .into_iter()
+                    .next()
+                    .map(|entry| entry["id"].clone())
+                    .unwrap_or(Value::Null);
+                    let reason = if snapshot["currentState"].is_null() {
+                        memory["reason"].clone()
+                    } else {
+                        snapshot["currentReason"].clone()
+                    };
+                    let kind = if state == "conflicted" {
+                        "conflict"
+                    } else if target.is_null() {
+                        "add"
+                    } else {
+                        "update"
+                    };
+                    execute(
+                        &tx,
+                        "INSERT INTO MemoryProposal(id,projectId,chapterId,kind,category,key,title,content,status,citationsJson,sourceChaptersJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        &[
+                            json!(id()),
+                            json!(new_project_id),
+                            json!(chapter_id),
+                            json!(kind),
+                            memory["category"].clone(),
+                            memory["key"].clone(),
+                            memory["title"].clone(),
+                            memory["content"].clone(),
+                            memory["status"].clone(),
+                            json!(cits),
+                            json!(srcs),
+                            target,
+                            reason,
+                            json!(state),
+                            json!(at),
+                            json!(at),
+                        ],
+                    )?;
+                }
+                Some("accepted") if snapshot["currentState"].is_null() => {
+                    if insert_or_supersede_memory(
+                        &tx,
+                        &new_project_id,
+                        &memory["category"],
+                        &memory["key"],
+                        &memory["title"],
+                        &memory["content"],
+                        &memory["status"],
+                        &cits,
+                        &srcs,
+                        false,
+                        at,
+                    )? {
+                        memory_added += 1;
+                    }
+                }
+                _ => {}
             }
         }
 
-        // 4. 复制人物认知（过滤仅来自起点之后章节的认知记录）
+        // 4. 复制可完整追溯到原著前段的人物认知。
         for kn in query(
             &tx,
             "SELECT * FROM CharacterKnowledge WHERE projectId=? ORDER BY createdAt ASC",
             &[json!(source_project_id)],
         )? {
-            let (mapped_src, had_refs, has_allowed) = remap_citations(
+            let Some(mapped_src) = remap_citations(
                 kn["sourceJson"].as_str().unwrap_or("[]"),
                 &chapter_map,
-            );
-            if had_refs && !has_allowed {
+            ) else {
                 continue;
-            }
+            };
             execute(
                 &tx,
                 "INSERT INTO CharacterKnowledge(id,projectId,characterName,infoItem,relation,sourceJson,createdAt) VALUES(?,?,?,?,?,?,?)",

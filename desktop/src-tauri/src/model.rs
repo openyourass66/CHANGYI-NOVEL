@@ -125,10 +125,19 @@ fn is_truncated_reason(reason: &str) -> bool {
     matches!(reason, "length" | "max_tokens")
 }
 
+fn outline_output_limits(profile: &Profile, official_deepseek: bool, max_tokens: u32) -> (u32, u32) {
+    if official_deepseek && matches!(profile.model.as_str(), "deepseek-flash" | "deepseek-v4-pro") {
+        (max_tokens.max(16_384), max_tokens.max(32_768))
+    } else {
+        (max_tokens, max_tokens)
+    }
+}
+
 fn truncation_error(task: &str, empty_content: bool) -> &'static str {
     match (task, empty_content) {
         ("draft", true) => "模型输出达到长度上限，未返回本章正文。请重试，或在模型配置中切换输出上限更高的模型（若使用推理模型，请关闭思考模式后重试）。",
         ("draft", false) => "模型输出达到长度上限，本章草稿被截断。请重试，或在模型配置中切换输出上限更高的模型（若使用推理模型，请关闭思考模式后重试）。",
+        ("outline", _) => "章纲输出达到模型长度上限，未保存不完整的章纲。请缩短每章概要，或使用输出上限更高的模型。",
         ("chapter-extract-v2", true) => "模型输出达到长度上限，未返回正文。请减小每批章节数或缩小任务范围。",
         ("chapter-extract-v2", false) => "模型输出达到长度上限，任务被截断。请减小每批章节数或缩小任务范围。",
         (_, true) => "模型输出达到长度上限，未返回正文。请重试或缩小任务范围。",
@@ -154,8 +163,13 @@ fn request_inner(
         json!({"role":"user","content":prompt}),
     ];
     let official_deepseek = is_official_deepseek(&profile.base_url);
+    let (initial_tokens, retry_tokens) = match task {
+        "outline" => outline_output_limits(profile, official_deepseek, max_tokens),
+        "draft" => (max_tokens, max_tokens.max(8192)),
+        _ => (max_tokens, max_tokens),
+    };
     let mut disable_thinking = false;
-    let mut effective_max_tokens = max_tokens;
+    let mut effective_max_tokens = initial_tokens;
     let mut last_error = String::new();
     for attempt in 0..2 {
         let request = if profile.provider == "anthropic" {
@@ -224,17 +238,21 @@ fn request_inner(
             data["choices"][0]["message"]["content"].as_str()
         };
         let content = content.filter(|value| !value.trim().is_empty());
-        if content.is_none() {
-            if attempt == 0 && task == "draft" && is_truncated_reason(finish_reason) {
-                effective_max_tokens = effective_max_tokens.max(8192);
-                if official_deepseek {
-                    disable_thinking = true;
-                }
-                messages[1]["content"] = json!(format!(
-                    "{prompt}\n\n【重试要求】上一次输出达到长度上限且未返回正文。请精简思考，将本章正文严格控制在 1800–3000 字（不含空白），直接输出完整且合法的 JSON 对象 {{\"title\":string,\"content\":string}}，不要输出任何额外说明。"
-                ));
-                continue;
-            }
+        let truncated = is_truncated_reason(finish_reason);
+        if truncated && attempt == 0 && matches!(task, "draft" | "outline") {
+            effective_max_tokens = retry_tokens;
+            disable_thinking = official_deepseek;
+            let instruction = if task == "outline" {
+                "保留原要求的本篇范围、指定章数和原著对照关系。精简每章概要和关键节拍，去掉解释与重复描述。直接返回完整的章纲 JSON，不写正文。"
+            } else {
+                "请精简思考，将本章正文严格控制在 1800–3000 字（不含空白），直接输出完整且合法的 JSON 对象 {\"title\":string,\"content\":string}，不要输出任何额外说明。"
+            };
+            messages[1]["content"] = json!(format!(
+                "{prompt}\n\n【重试要求】上一次输出达到长度上限。{instruction}"
+            ));
+            continue;
+        }
+        let Some(content) = content else {
             if attempt == 0
                 && official_deepseek
                 && !["content_filter", "aborted"].contains(&finish_reason)
@@ -246,7 +264,7 @@ fn request_inner(
                 ));
                 continue;
             }
-            return Err(if is_truncated_reason(finish_reason) {
+            return Err(if truncated {
                 truncation_error(task, true)
             } else if finish_reason == "content_filter" {
                 "模型未返回正文：内容被模型服务过滤。"
@@ -254,19 +272,8 @@ fn request_inner(
                 "模型响应缺少内容。"
             }
             .into());
-        }
-        let content = content.unwrap();
-        if is_truncated_reason(finish_reason) {
-            if attempt == 0 && task == "draft" {
-                effective_max_tokens = effective_max_tokens.max(8192);
-                if official_deepseek {
-                    disable_thinking = true;
-                }
-                messages[1]["content"] = json!(format!(
-                    "{prompt}\n\n【重试要求】上一次输出达到长度上限被截断。请精简篇幅，将本章正文严格控制在 1800–3000 字（不含空白），直接输出完整且合法的 JSON 对象 {{\"title\":string,\"content\":string}}，不要输出任何额外说明。"
-                ));
-                continue;
-            }
+        };
+        if truncated {
             return Err(truncation_error(task, false).into());
         }
         match extract_json(content).and_then(|parsed| {
@@ -348,6 +355,55 @@ mod tests {
             base_url: format!("http://{address}"),
             is_local: true,
             api_key: Some("test-key".into()),
+        }
+    }
+
+    #[test]
+    fn outline_budget_is_raised_for_supported_deepseek_models() {
+        let address = "127.0.0.1:1".parse().unwrap();
+        let mut profile = mock_profile("openai-compatible", address);
+        assert_eq!(outline_output_limits(&profile, true, 8192), (8192, 8192));
+        for model in ["deepseek-flash", "deepseek-v4-pro"] {
+            profile.model = model.into();
+            assert_eq!(outline_output_limits(&profile, false, 8192), (8192, 8192));
+            assert_eq!(outline_output_limits(&profile, true, 8192), (16_384, 32_768));
+        }
+    }
+
+    #[test]
+    fn outline_retries_truncation_with_the_original_scope_and_a_complete_response() {
+        let prompt = "为「故人来信」排出 2 章，保留原著对照关系。";
+        let chapters = json!([
+            {"title": "故人来信", "summary": "收到故人来信", "sourceRelation": "original"},
+            {"title": "灯火谜底", "summary": "解开灯火之谜", "sourceRelation": "adapt", "originalChapterRef": "原著第145章"}
+        ]);
+        for truncated in ["", "{\"chapters\":[{\"title\":\"故人来信"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let complete = json!({"chapters": chapters, "notes": "", "conflicts": []}).to_string();
+            let server = std::thread::spawn(move || {
+                for (retry, content, finish_reason) in [
+                    (false, truncated, "length"),
+                    (true, complete.as_str(), "stop"),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let req = read_http_body(&mut stream);
+                    assert_eq!(req["max_tokens"], 8192);
+                    let messages = req["messages"].as_array().unwrap();
+                    assert_eq!(messages.len(), 2);
+                    let user = messages[1]["content"].as_str().unwrap();
+                    assert!(user.starts_with(prompt));
+                    assert_eq!(user.contains("保留原要求的本篇范围、指定章数和原著对照关系"), retry);
+                    write_json(
+                        &mut stream,
+                        &json!({"choices":[{"message":{"content":content},"finish_reason":finish_reason}]}),
+                    );
+                }
+            });
+            let profile = mock_profile("openai-compatible", address);
+            let (output, _) = request_json(&profile, "system", prompt, 8192, "outline").unwrap();
+            assert_eq!(output["chapters"], chapters);
+            server.join().unwrap();
         }
     }
 
@@ -476,8 +532,8 @@ mod tests {
         assert!(draft_err.contains("本章草稿被截断"));
         assert!(!draft_err.contains("每批章节数"));
 
-        let other_err = truncation_error("outline", false);
-        assert!(other_err.contains("结果被截断"));
-        assert!(!other_err.contains("每批章节数"));
+        let outline_err = truncation_error("outline", false);
+        assert!(outline_err.contains("未保存不完整的章纲"));
+        assert!(!outline_err.contains("每批章节数"));
     }
 }

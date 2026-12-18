@@ -1,5 +1,6 @@
 use crate::api::text;
 use crate::database::{execute, id, now, one, query, safe_path, Result};
+use crate::history_fork::History;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -97,38 +98,52 @@ fn response(db: &Connection, project: &str, stats: Value) -> Result<Value> {
     Ok(json!({"project":p,"fork":origin(db,project)?,"stats":stats}))
 }
 
+enum ForkSource<'a> {
+    Chapter { start: &'a str, ordinal: i64, requirement: &'a str },
+    History(&'a str),
+}
+
 pub(crate) fn create(
     db: &mut Connection,
     root: &Path,
     source: &str,
+    plan_id: Option<&str>,
     body: &Value,
 ) -> Result<Value> {
     let request = text(body, "requestId", 1, 128)?;
-    let start = text(body, "startChapterId", 1, 128)?;
     let name = text(body, "name", 1, 120)?;
-    let requirement = if body["requirement"].is_null() {
-        ""
+    let (fork_source, fingerprint) = if let Some(plan_id) = plan_id {
+        (ForkSource::History(plan_id), json!(["history", plan_id, name]))
     } else {
-        body["requirement"]
+        let requirement = body["requirement"]
             .as_str()
+            .or_else(|| body["requirement"].is_null().then_some(""))
             .ok_or("创作要求必须为文本。")?
-            .trim()
+            .trim();
+        let start = text(body, "startChapterId", 1, 128)?;
+        let ordinal = body["expectedOrdinal"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or("请输入有效的全书章号。")?;
+        let fingerprint = json!([start, ordinal, name, requirement]);
+        (ForkSource::Chapter { start, ordinal, requirement }, fingerprint)
     };
-    let ordinal = body["expectedOrdinal"]
-        .as_i64()
-        .filter(|n| *n > 0)
-        .ok_or("请输入有效的全书章号。")?;
-    let hash = format!(
-        "{:x}",
-        Sha256::digest(json!([start, ordinal, name, requirement]).to_string())
-    );
+    let hash = format!("{:x}", Sha256::digest(fingerprint.to_string()));
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if let Some(r)=query(&tx,"SELECT projectId,requestHash,statsJson FROM NativeProjectFork WHERE sourceProjectId=? AND requestId=?",&[json!(source),json!(request)])?.first(){
- if r["requestHash"]!=hash{return Err("该创建请求已使用不同参数提交。".into());}
- return response(&tx,r["projectId"].as_str().ok_or("分支记录无效")?,serde_json::from_str(r["statsJson"].as_str().unwrap_or("")).map_err(|e|e.to_string())?);
- }
+    if let Some(row) = query(
+        &tx,
+        "SELECT projectId,requestHash,statsJson FROM NativeProjectFork WHERE sourceProjectId=? AND requestId=?",
+        &[json!(source), json!(request)],
+    )?.first() {
+        if row["requestHash"] != hash {
+            return Err("该创建请求已使用不同参数提交。".into());
+        }
+        let stats = serde_json::from_str(row["statsJson"].as_str().unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+        return response(&tx, row["projectId"].as_str().ok_or("分支记录无效")?, stats);
+    }
     if origin(&tx, source)?.is_some() {
         return Err("暂不支持从分支项目再次创建分支。".into());
     }
@@ -137,6 +152,14 @@ pub(crate) fn create(
         "SELECT * FROM NovelProject WHERE id=?",
         &[json!(source)],
     )?;
+    let history_snapshot;
+    let (start, ordinal, requirement, history) = match fork_source {
+        ForkSource::Chapter { start, ordinal, requirement } => (start, ordinal, requirement, None),
+        ForkSource::History(plan_id) => {
+            history_snapshot = History::load(&tx, source, plan_id)?;
+            (history_snapshot.start(), history_snapshot.ordinal, history_snapshot.requirement(), Some(&history_snapshot))
+        }
+    };
     let chapters = query(
         &tx,
         "SELECT * FROM Chapter WHERE projectId=? ORDER BY sortOrder LIMIT ?",
@@ -154,6 +177,9 @@ pub(crate) fn create(
             <= ordinal
     {
         return Err("分叉章已变化或已是末章，请刷新章节并重新确认。".into());
+    }
+    if history.is_some() && chapters.windows(2).any(|pair| pair[0]["sortOrder"] == pair[1]["sortOrder"]) {
+        return Err("历史方向起点前的章节顺序有重复，无法确认继承范围。".into());
     }
     let last = &chapters[chapters.len() - 1];
     let prefix = crate::work_merge::build_prefix(&chapters);
@@ -174,7 +200,11 @@ pub(crate) fn create(
             execute(&tx,"INSERT INTO Chapter(id,projectId,sourceDocumentId,volumeNumber,volumeTitle,rawTitle,normalizedIndex,content,startOffset,endOffset,sortOrder,splitMethod,parseConfidence,flagsJson,analysisStatus,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)",&[json!(cid),json!(project),json!(document),c["volumeNumber"].clone(),c["volumeTitle"].clone(),json!(crate::chapter_titles::original_title(c)),json!(n),c["content"].clone(),json!(begin),json!(end),json!(n),c["splitMethod"].clone(),c["parseConfidence"].clone(),c["flagsJson"].clone(),json!(at),json!(at)])?;
         }
         execute(&tx,"INSERT INTO NativeCreationSettings(projectId,requirement,branchMode,updatedAt) VALUES(?,?,'free',?)",&[json!(project),json!(requirement),json!(at)])?;
-        let stats = copy_memory(&tx, source, &project, &prefix)?;
+        let mut entries = HashMap::new();
+        let mut stats = copy_memory(&tx, source, &project, &prefix, &mut entries)?;
+        if let Some(history) = history {
+            stats["history"] = history.copy(&tx, source, &project, &prefix.chapter_map, entries)?;
+        }
         execute(&tx,"INSERT INTO NativeProjectFork(projectId,sourceProjectId,snapshotJson,requestId,requestHash,statsJson) VALUES(?,?,?,?,?,?)",&[json!(project),json!(source),json!(snapshot.to_string()),json!(request),json!(hash),json!(stats.to_string())])?;
         let output = response(&tx, &project, stats)?;
         fs::create_dir_all(target.parent().ok_or("目录无效")?).map_err(|e| e.to_string())?;
@@ -261,6 +291,7 @@ fn copy_memory(
     source: &str,
     project: &str,
     prefix: &crate::work_merge::Prefix<'_>,
+    entries: &mut HashMap<String, String>,
 ) -> Result<Value> {
     let evidence = Evidence {
         ids: &prefix.chapter_map,
@@ -285,7 +316,11 @@ fn copy_memory(
         skipped += 1;
         for r in crate::context::original_versions(current, &versions) {
             if let Some((sources, citations)) = evidence.memory(r) {
-                execute(db,"INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,sourceChaptersJson,isUserEdited,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",&[json!(id()),json!(project),r["category"].clone(),r["key"].clone(),r["title"].clone(),r["content"].clone(),r["status"].clone(),json!(citations),json!(sources),r["isUserEdited"].clone(),json!(at),json!(at)])?;
+                let new_id = id();
+                execute(db,"INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,sourceChaptersJson,isUserEdited,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",&[json!(new_id),json!(project),r["category"].clone(),r["key"].clone(),r["title"].clone(),r["content"].clone(),r["status"].clone(),json!(citations),json!(sources),r["isUserEdited"].clone(),json!(at),json!(at)])?;
+                if let Some(old_id) = r["id"].as_str() {
+                    entries.insert(old_id.to_owned(), new_id);
+                }
                 added += 1;
                 skipped -= 1;
                 break;

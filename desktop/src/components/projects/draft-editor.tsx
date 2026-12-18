@@ -119,10 +119,11 @@ export function DraftEditor({
     URL.revokeObjectURL(url);
   }
 
-  const busy = saving || deleting || regenerating;
+  const writing = saving || deleting;
+  const busy = writing || regenerating;
 
   return (
-    <Dialog open={open} onOpenChange={(o) => !busy && onOpenChange(o)}>
+    <Dialog open={open} onOpenChange={(o) => !writing && onOpenChange(o)}>
       <DialogContent className="flex max-h-[88vh] flex-col sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle className="flex flex-wrap items-center gap-2">
@@ -255,7 +256,7 @@ export function DraftEditor({
                 setContent(draft.content);
                 setMode("read");
               }}
-              disabled={busy}
+              disabled={writing}
             >
               放弃修改
             </Button>

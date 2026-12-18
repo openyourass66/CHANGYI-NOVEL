@@ -1,12 +1,13 @@
 import { useRef, useState } from "react";
 import { Link, useNavigate, useRevalidator } from "react-router-dom";
-import { GitBranch } from "lucide-react";
+import { Copy, GitBranch } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
 import type { ChapterSummary } from "@/lib/chapters-view";
+import type { ContinuationPlanView } from "@/lib/continuation-view";
 import { resolveChapterInput } from "@/lib/continuation-view";
 
 export type ForkOrigin = {
@@ -43,12 +44,24 @@ export function ProjectFork({ projectId, chapters, origin, disabled }: {
   );
   return <>
     <Button variant="outline" disabled={disabled} onClick={() => setOpen(true)}><GitBranch />创建分支项目</Button>
-    {open && <ForkDialog projectId={projectId} chapters={chapters} close={() => setOpen(false)} />}
+    {open && <ForkDialog projectId={projectId} source={{ chapters }} close={() => setOpen(false)} />}
   </>;
 }
 
-function ForkDialog({ projectId, chapters, close }: {
-  projectId: string; chapters: ChapterSummary[]; close: () => void;
+export function HistoryFork({ projectId, plan }: {
+  projectId: string; plan: ContinuationPlanView;
+}) {
+  const [open, setOpen] = useState(false);
+  return <>
+    <Button variant="outline" size="sm" onClick={() => setOpen(true)}><Copy />复制为独立项目</Button>
+    {open && <ForkDialog projectId={projectId} source={{ plan }} close={() => setOpen(false)} />}
+  </>;
+}
+
+function ForkDialog({ projectId, source, close }: {
+  projectId: string;
+  source: { chapters: ChapterSummary[] } | { plan: ContinuationPlanView };
+  close: () => void;
 }) {
   const navigate = useNavigate();
   const refresh = useRevalidator();
@@ -58,16 +71,20 @@ function ForkDialog({ projectId, chapters, close }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const pending = useRef<{ payload: string; requestId: string } | null>(null);
-  const match = forkMatch(chapters, input);
+  const history = "plan" in source ? source.plan : null;
+  const match = "chapters" in source ? forkMatch(source.chapters, input) : null;
   async function create() {
     if (typeof match === "string" || !name.trim() || busy) return;
-    const values = { startChapterId: match.chapter.id, expectedOrdinal: match.ordinal, name: name.trim(), requirement: requirement.trim() };
+    const values = match
+      ? { startChapterId: match.chapter.id, expectedOrdinal: match.ordinal, name: name.trim(), requirement: requirement.trim() }
+      : { name: name.trim() };
     const payload = JSON.stringify(values);
     if (pending.current?.payload !== payload) pending.current = { payload, requestId: crypto.randomUUID() };
     setBusy(true);
     setError("");
     try {
-      const response = await fetch(`/api/projects/${projectId}/fork`, {
+      const endpoint = history ? `/api/projects/${projectId}/plans/${history.id}/fork` : `/api/projects/${projectId}/fork`;
+      const response = await fetch(endpoint, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...values, requestId: pending.current.requestId }),
       });
@@ -83,26 +100,35 @@ function ForkDialog({ projectId, chapters, close }: {
   return <Dialog open onOpenChange={next => { if (!next && !busy) close(); }}>
     <DialogContent className="max-h-[90vh] overflow-y-auto">
       <DialogHeader>
-        <DialogTitle>创建分支项目</DialogTitle>
-        <DialogDescription>复制分叉章及之前的正文和可核实的前情记忆。原项目保持不变。</DialogDescription>
+        <DialogTitle>{history ? "复制为独立项目" : "创建分支项目"}</DialogTitle>
+        <DialogDescription>{history
+          ? "新项目会沿用这个方向的章纲、草稿和创作记忆。已有草稿可能包含当时参考的原著后续情节。"
+          : "复制分叉章及之前的正文和可核实的前情记忆。原项目保持不变。"}</DialogDescription>
       </DialogHeader>
-      <Label htmlFor="fork-ordinal">全书章号</Label>
-      <Input id="fork-ordinal" inputMode="numeric" value={input} disabled={busy} onChange={e => setInput(e.target.value)} />
-      <div aria-live="polite" className="rounded-lg bg-muted p-3 text-sm">
-        {typeof match === "string" ? match : <>
-          <p className="font-medium">{[match.chapter.volumeTitle, match.chapter.rawTitle].filter(Boolean).join(" · ")}</p>
-          <p>继承第 1–{match.ordinal} 章，从第 {match.ordinal + 1} 章开始</p>
-        </>}
-      </div>
+      {history && <p className="rounded-lg bg-muted p-3 text-sm font-medium">{history.direction}</p>}
+      {match !== null && <>
+        <Label htmlFor="fork-ordinal">全书章号</Label>
+        <Input id="fork-ordinal" inputMode="numeric" value={input} disabled={busy} onChange={e => setInput(e.target.value)} />
+        <div aria-live="polite" className="rounded-lg bg-muted p-3 text-sm">
+          {typeof match === "string" ? match : <>
+            <p className="font-medium">{[match.chapter.volumeTitle, match.chapter.rawTitle].filter(Boolean).join(" · ")}</p>
+            <p>继承第 1–{match.ordinal} 章，从第 {match.ordinal + 1} 章开始</p>
+          </>}
+        </div>
+      </>}
       <Label htmlFor="fork-name">新项目名称</Label>
       <Input id="fork-name" maxLength={120} value={name} disabled={busy} onChange={e => setName(e.target.value)} />
-      <Label htmlFor="fork-requirement">创作要求（可选）</Label>
-      <Textarea id="fork-requirement" value={requirement} disabled={busy} onChange={e => setRequirement(e.target.value)} />
-      <p className="text-xs text-muted-foreground">将带入新项目的续写规划，可稍后编辑</p>
+      {!history && <>
+        <Label htmlFor="fork-requirement">创作要求（可选）</Label>
+        <Textarea id="fork-requirement" value={requirement} disabled={busy} onChange={e => setRequirement(e.target.value)} />
+        <p className="text-xs text-muted-foreground">将带入新项目的续写规划，可稍后编辑</p>
+      </>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <DialogFooter>
         <Button variant="outline" disabled={busy} onClick={close}>取消</Button>
-        <Button disabled={busy || typeof match === "string" || !name.trim()} onClick={() => void create()}>{busy ? "正在创建…" : "创建并进入项目"}</Button>
+        <Button disabled={busy || typeof match === "string" || !name.trim()} onClick={() => void create()}>
+          {busy ? "正在创建…" : history ? "复制并进入项目" : "创建并进入项目"}
+        </Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>;

@@ -67,7 +67,7 @@ fn insert(
     Ok(row_id)
 }
 
-fn references(
+pub(crate) fn references(
     value: &Value,
     chapter: &HashMap<String, String>,
     entries: &HashMap<String, String>,
@@ -102,7 +102,7 @@ fn references(
     json!(serde_json::to_string(&out).unwrap())
 }
 
-fn remap_source_chapters(
+pub(crate) fn remap_source_chapters(
     raw: &Value,
     citations_json: &str,
     chapters: &HashMap<String, String>,
@@ -263,12 +263,7 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
         }
         if let Some(creation) = input.get("creationSettings").filter(|v| v.is_object()) {
             let start_id = mapped(creation, "startChapterId", &chapters);
-            let req = creation["requirement"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(10000)
-                .collect::<String>();
+            let req = creation["requirement"].as_str().unwrap_or("");
             let branch_mode = crate::continuation::normalize_branch_mode(
                 creation["branchMode"].as_str(),
             );
@@ -286,12 +281,7 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                 .filter(|n| *n > 0)
                 .map(|n| json!(n))
                 .unwrap_or(Value::Null);
-            let creation_req = row["creationRequirement"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(10000)
-                .collect::<String>();
+            let creation_req = row["creationRequirement"].as_str().unwrap_or("");
             let branch_mode = crate::continuation::normalize_branch_mode(
                 row["branchMode"].as_str(),
             );

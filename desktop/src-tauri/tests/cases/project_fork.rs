@@ -1,4 +1,4 @@
-use super::{import_novel, Fixture};
+use super::{import_novel, legacy_start, spawn_mock, wait_run, Fixture};
 use changyi_desktop::database;
 use serde_json::{json, Value};
 use std::fs;
@@ -11,7 +11,280 @@ fn export(f: &mut Fixture, project: &str) -> Value {
             Value::Null,
         )
         .unwrap();
-    serde_json::from_str(res["text"].as_str().unwrap()).unwrap()
+    let mut backup: Value = serde_json::from_str(res["text"].as_str().unwrap()).unwrap();
+    backup.as_object_mut().unwrap().remove("exportedAt");
+    backup
+}
+
+#[test]
+fn historical_direction_copies_a_resumable_isolated_snapshot() {
+    let mut f = Fixture::new();
+    let (source, chapters) = import_novel(
+        &mut f,
+        "旧书",
+        &[
+            ("第一章 路口", "原著前情"),
+            ("第二章 渡口", "🌙渡口"),
+            ("第三章 封侯", "ORIGINAL_FUTURE"),
+        ],
+    );
+    let source_path = format!("/api/projects/{source}");
+    let result = f
+        .request(
+            "POST",
+            &format!("{source_path}/plans"),
+            json!({"direction":"江南旧稿","summary":"沿水路南下"}),
+        )
+        .unwrap();
+    let plan = result["plan"]["id"].as_str().unwrap();
+    legacy_start(&f, plan, &chapters[1]);
+    let outline = json!({"index":1,"title":"过江","summary":"林舟过江","sourceRelation":"adapt","originalChapterRef":"LEGACY_REF","beats":[],"relatedThreads":[]});
+    f.db.execute(
+        "UPDATE ContinuationPlan SET creationRequirement='继续南下',refEndChapterNumber=3,outlineJson=? WHERE id=?",
+        [json!([outline]).to_string(), plan.to_owned()],
+    ).unwrap();
+    let other = f
+        .request(
+            "POST",
+            &format!("{source_path}/plans"),
+            json!({"direction":"OTHER_PLAN","summary":"另一方向"}),
+        )
+        .unwrap();
+    let other = other["plan"]["id"].as_str().unwrap();
+    for (draft, owner, index, body) in [
+        ("old-draft", plan, 1, "林舟过江。"),
+        ("next-draft", plan, 2, "林舟下船。"),
+        ("other-draft", other, 1, "OTHER_DRAFT"),
+    ] {
+        f.db.execute(
+            "INSERT INTO DraftChapter(id,projectId,planId,\"index\",title,content,outlineItemJson,continuityCheckJson,memoryUpdateStatus,updatedAt)
+             VALUES(?,?,?,?,'过江',?,?,?,'pending',1)",
+            rusqlite::params![draft, source, owner, index, body, outline.to_string(), r#"{"runId":"old-run"}"#],
+        ).unwrap();
+    }
+    for (entry, owner, content, current, previous) in [
+        ("prior", plan, "旧版创作记忆", false, None),
+        ("current", plan, "分支已在渡口找到信物", true, Some("prior")),
+        ("unrelated", other, "OTHER_MEMORY", true, None),
+    ] {
+        f.db.execute(
+            "INSERT INTO MemoryEntry(id,projectId,planId,layer,category,key,content,sourceChaptersJson,sourceCitationsJson,isUserEdited,isCurrent,supersedesId,updatedAt)
+             VALUES(?,?,?,'creation','timeline','信物',?,?,?,1,?,?,1)",
+            rusqlite::params![entry, source, owner, content, json!([chapters[1], chapters[2]]).to_string(),
+                json!([{"chapterId":chapters[1]},{"chapterId":chapters[2]}]).to_string(), current, previous],
+        ).unwrap();
+    }
+    let evidence = json!([
+        {"kind":"draft","draftId":"old-draft","excerpt":"过江","startOffset":2,"endOffset":4},
+        {"kind":"draft","draftId":"next-draft"},
+        {"kind":"memory","entryId":"current"},
+        {"kind":"chapter","chapterId":chapters[1]}
+    ]);
+    for (issue, status, refs) in [
+        ("keep", "accepted", evidence.clone()),
+        ("resolved", "resolved", evidence),
+        (
+            "future",
+            "open",
+            json!([{"kind":"chapter","chapterId":chapters[2]}]),
+        ),
+        (
+            "foreign",
+            "open",
+            json!([{"kind":"draft","draftId":"other-draft"}]),
+        ),
+    ] {
+        f.db.execute(
+            "INSERT INTO ContinuityIssue(id,projectId,draftId,category,severity,description,evidenceJson,status,updatedAt)
+             VALUES(?,?,'old-draft','时间','warning','过江时间不同',?,?,1)",
+            rusqlite::params![issue, source, refs.to_string(), status],
+        ).unwrap();
+    }
+    f.db.execute(
+        "INSERT INTO NativeWorkflow(id,projectId,kind,stepsJson,configJson,createdAt,updatedAt)
+         VALUES('history-workflow',?,'continue','[]','{}',1,1)",
+        [&source],
+    )
+    .unwrap();
+    let original = export(&mut f, &source);
+    let endpoint = format!("{source_path}/plans/{plan}/fork");
+    let body = json!({"name":"江南续稿","requestId":"copy"});
+    let fork = f.request("POST", &endpoint, body.clone()).unwrap();
+    assert_eq!(f.request("POST", &endpoint, body.clone()).unwrap(), fork);
+    assert!(f
+        .request(
+            "POST",
+            &endpoint,
+            json!({"name":"修改名称","requestId":"copy"})
+        )
+        .is_err());
+    assert_eq!(fork["stats"]["history"]["issuesSkipped"], 2);
+    assert_eq!(fork["stats"]["history"]["draftCount"], 2);
+    assert_eq!(export(&mut f, &source), original);
+    let pending = database::one(
+        &f.db,
+        "SELECT projectId,status FROM NativeWorkflow WHERE id='history-workflow'",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(pending, json!({"projectId":source,"status":"running"}));
+
+    let project = fork["project"]["id"].as_str().unwrap();
+    let copied = export(&mut f, project);
+    let mut another = Fixture::new();
+    let restored = another
+        .request("POST", "/api/projects/restore", copied.clone())
+        .unwrap();
+    let recovered = export(&mut another, restored["project"]["id"].as_str().unwrap());
+    for snapshot in [&copied, &recovered] {
+        let text = snapshot.to_string();
+        for excluded in [
+            "ORIGINAL_FUTURE",
+            "OTHER_PLAN",
+            "OTHER_DRAFT",
+            "OTHER_MEMORY",
+            "LEGACY_REF",
+            "old-run",
+        ] {
+            assert!(!text.contains(excluded), "{excluded} leaked");
+        }
+        assert_eq!(snapshot["chapters"].as_array().unwrap().len(), 2);
+        assert_eq!(snapshot["continuationPlans"].as_array().unwrap().len(), 1);
+        let plan = &snapshot["continuationPlans"][0];
+        assert_eq!(plan["firstChapterNumber"], 3);
+        assert_eq!(plan["branchMode"], "free");
+        assert_eq!(plan["continuationScope"], "project_end");
+        assert!(plan["refEndChapterNumber"].is_null());
+        assert_eq!(plan["startChapterId"], snapshot["chapters"][1]["id"]);
+        assert_eq!(plan["creationRequirement"], "继续南下");
+        assert_eq!(snapshot["creationSettings"]["requirement"], "继续南下");
+        let drafts = snapshot["draftChapters"].as_array().unwrap();
+        assert_eq!(drafts.len(), 2);
+        let first = drafts.iter().find(|row| row["index"] == 1).unwrap();
+        let next = drafts.iter().find(|row| row["index"] == 2).unwrap();
+        assert_ne!(first["id"], "old-draft");
+        assert_eq!(first["content"], "林舟过江。");
+        assert_eq!(next["content"], "林舟下船。");
+        assert_eq!(first["planId"], plan["id"]);
+        let entries = snapshot["memoryEntries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let current = entries.iter().find(|row| row["isCurrent"] == true).unwrap();
+        let prior = entries
+            .iter()
+            .find(|row| row["isCurrent"] == false)
+            .unwrap();
+        assert_eq!(current["planId"], plan["id"]);
+        assert_eq!(current["supersedesId"], prior["id"]);
+        assert_eq!(
+            current["citations"],
+            json!([{"chapterId":snapshot["chapters"][1]["id"]}])
+        );
+        let issues = snapshot["continuityIssues"].as_array().unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0]["status"], "accepted");
+        assert_eq!(issues[0]["draftId"], first["id"]);
+        assert_eq!(issues[0]["evidence"][0]["draftId"], first["id"]);
+        assert_eq!(issues[0]["evidence"][0]["startOffset"], 2);
+        assert_eq!(issues[0]["evidence"][1]["draftId"], next["id"]);
+        assert_eq!(issues[0]["evidence"][2]["entryId"], current["id"]);
+        assert_eq!(
+            issues[0]["evidence"][3]["chapterId"],
+            snapshot["chapters"][1]["id"]
+        );
+        assert_eq!(snapshot["memoryProposals"], json!([]));
+    }
+
+    let (base_url, prompts) = spawn_mock(vec![json!({"issues":[]}); 2]);
+    let profile = f.request("POST", "/api/model-profiles", json!({
+        "name":"测试模型","provider":"openai-compatible","model":"mock","baseUrl":base_url,"isLocal":true
+    })).unwrap();
+    let run = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({
+                "taskType":"continuity-check","profileId":profile["profile"]["id"],
+                "planId":copied["continuationPlans"][0]["id"],
+            }),
+        )
+        .unwrap();
+    let finished = wait_run(&mut f, run["runId"].as_str().unwrap());
+    assert_eq!(finished["status"], "done", "{finished}");
+    let prompts = prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    for prompt in prompts.iter() {
+        for included in [
+            "继续南下",
+            "分支已在渡口找到信物",
+            "林舟过江。",
+            "林舟下船。",
+        ] {
+            assert!(prompt.contains(included), "{included} missing");
+        }
+        for excluded in [
+            "ORIGINAL_FUTURE",
+            "OTHER_DRAFT",
+            "OTHER_MEMORY",
+            "LEGACY_REF",
+        ] {
+            assert!(!prompt.contains(excluded), "{excluded} leaked");
+        }
+    }
+    assert_eq!(export(&mut f, &source), original);
+}
+
+#[test]
+fn historical_copy_rejects_unconfirmed_start_and_numbering_and_rolls_back() {
+    let mut f = Fixture::new();
+    let (source, chapters) = import_novel(
+        &mut f,
+        "旧书",
+        &[("第一章", "序"), ("第二章", "渡口"), ("第三章", "归途")],
+    );
+    let plans = format!("/api/projects/{source}/plans");
+    let result = f
+        .request(
+            "POST",
+            &plans,
+            json!({"direction":"旧方向","summary":"旧构思"}),
+        )
+        .unwrap();
+    let plan = result["plan"]["id"].as_str().unwrap();
+    let endpoint = format!("{plans}/{plan}/fork");
+    let body = json!({"name":"独立项目","requestId":"retry"});
+    assert!(f
+        .request("POST", &endpoint, body.clone())
+        .unwrap_err()
+        .contains("历史分支"));
+    legacy_start(&f, plan, "missing");
+    assert!(f
+        .request("POST", &endpoint, body.clone())
+        .unwrap_err()
+        .contains("分叉章"));
+    legacy_start(&f, plan, &chapters[0]);
+    assert!(f
+        .request("POST", &endpoint, body.clone())
+        .unwrap_err()
+        .contains("章号"));
+    legacy_start(&f, plan, &chapters[1]);
+    f.db.execute_batch(
+        "CREATE TRIGGER reject_history BEFORE INSERT ON ContinuationPlan
+         BEGIN SELECT RAISE(ABORT,'模拟复制失败'); END;",
+    )
+    .unwrap();
+    assert!(f
+        .request("POST", &endpoint, body.clone())
+        .unwrap_err()
+        .contains("模拟复制失败"));
+    let projects = f.request("GET", "/api/projects", Value::Null).unwrap();
+    assert_eq!(projects["projects"].as_array().unwrap().len(), 1);
+    assert!(fs::read_dir(f.dir.path()).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".fork-")));
+    f.db.execute_batch("DROP TRIGGER reject_history;").unwrap();
+    assert!(f.request("POST", &endpoint, body).is_ok());
 }
 
 #[test]

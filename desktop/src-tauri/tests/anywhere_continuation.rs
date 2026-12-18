@@ -208,7 +208,7 @@ fn creation_settings_snapshot_numbering_and_restore_preserve_scope() {
     assert_eq!(default_cfg["startChapterNumber"], 4);
     assert_eq!(default_cfg["isDefaultLastChapter"], true);
 
-    // 校验非法章节与超长要求
+    // 校验非法章节与要求字段类型。
     assert!(f
         .request(
             "PATCH",
@@ -220,23 +220,26 @@ fn creation_settings_snapshot_numbering_and_restore_preserve_scope() {
         .request(
             "PATCH",
             &format!("/api/projects/{project}/creation"),
-            json!({"requirement": "字".repeat(10001)})
+            json!({"requirement": 10001})
         )
         .is_err());
 
-    // 设置中间起点第2章与创作要求
+    let requirement = format!("{}\n第2章后林舟不赴京城，改道江南追查令牌来历。", "保留伏笔。\n".repeat(2100));
+    let updated_requirement = format!("{requirement}\n新的要求");
+    // 设置中间起点第2章并保存超过一万字的创作要求。
     let saved = f
         .request(
             "PATCH",
             &format!("/api/projects/{project}/creation"),
             json!({
                 "startChapterId": ch[1],
-                "requirement": "第2章后林舟不赴京城，改道江南追查令牌来历。"
+                "requirement": requirement
             }),
         )
         .unwrap()["creation"]
         .clone();
     assert_eq!(saved["startChapterId"], ch[1]);
+    assert_eq!(saved["requirement"], requirement);
     assert_eq!(saved["startChapterNumber"], 2);
     assert_eq!(saved["isDefaultLastChapter"], false);
 
@@ -254,16 +257,16 @@ fn creation_settings_snapshot_numbering_and_restore_preserve_scope() {
     assert_eq!(plan_a["startChapterNumber"], 4);
     assert_eq!(plan_a["firstChapterNumber"], 5);
     assert_eq!(plan_a["isBranch"], false);
-    assert_eq!(
-        plan_a["creationRequirement"],
-        "第2章后林舟不赴京城，改道江南追查令牌来历。"
-    );
+    assert_eq!(plan_a["creationRequirement"], requirement);
+    let scope = CreationScope::from_plan(&f.db, &project, plan_a["id"].as_str().unwrap()).unwrap();
+    let ctx = context::build_scoped(&f.db, &project, 1, "江南", &scope).unwrap();
+    assert!(ctx.text.contains(&requirement));
 
     // 修改项目级配置不影响已创建方向快照
     f.request(
         "PATCH",
         &format!("/api/projects/{project}/creation"),
-        json!({"startChapterId": ch[2], "requirement": "新的要求"}),
+        json!({"startChapterId": ch[2], "requirement": updated_requirement}),
     )
     .unwrap();
     let plan_a_after = f
@@ -275,10 +278,7 @@ fn creation_settings_snapshot_numbering_and_restore_preserve_scope() {
         .unwrap()["plan"]
         .clone();
     assert_eq!(plan_a_after["startChapterNumber"], 4);
-    assert_eq!(
-        plan_a_after["creationRequirement"],
-        "第2章后林舟不赴京城，改道江南追查令牌来历。"
-    );
+    assert_eq!(plan_a_after["creationRequirement"], requirement);
 
     // 写入原著与创作记忆，验证导出与恢复保持所有作用域字段及章节映射
     f.request(
@@ -333,7 +333,7 @@ fn creation_settings_snapshot_numbering_and_restore_preserve_scope() {
         .unwrap()["creation"]
         .clone();
     assert_eq!(restored_creation["startChapterNumber"], 3);
-    assert_eq!(restored_creation["requirement"], "新的要求");
+    assert_eq!(restored_creation["requirement"], updated_requirement);
 
     let restored_plans = f
         .request("GET", &format!("/api/projects/{restored}/plans"), Value::Null)
@@ -342,6 +342,7 @@ fn creation_settings_snapshot_numbering_and_restore_preserve_scope() {
         .unwrap()
         .clone();
     assert_eq!(restored_plans[0]["startChapterNumber"], 4);
+    assert_eq!(restored_plans[0]["creationRequirement"], requirement);
     assert_eq!(restored_plans[0]["firstChapterNumber"], 5);
     assert_eq!(restored_plans[0]["isBranch"], false);
 

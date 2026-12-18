@@ -5,6 +5,7 @@ import { notify } from "@/components/operation-prompt";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   Compass,
   FileText,
   Loader2,
@@ -65,7 +66,7 @@ import type { TaskSummary } from "@/lib/ai/tasks/registry";
 import { toneClass } from "@/lib/domain";
 import { REQUIREMENT_HINT, requirementMet } from "@/lib/ai/requirements";
 import { stageMetaOf, stageStatusOf } from "@/lib/ai/progress-view";
-import { ProjectFork, type ForkOrigin } from "./project-fork";
+import { HistoryFork, ProjectFork, type ForkOrigin } from "./project-fork";
 import { ProjectNav } from "@/components/projects/project-nav";
 import { CloudAuthorizeDialog } from "@/components/projects/cloud-authorize-dialog";
 import { ContinuationResults } from "@/components/projects/continuation-results";
@@ -93,6 +94,7 @@ const PRODUCED_LABEL: Record<string, string> = {
 type Editing = { planId: string; items: OutlineItem[] };
 
 function EndingSettings({ projectId, initial, disabled }: { projectId: string; initial: string; disabled: boolean }) {
+  const [expanded, setExpanded] = useState(true);
   const [saved, setSaved] = useState(initial);
   const [value, setValue] = useState(initial);
   const [saving, setSaving] = useState(false);
@@ -116,14 +118,35 @@ function EndingSettings({ projectId, initial, disabled }: { projectId: string; i
   }
   return <Card aria-label="创作起点与要求配置">
     <CardContent className="space-y-3 py-4">
-      <Label htmlFor="ending-requirement">创作要求（可选）</Label>
-      <Textarea id="ending-requirement" value={value} disabled={saving || disabled} onChange={e => setValue(e.target.value)} />
       <div className="flex items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">要求只用于之后新建的方向，已有方向和草稿保持原有要求。</p>
-        <Button disabled={saving || disabled || value === saved} onClick={() => void save()}>保存配置</Button>
+        <Label htmlFor="ending-requirement">创作要求（可选）</Label>
+        <Button type="button" variant="ghost" size="sm" aria-expanded={expanded} aria-controls="ending-requirement-editor"
+          onClick={() => setExpanded(!expanded)}>
+          {expanded ? "收起创作要求" : "展开创作要求"}
+        </Button>
+      </div>
+      {!expanded && value !== saved && <p className="text-xs text-muted-foreground">有未保存的修改</p>}
+      <div id="ending-requirement-editor" hidden={!expanded} className="space-y-3">
+        <Textarea id="ending-requirement" className="max-h-40 resize-none overflow-y-auto" value={value}
+          disabled={saving || disabled} onChange={e => setValue(e.target.value)} />
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-sm text-muted-foreground">要求只用于之后新建的方向，已有方向和草稿保持原有要求。</p>
+          <Button disabled={saving || disabled || value === saved} onClick={() => void save()}>保存配置</Button>
+        </div>
       </div>
     </CardContent>
   </Card>;
+}
+
+function PlanText({ label, text }: { label: string; text: string }) {
+  return <details className="group rounded-md border bg-muted/30 text-sm text-muted-foreground">
+    <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md px-3 py-2 focus-visible:outline-2 focus-visible:outline-ring">
+      <ChevronDown className="size-4 shrink-0 group-open:rotate-180" aria-hidden />
+      <span className="shrink-0 font-medium text-foreground">{label}</span>
+      <span className="min-w-0 truncate group-open:hidden">{summarizeRequirement(text)}</span>
+    </summary>
+    <p className="px-3 pb-3 break-words whitespace-pre-wrap">{text}</p>
+  </details>;
 }
 
 export function ContinuationPanel({
@@ -934,15 +957,10 @@ export function ContinuationPanel({
 
                       <p className="font-medium">{plan.direction}</p>
                       {plan.creationRequirement && (
-                        <p className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                          <span className="font-medium text-foreground">创作要求：</span>
-                          {summarizeRequirement(plan.creationRequirement, 140)}
-                        </p>
+                        <PlanText label="创作要求" text={plan.creationRequirement} />
                       )}
                       {plan.summary && (
-                        <p className="text-sm whitespace-pre-wrap text-muted-foreground">
-                          {plan.summary}
-                        </p>
+                        <PlanText label="方向文档" text={plan.summary} />
                       )}
 
                       {plan.relatedThreads.length > 0 && (
@@ -956,6 +974,7 @@ export function ContinuationPanel({
                       )}
 
                       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        {plan.isBranch && !origin && <HistoryFork projectId={projectId} plan={plan} />}
                         <Button variant="ghost" size="sm" disabled={runActive || actingPlan === plan.id}
                           onClick={() => setDirectionEditor({ plan })}>
                           <Pencil className="size-4" />
