@@ -354,6 +354,38 @@ fn insert_or_supersede_memory(
 }
 
 /// 将中间起点分支作品合并为独立新项目（原著前段 + 分支全部新章 + 起点前原著记忆 + 本分支创作记忆），不改动原项目任何数据。
+pub(crate) struct Prefix<'a> {
+    pub text: String,
+    pub offset: i64,
+    pub chapter_map: HashMap<String, String>,
+    pub rows: Vec<(String, &'a Value, i64, i64, i64)>,
+}
+
+pub(crate) fn build_prefix(prefix_chapters: &[Value]) -> Prefix<'_> {
+    let mut text = String::new();
+    let mut offset = 0i64;
+    let mut chapter_map = HashMap::<String, String>::new();
+    let mut prefix_rows = Vec::new();
+    for (idx, chapter) in prefix_chapters.iter().enumerate() {
+        let new_chapter_id = id();
+        if let Some(old_id) = chapter["id"].as_str() {
+            chapter_map.insert(old_id.to_string(), new_chapter_id.clone());
+        }
+        let heading = format!("{}\n", crate::chapter_titles::original_title(chapter));
+        text.push_str(&heading);
+        offset += heading.encode_utf16().count() as i64;
+        let start = offset;
+        let content = chapter["content"].as_str().unwrap_or("");
+        text.push_str(content);
+        offset += content.encode_utf16().count() as i64;
+        let end = offset;
+        text.push_str("\n\n");
+        offset += 2;
+        prefix_rows.push((new_chapter_id, chapter, idx as i64 + 1, start, end));
+    }
+    Prefix { text, offset, chapter_map, rows: prefix_rows }
+}
+
 pub(crate) fn fork_to_project(
     db: &mut Connection,
     root: &Path,
@@ -445,27 +477,7 @@ pub(crate) fn fork_to_project(
 
     let new_project_id = id();
     let source_id = id();
-    let mut text = String::new();
-    let mut offset = 0i64;
-    let mut chapter_map = HashMap::<String, String>::new();
-    let mut prefix_rows = Vec::new();
-    for (idx, chapter) in prefix_chapters.iter().enumerate() {
-        let new_chapter_id = id();
-        if let Some(old_id) = chapter["id"].as_str() {
-            chapter_map.insert(old_id.to_string(), new_chapter_id.clone());
-        }
-        let heading = format!("{}\n", crate::chapter_titles::original_title(chapter));
-        text.push_str(&heading);
-        offset += heading.encode_utf16().count() as i64;
-        let start = offset;
-        let content = chapter["content"].as_str().unwrap_or("");
-        text.push_str(content);
-        offset += content.encode_utf16().count() as i64;
-        let end = offset;
-        text.push_str("\n\n");
-        offset += 2;
-        prefix_rows.push((new_chapter_id, chapter, idx as i64 + 1, start, end));
-    }
+    let Prefix { mut text, mut offset, chapter_map, rows: prefix_rows } = build_prefix(prefix_chapters);
     let last_prefix_number = prefix_chapters
         .iter()
         .filter_map(|c| c["normalizedIndex"].as_i64())

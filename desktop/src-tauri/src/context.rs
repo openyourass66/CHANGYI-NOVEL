@@ -152,30 +152,19 @@ fn is_within_start(
             .all(|cid| chapter_order.get(cid).is_some_and(|&idx| idx <= start_pos))
 }
 
-fn find_ancestor_within_start(
-    row: &Value,
-    by_id: &HashMap<String, Value>,
-    chapter_order: &HashMap<String, usize>,
-    start_pos: usize,
-) -> Option<Value> {
-    let mut current = row;
+pub(crate) fn original_versions<'a>(
+    row: &'a Value,
+    by_id: &'a HashMap<&'a str, &'a Value>,
+) -> impl Iterator<Item = &'a Value> {
     let mut seen = HashSet::new();
-    for _ in 0..100 {
-        let prev_id = current["supersedesId"].as_str()?;
-        if !seen.insert(prev_id.to_string()) {
-            return None;
-        }
-        let prev = by_id.get(prev_id)?;
-        if prev["layer"].as_str().unwrap_or("original") != "original" {
-            return None;
-        }
-        let sources = source_chapters(prev);
-        if is_within_start(&sources, chapter_order, start_pos) {
-            return Some(prev.clone());
-        }
-        current = prev;
-    }
-    None
+    std::iter::successors(Some(row), move |current| {
+        let previous = current["supersedesId"].as_str()?;
+        by_id.get(previous).copied()
+    })
+    .take_while(move |item| {
+        item["layer"].as_str().unwrap_or("original") == "original"
+            && seen.insert(item["id"].as_str())
+    })
 }
 
 fn select_relevant_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
@@ -310,9 +299,9 @@ pub fn build_scoped(
         "SELECT * FROM MemoryEntry WHERE projectId=? ORDER BY updatedAt DESC,id",
         &[json!(project_id)],
     )?;
-    let by_id: HashMap<String, Value> = all_rows
+    let by_id: HashMap<_, _> = all_rows
         .iter()
-        .filter_map(|row| Some((row["id"].as_str()?.to_string(), row.clone())))
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
         .collect();
 
     let mut fact_pool = Vec::new();
@@ -345,8 +334,12 @@ pub fn build_scoped(
         if is_within_start(&sources, &chapter_order, pos) {
             fact_pool.push(row.clone());
         } else {
-            if let Some(ancestor) = find_ancestor_within_start(row, &by_id, &chapter_order, pos) {
-                fact_pool.push(ancestor);
+            if let Some(ancestor) = original_versions(row, &by_id)
+                .skip(1)
+                .take(100)
+                .find(|prev| is_within_start(&source_chapters(prev), &chapter_order, pos))
+            {
+                fact_pool.push(ancestor.clone());
             }
             reference_pool.push(row.clone());
         }
