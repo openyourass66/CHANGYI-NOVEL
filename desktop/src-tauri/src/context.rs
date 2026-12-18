@@ -287,7 +287,15 @@ pub fn build_scoped(
         Some(pos) => (&chapters[..=pos], &chapters[pos + 1..]),
         None => (&[], &chapters[..]),
     };
-    let is_middle_start = !after_chapters.is_empty();
+    // A later merge must not turn a saved ending into a reference-based branch.
+    let advanced_ending = if let Some(plan_id) = scope.plan_id.as_deref().filter(|_| !after_chapters.is_empty()) {
+        !query(db, "SELECT id FROM ContinuationPlan WHERE id=? AND projectId=? AND continuationScope='project_end'",
+            &[json!(plan_id), json!(project_id)])?.is_empty()
+    } else {
+        false
+    };
+    let is_middle_start = !advanced_ending && !after_chapters.is_empty();
+    let chapters = if advanced_ending { before_chapters } else { chapters.as_slice() };
     let chapter_order: HashMap<String, usize> = chapters
         .iter()
         .enumerate()
@@ -322,7 +330,7 @@ pub fn build_scoped(
             }
             continue;
         }
-        if !is_middle_start {
+        if after_chapters.is_empty() {
             fact_pool.push(row.clone());
             continue;
         }
@@ -449,7 +457,7 @@ pub fn build_scoped(
         let req_heading = if follow_mainline {
             "【创作要求（起点之后优先遵循；请在尽量沿用原著主线骨架的基础上落实本要求，不得推翻起点之前的原著事实）】"
         } else {
-            "【创作要求（起点之后最高优先级；不得推翻起点之前的原著事实）】"
+            "【创作要求（用于后续情节，提纲和线索不代表已发生的事实；不得推翻已有正文和记忆）】"
         };
         blocks.push(format!("{req_heading}\n{}", scope.requirement.trim()));
     }

@@ -195,6 +195,7 @@ fn archived_branch_work_merges_once_and_rejects_stale_numbering() {
     let project = response["project"]["id"].as_str().unwrap();
     let plans = format!("/api/projects/{project}/plans");
     let mut archived = Vec::new();
+    let mut plan_ids = Vec::new();
     for direction in ["西行", "东归"] {
         let res = f
             .request(
@@ -205,6 +206,7 @@ fn archived_branch_work_merges_once_and_rejects_stale_numbering() {
             .unwrap();
         let plan = &res["plan"];
         assert_eq!(plan["firstChapterNumber"], 2);
+        plan_ids.push(plan["id"].as_str().unwrap().to_owned());
         let at = database::now();
         database::execute(&f.db,r#"INSERT INTO DraftChapter(id,projectId,planId,"index",title,content,createdAt,updatedAt) VALUES(?,?,?,1,'启程',?,?,?)"#,
             &[json!(database::id()),json!(project),plan["id"].clone(),json!(direction),json!(at),json!(at)]).unwrap();
@@ -219,6 +221,11 @@ fn archived_branch_work_merges_once_and_rejects_stale_numbering() {
         f.request("POST", &first, body.clone()).unwrap()["alreadyMerged"],
         true
     );
+    let scope = changyi_desktop::context::CreationScope::from_plan(&f.db, project, &plan_ids[1]).unwrap();
+    let ctx = changyi_desktop::context::build_scoped(&f.db, project, 3, "西行", &scope).unwrap();
+    assert!(!ctx.is_middle_start);
+    assert_eq!(ctx.chapter_count, 1);
+    assert!(!ctx.text.contains("西行"));
     let second = format!("/api/works/{}", archived[1]);
     let detail = f.request("GET", &second, Value::Null).unwrap();
     assert_eq!(detail["work"]["continuationScope"], "fork_end");

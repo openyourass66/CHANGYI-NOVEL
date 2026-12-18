@@ -75,12 +75,16 @@ export type ContinuationPlanView = {
   creationRequirement?: string;
   branchMode?: BranchMode;
   refEndChapterNumber?: number | null;
+  continuationScope?: "project_end" | null;
   isBranch?: boolean;
   createdAt: string;
   updatedAt: string;
 };
 
-export function formatPlanStartLabel(plan: Pick<ContinuationPlanView, "startChapterNumber" | "startChapterTitle" | "isBranch">): string {
+export function formatPlanStartLabel(plan: Pick<ContinuationPlanView, "startChapterNumber" | "startChapterTitle" | "isBranch" | "firstChapterNumber" | "continuationScope">): string {
+  if (plan.continuationScope === "project_end" && plan.firstChapterNumber) {
+    return `从第 ${plan.firstChapterNumber} 章开始`;
+  }
   if (plan.startChapterNumber && plan.startChapterNumber > 0) {
     return plan.isBranch
       ? `从第 ${plan.startChapterNumber} 章开始（创作分支）`

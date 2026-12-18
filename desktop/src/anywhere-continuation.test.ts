@@ -9,6 +9,7 @@ import { formatMemoryScopeLabel } from "@/lib/memory-view";
 describe("anywhere continuation view helpers", () => {
   it("formats legacy, last-chapter, and branch plan start labels", () => {
     expect(formatPlanStartLabel({})).toBe("全书末尾续写");
+    expect(formatPlanStartLabel({ continuationScope: "project_end", startChapterNumber: 30, firstChapterNumber: 31 })).toBe("从第 31 章开始");
     expect(
       formatPlanStartLabel({
         startChapterNumber: 12,
