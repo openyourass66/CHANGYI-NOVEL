@@ -115,18 +115,63 @@ pub fn request_tracked(
     )
 }
 
-fn is_official_deepseek(base_url: &str) -> bool {
+pub(crate) fn is_official_deepseek(base_url: &str) -> bool {
     url::Url::parse(base_url)
         .ok()
         .is_some_and(|url| url.host_str() == Some("api.deepseek.com"))
 }
 
-fn is_truncated_reason(reason: &str) -> bool {
+pub(crate) fn is_deepseek_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("deepseek")
+}
+
+pub(crate) fn is_truncated_reason(reason: &str) -> bool {
     matches!(reason, "length" | "max_tokens")
 }
 
+pub(crate) fn response_content<'a>(provider: &str, data: &'a Value) -> (Option<&'a str>, &'a str) {
+    let finish_reason = if provider == "anthropic" {
+        data["stop_reason"].as_str().unwrap_or("")
+    } else {
+        data["choices"][0]["finish_reason"].as_str().unwrap_or("")
+    };
+    let content = if provider == "anthropic" {
+        data["content"]
+            .as_array()
+            .and_then(|items| items.iter().find_map(|item| item["text"].as_str()))
+    } else {
+        data["choices"][0]["message"]["content"].as_str()
+    }
+    .filter(|value| !value.trim().is_empty());
+    (content, finish_reason)
+}
+
+pub(crate) fn has_reasoning_content(provider: &str, data: &Value) -> bool {
+    if provider == "anthropic" {
+        data["content"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["type"] == "thinking"
+                    && item["thinking"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())
+            })
+        })
+    } else {
+        ["reasoning_content", "reasoning"].iter().any(|key| {
+            data["choices"][0]["message"][key]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    }
+}
+
 fn outline_output_limits(profile: &Profile, official_deepseek: bool, max_tokens: u32) -> (u32, u32) {
-    if official_deepseek && matches!(profile.model.as_str(), "deepseek-flash" | "deepseek-v4-pro") {
+    if official_deepseek
+        && matches!(
+            profile.model.as_str(),
+            "deepseek-flash" | "deepseek-v4-pro" | "deepseek-v4.1-flash"
+        )
+    {
         (max_tokens.max(16_384), max_tokens.max(32_768))
     } else {
         (max_tokens, max_tokens)
@@ -169,9 +214,11 @@ fn request_inner(
         _ => (max_tokens, max_tokens),
     };
     let mut disable_thinking = false;
+    let mut thinking_fallback_used = false;
     let mut effective_max_tokens = initial_tokens;
     let mut last_error = String::new();
-    for attempt in 0..2 {
+    let mut attempt = 0;
+    while attempt < 2 {
         let request = if profile.provider == "anthropic" {
             client
                 .post(format!("{}/v1/messages", profile.base_url))
@@ -218,6 +265,15 @@ fn request_inner(
         }
         let text = text_result.map_err(|e| format!("读取模型响应失败：{e}"))?;
         if !status.is_success() {
+            if disable_thinking
+                && !official_deepseek
+                && !thinking_fallback_used
+                && matches!(status.as_u16(), 400 | 422)
+            {
+                disable_thinking = false;
+                thinking_fallback_used = true;
+                continue;
+            }
             return Err(format!(
                 "模型接口返回 {}：{}",
                 status.as_u16(),
@@ -225,23 +281,11 @@ fn request_inner(
             ));
         }
         let data: Value = serde_json::from_str(&text).map_err(|_| "模型响应不是有效 JSON。")?;
-        let finish_reason = if profile.provider == "anthropic" {
-            data["stop_reason"].as_str().unwrap_or("")
-        } else {
-            data["choices"][0]["finish_reason"].as_str().unwrap_or("")
-        };
-        let content = if profile.provider == "anthropic" {
-            data["content"]
-                .as_array()
-                .and_then(|items| items.iter().find_map(|item| item["text"].as_str()))
-        } else {
-            data["choices"][0]["message"]["content"].as_str()
-        };
-        let content = content.filter(|value| !value.trim().is_empty());
+        let (content, finish_reason) = response_content(&profile.provider, &data);
         let truncated = is_truncated_reason(finish_reason);
         if truncated && attempt == 0 && matches!(task, "draft" | "outline") {
             effective_max_tokens = retry_tokens;
-            disable_thinking = official_deepseek;
+            disable_thinking = official_deepseek || is_deepseek_model(&profile.model);
             let instruction = if task == "outline" {
                 "保留原要求的本篇范围、指定章数和原著对照关系。精简每章概要和关键节拍，去掉解释与重复描述。直接返回完整的章纲 JSON，不写正文。"
             } else {
@@ -250,28 +294,33 @@ fn request_inner(
             messages[1]["content"] = json!(format!(
                 "{prompt}\n\n【重试要求】上一次输出达到长度上限。{instruction}"
             ));
+            attempt += 1;
             continue;
         }
         let Some(content) = content else {
+            let empty_err = if truncated {
+                truncation_error(task, true)
+            } else if finish_reason == "content_filter" {
+                "模型未返回正文：内容被模型服务过滤。"
+            } else if has_reasoning_content(&profile.provider, &data) {
+                "模型仅返回了思考过程，未输出正文内容；请重试或切换非推理模型。"
+            } else {
+                "模型响应缺少内容。"
+            };
             if attempt == 0
-                && official_deepseek
+                && (official_deepseek || is_deepseek_model(&profile.model))
                 && !["content_filter", "aborted"].contains(&finish_reason)
             {
+                last_error = empty_err.into();
                 disable_thinking = true;
                 effective_max_tokens = effective_max_tokens.max(8192);
                 messages[1]["content"] = json!(format!(
                     "{prompt}\n\n请直接输出非空 JSON 对象，以 {{ 开始、以 }} 结束；不要解释。"
                 ));
+                attempt += 1;
                 continue;
             }
-            return Err(if truncated {
-                truncation_error(task, true)
-            } else if finish_reason == "content_filter" {
-                "模型未返回正文：内容被模型服务过滤。"
-            } else {
-                "模型响应缺少内容。"
-            }
-            .into());
+            return Err(empty_err.into());
         };
         if truncated {
             return Err(truncation_error(task, false).into());
@@ -296,6 +345,7 @@ fn request_inner(
                     messages.push(json!({"role":"assistant","content":content.chars().take(4000).collect::<String>()}));
                     messages.push(json!({"role":"user","content":format!("上一次输出无法解析：{last_error}。请仅重新输出符合要求的 JSON 对象。")}));
                 }
+                attempt += 1;
             }
         }
     }
@@ -363,7 +413,7 @@ mod tests {
         let address = "127.0.0.1:1".parse().unwrap();
         let mut profile = mock_profile("openai-compatible", address);
         assert_eq!(outline_output_limits(&profile, true, 8192), (8192, 8192));
-        for model in ["deepseek-flash", "deepseek-v4-pro"] {
+        for model in ["deepseek-flash", "deepseek-v4-pro", "deepseek-v4.1-flash"] {
             profile.model = model.into();
             assert_eq!(outline_output_limits(&profile, false, 8192), (8192, 8192));
             assert_eq!(outline_output_limits(&profile, true, 8192), (16_384, 32_768));

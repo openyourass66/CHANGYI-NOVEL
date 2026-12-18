@@ -300,51 +300,7 @@ fn test_connection(db: &Connection, root: &Path, profile_id: &str) -> Result<Val
         .build()
         .map_err(|e| format!("无法初始化网络请求：{e}"))?;
     let prompt = "回复“ok”两个字符即可。";
-    let usage_id = crate::token_usage::unscoped(db, model)?;
-    let result = (|| -> Result<String> {
-        let request = if provider == "anthropic" {
-            client.post(format!("{}/v1/messages",base.trim_end_matches('/')))
-                .header("x-api-key",secret.as_deref().unwrap_or(""))
-                .header("anthropic-version","2023-06-01")
-                .json(&json!({"model":model,"max_tokens":16,"messages":[{"role":"user","content":prompt}],"temperature":0}))
-        } else {
-            let request=client.post(format!("{}/chat/completions",base.trim_end_matches('/')))
-                .json(&json!({"model":model,"messages":[{"role":"user","content":prompt}],"max_tokens":16,"temperature":0}));
-            if let Some(secret) = &secret {
-                request.bearer_auth(secret)
-            } else {
-                request
-            }
-        };
-        let response = request
-            .send()
-            .map_err(|e| format!("无法连接模型接口：{e}"))?;
-        let status = response.status();
-        let content = response
-            .text()
-            .map_err(|e| format!("读取模型响应失败：{e}"))?;
-        let usage_data = serde_json::from_str::<Value>(&content).unwrap_or(Value::Null);
-        crate::token_usage::finish(db, &usage_id, &usage_data, provider)?;
-        if !status.is_success() {
-            return Err(format!(
-                "模型接口返回 {}：{}",
-                status.as_u16(),
-                content.chars().take(300).collect::<String>()
-            ));
-        }
-        let data: Value = serde_json::from_str(&content).map_err(|_| "模型响应不是有效 JSON。")?;
-        let sample = if provider == "anthropic" {
-            data["content"]
-                .as_array()
-                .and_then(|rows| rows.iter().find_map(|row| row["text"].as_str()))
-        } else {
-            data["choices"][0]["message"]["content"].as_str()
-        };
-        sample
-            .filter(|value| !value.trim().is_empty())
-            .map(str::to_string)
-            .ok_or("模型响应缺少内容。".into())
-    })();
+    let result = probe_connection(db, &client, provider, model, base, secret.as_deref(), prompt);
     let note = match &result {
         Ok(_) => format!("✓ 正常：{model} 响应正常"),
         Err(error) => format!("✗ 失败：{error}"),
@@ -360,4 +316,281 @@ fn test_connection(db: &Connection, root: &Path, profile_id: &str) -> Result<Val
         ],
     )?;
     result.map(|sample| json!({"ok":true,"sample":sample.chars().take(120).collect::<String>()}))
+}
+
+fn send_probe(
+    db: &Connection,
+    client: &reqwest::blocking::Client,
+    provider: &str,
+    model: &str,
+    base: &str,
+    secret: Option<&str>,
+    prompt: &str,
+    max_tokens: u32,
+    disable_thinking: bool,
+) -> std::result::Result<(reqwest::StatusCode, String), String> {
+    let usage_id = crate::token_usage::unscoped(db, model)?;
+    let request = if provider == "anthropic" {
+        client
+            .post(format!("{}/v1/messages", base.trim_end_matches('/')))
+            .header("x-api-key", secret.unwrap_or(""))
+            .header("anthropic-version", "2023-06-01")
+            .json(&json!({
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0
+            }))
+    } else {
+        let mut body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0
+        });
+        if disable_thinking {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        let request = client
+            .post(format!("{}/chat/completions", base.trim_end_matches('/')))
+            .json(&body);
+        if let Some(secret) = secret {
+            request.bearer_auth(secret)
+        } else {
+            request
+        }
+    };
+    let response = match request.send() {
+        Ok(response) => response,
+        Err(e) => {
+            crate::token_usage::finish(db, &usage_id, &Value::Null, provider)?;
+            return Err(format!("无法连接模型接口：{e}"));
+        }
+    };
+    let status = response.status();
+    let content = response
+        .text()
+        .map_err(|e| format!("读取模型响应失败：{e}"))?;
+    let usage_data = serde_json::from_str::<Value>(&content).unwrap_or(Value::Null);
+    crate::token_usage::finish(db, &usage_id, &usage_data, provider)?;
+    Ok((status, content))
+}
+
+fn empty_probe_error(provider: &str, data: &Value, finish_reason: &str) -> String {
+    if crate::model::is_truncated_reason(finish_reason) {
+        "模型输出达到长度上限，未返回正文内容（若使用推理模型，可能思考过程耗尽了输出上限）。"
+    } else if finish_reason == "content_filter" {
+        "模型未返回内容：内容被模型服务过滤。"
+    } else if crate::model::has_reasoning_content(provider, data) {
+        "模型仅返回了思考过程，未输出正文内容。"
+    } else {
+        "模型响应缺少内容。"
+    }
+    .into()
+}
+
+fn probe_connection(
+    db: &Connection,
+    client: &reqwest::blocking::Client,
+    provider: &str,
+    model: &str,
+    base: &str,
+    secret: Option<&str>,
+    prompt: &str,
+) -> Result<String> {
+    let official_deepseek = crate::model::is_official_deepseek(base);
+    let deepseek_like = official_deepseek || crate::model::is_deepseek_model(model);
+    let (status, content) = send_probe(db, client, provider, model, base, secret, prompt, 512, false)?;
+    if !status.is_success() {
+        return Err(format!(
+            "模型接口返回 {}：{}",
+            status.as_u16(),
+            content.chars().take(300).collect::<String>()
+        ));
+    }
+    let data: Value = serde_json::from_str(&content).map_err(|_| "模型响应不是有效 JSON。")?;
+    let (sample, finish_reason) = crate::model::response_content(provider, &data);
+    if let Some(sample) = sample {
+        return Ok(sample.to_string());
+    }
+    let first_error = empty_probe_error(provider, &data, finish_reason);
+    let should_retry = !["content_filter", "aborted"].contains(&finish_reason)
+        && (crate::model::is_truncated_reason(finish_reason)
+            || crate::model::has_reasoning_content(provider, &data)
+            || deepseek_like);
+    if !should_retry {
+        return Err(first_error);
+    }
+
+    let disable_thinking = provider != "anthropic" && deepseek_like;
+    let (status, content) =
+        send_probe(db, client, provider, model, base, secret, prompt, 2048, disable_thinking)?;
+    let (status, content) =
+        if !status.is_success() && disable_thinking && !official_deepseek && matches!(status.as_u16(), 400 | 422) {
+            send_probe(db, client, provider, model, base, secret, prompt, 2048, false)?
+        } else {
+            (status, content)
+        };
+    if !status.is_success() {
+        return Err(if disable_thinking && !official_deepseek && matches!(status.as_u16(), 400 | 422) {
+            first_error
+        } else {
+            format!(
+                "模型接口返回 {}：{}",
+                status.as_u16(),
+                content.chars().take(300).collect::<String>()
+            )
+        });
+    }
+    let data: Value = serde_json::from_str(&content).map_err(|_| "模型响应不是有效 JSON。")?;
+    let (sample, finish_reason) = crate::model::response_content(provider, &data);
+    sample
+        .map(str::to_string)
+        .ok_or_else(|| empty_probe_error(provider, &data, finish_reason))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    fn read_http_body(stream: &mut std::net::TcpStream) -> Value {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut input = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let count = stream.read(&mut chunk).unwrap();
+            assert!(count > 0);
+            input.extend_from_slice(&chunk[..count]);
+            if let Some(end) = input.windows(4).position(|value| value == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&input[..end]).to_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap();
+                if input.len() < end + 4 + length {
+                    continue;
+                }
+                return serde_json::from_slice(&input[end + 4..end + 4 + length]).unwrap();
+            }
+        }
+    }
+
+    fn write_http(stream: &mut std::net::TcpStream, status: &str, payload: &Value) {
+        let body = payload.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn probe_gives_reasoning_models_headroom_and_retries_without_thinking_or_falls_back_on_400() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        crate::token_usage::migrate(&db).unwrap();
+        let client = reqwest::blocking::Client::new();
+
+        // Case 1: DeepSeek model exhausts 512 tokens thinking, then succeeds when thinking is disabled on retry.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let req1 = read_http_body(&mut s1);
+            assert_eq!(req1["max_tokens"], 512);
+            assert!(req1.get("thinking").is_none());
+            write_http(
+                &mut s1,
+                "200 OK",
+                &json!({
+                    "choices": [{
+                        "message": {"content": "", "reasoning_content": "先想一下……"},
+                        "finish_reason": "length"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 512, "total_tokens": 522}
+                }),
+            );
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let req2 = read_http_body(&mut s2);
+            assert_eq!(req2["max_tokens"], 2048);
+            assert_eq!(req2["thinking"], json!({"type": "disabled"}));
+            write_http(
+                &mut s2,
+                "200 OK",
+                &json!({
+                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+                }),
+            );
+        });
+        let sample = probe_connection(
+            &db,
+            &client,
+            "openai-compatible",
+            "deepseek-v4.1-flash",
+            &format!("http://{address}"),
+            Some("key"),
+            "回复“ok”两个字符即可。",
+        )
+        .unwrap();
+        assert_eq!(sample, "ok");
+        server.join().unwrap();
+
+        // Case 2: Relay rejects `thinking` with HTTP 400; fallback retries at 2048 without `thinking` and succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let _ = read_http_body(&mut s1);
+            write_http(
+                &mut s1,
+                "200 OK",
+                &json!({
+                    "choices": [{
+                        "message": {"content": "", "reasoning_content": "思考中"},
+                        "finish_reason": "length"
+                    }]
+                }),
+            );
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let req2 = read_http_body(&mut s2);
+            assert_eq!(req2["thinking"], json!({"type": "disabled"}));
+            write_http(&mut s2, "400 Bad Request", &json!({"error": "unknown field: thinking"}));
+
+            let (mut s3, _) = listener.accept().unwrap();
+            let req3 = read_http_body(&mut s3);
+            assert_eq!(req3["max_tokens"], 2048);
+            assert!(req3.get("thinking").is_none());
+            write_http(
+                &mut s3,
+                "200 OK",
+                &json!({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}),
+            );
+        });
+        let sample = probe_connection(
+            &db,
+            &client,
+            "openai-compatible",
+            "deepseek-v4.1-flash",
+            &format!("http://{address}"),
+            Some("key"),
+            "回复“ok”两个字符即可。",
+        )
+        .unwrap();
+        assert_eq!(sample, "ok");
+        server.join().unwrap();
+    }
 }
