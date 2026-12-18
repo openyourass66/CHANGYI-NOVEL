@@ -24,7 +24,7 @@ pub fn archive(db: &Connection, workflow: &Value, generated_at: i64) -> Result<S
     )?;
     let plan = one(
         db,
-        "SELECT direction,startChapterId,startChapterNumber FROM ContinuationPlan WHERE id=? AND projectId=?",
+        "SELECT direction,startChapterId,startChapterNumber,continuationScope FROM ContinuationPlan WHERE id=? AND projectId=?",
         &[config["planId"].clone(), workflow["projectId"].clone()],
     )?;
     let chapters = query(db,"SELECT \"index\",title,content FROM DraftChapter WHERE projectId=? AND planId=? ORDER BY \"index\"", &[workflow["projectId"].clone(),config["planId"].clone()])?;
@@ -37,7 +37,17 @@ pub fn archive(db: &Connection, workflow: &Value, generated_at: i64) -> Result<S
         project["name"].as_str().unwrap_or("续写作品"),
         plan["direction"].as_str().unwrap_or("续写")
     );
-    execute(db,"INSERT INTO NativeWork(id,workflowId,title,sourceProjectId,sourceProjectName,direction,generatedAt,startChapterId,startChapterNumber) VALUES(?,?,?,?,?,?,?,?,?)", &[json!(work_id),json!(workflow_id),json!(title),workflow["projectId"].clone(),project["name"].clone(),plan["direction"].clone(),json!(generated_at),plan["startChapterId"].clone(),plan["startChapterNumber"].clone()])?;
+    let scope = if plan["continuationScope"] == "project_end" {
+        let project_id = workflow["projectId"].as_str().ok_or("缺少作品所属项目。")?;
+        if crate::project_fork::origin(db, project_id)?.is_some() {
+            json!("fork_end")
+        } else {
+            json!("project_end")
+        }
+    } else {
+        Value::Null
+    };
+    execute(db,"INSERT INTO NativeWork(continuationScope,id,workflowId,title,sourceProjectId,sourceProjectName,direction,generatedAt,startChapterId,startChapterNumber) VALUES(?,?,?,?,?,?,?,?,?,?)", &[scope,json!(work_id),json!(workflow_id),json!(title),workflow["projectId"].clone(),project["name"].clone(),plan["direction"].clone(),json!(generated_at),plan["startChapterId"].clone(),plan["startChapterNumber"].clone()])?;
     crate::chapter_titles::save_work(db, &work_id, crate::chapter_titles::plan_first(db, config["planId"].as_str().unwrap_or(""))?)?;
     for chapter in chapters {
         execute(
@@ -103,6 +113,9 @@ pub fn route(db: &mut Connection, root: &Path, method: &str, parts: &[&str], bod
     })
 }
 pub(crate) fn is_branch_work(db: &Connection, work: &Value) -> Result<bool> {
+    if work["continuationScope"].is_string() {
+        return Ok(false);
+    }
     let Some(project_id) = work["sourceProjectId"].as_str() else {
         return Ok(false);
     };
@@ -118,7 +131,7 @@ pub(crate) fn is_branch_work(db: &Connection, work: &Value) -> Result<bool> {
     ))
 }
 fn list(db: &Connection) -> Result<Value> {
-    let mut rows=query(db,"SELECT w.id,w.title,w.sourceProjectId,w.sourceProjectName,w.direction,w.generatedAt,w.startChapterId,w.startChapterNumber,m.mergedAt,m.projectId AS mergedProjectId,COUNT(c.id) AS chapterCount,COALESCE(SUM(LENGTH(c.content)),0) AS charCount,(SELECT COUNT(*) FROM NativeWorkMemory n WHERE n.workId=w.id) AS memoryCount FROM NativeWork w LEFT JOIN NativeWorkChapter c ON c.workId=w.id LEFT JOIN NativeWorkMerge m ON m.workId=w.id WHERE w.deletedAt IS NULL GROUP BY w.id ORDER BY w.generatedAt DESC,w.id", &[])?;
+    let mut rows=query(db,"SELECT w.id,w.title,w.sourceProjectId,w.sourceProjectName,w.direction,w.generatedAt,w.continuationScope,w.startChapterId,w.startChapterNumber,m.mergedAt,m.projectId AS mergedProjectId,COUNT(c.id) AS chapterCount,COALESCE(SUM(LENGTH(c.content)),0) AS charCount,(SELECT COUNT(*) FROM NativeWorkMemory n WHERE n.workId=w.id) AS memoryCount FROM NativeWork w LEFT JOIN NativeWorkChapter c ON c.workId=w.id LEFT JOIN NativeWorkMerge m ON m.workId=w.id WHERE w.deletedAt IS NULL GROUP BY w.id ORDER BY w.generatedAt DESC,w.id", &[])?;
     for row in &mut rows {
         let branch = is_branch_work(db, row)?;
         row["isBranch"] = json!(branch);
@@ -128,7 +141,7 @@ fn list(db: &Connection) -> Result<Value> {
     Ok(json!({"works":rows}))
 }
 fn detail(db: &Connection, id: &str) -> Result<Value> {
-    let mut work=one(db,"SELECT w.id,w.title,w.sourceProjectId,w.sourceProjectName,w.direction,w.generatedAt,w.startChapterId,w.startChapterNumber,m.mergedAt,m.projectId AS mergedProjectId,(SELECT COUNT(*) FROM NativeWorkMemory n WHERE n.workId=w.id) AS memoryCount FROM NativeWork w LEFT JOIN NativeWorkMerge m ON m.workId=w.id WHERE w.id=? AND w.deletedAt IS NULL", &[json!(id)])?;
+    let mut work=one(db,"SELECT w.id,w.title,w.sourceProjectId,w.sourceProjectName,w.direction,w.generatedAt,w.continuationScope,w.startChapterId,w.startChapterNumber,m.mergedAt,m.projectId AS mergedProjectId,(SELECT COUNT(*) FROM NativeWorkMemory n WHERE n.workId=w.id) AS memoryCount FROM NativeWork w LEFT JOIN NativeWorkMerge m ON m.workId=w.id WHERE w.id=? AND w.deletedAt IS NULL", &[json!(id)])?;
     let branch = is_branch_work(db, &work)?;
     work["isBranch"] = json!(branch);
     work["canMerge"] = json!(!branch && work["mergedAt"].is_null() && work["sourceProjectId"].is_string());

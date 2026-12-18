@@ -164,6 +164,12 @@ fn effective_chapter_number(chapters: &[Value], pos: usize) -> Option<i64> {
     }
 }
 
+pub(crate) fn ending_number(chapters: &[Value]) -> i64 {
+    chapters.len().checked_sub(1)
+        .and_then(|pos| effective_chapter_number(chapters, pos))
+        .unwrap_or(0)
+}
+
 pub(crate) fn creation_snapshot(db: &Connection, project_id: &str) -> Result<CreationSnapshot> {
     let chapters = project_chapters(db, project_id)?;
     let settings = query(

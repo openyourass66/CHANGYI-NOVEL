@@ -180,3 +180,70 @@ fn failed_and_interrupted_creations_leave_no_project() {
     assert!(!path(&orphan).exists());
     assert!(path(project).exists());
 }
+
+#[test]
+fn archived_branch_work_merges_once_and_rejects_stale_numbering() {
+    let mut f = Fixture::new();
+    let (source, ids) = import_novel(&mut f, "原著", &[("一", "甲"), ("二", "乙"), ("三", "丙")]);
+    let response = f
+        .request(
+            "POST",
+            &format!("/api/projects/{source}/fork"),
+            json!({"name":"支线","requestId":"one","startChapterId":ids[0],"expectedOrdinal":1}),
+        )
+        .unwrap();
+    let project = response["project"]["id"].as_str().unwrap();
+    let plans = format!("/api/projects/{project}/plans");
+    let mut archived = Vec::new();
+    for direction in ["西行", "东归"] {
+        let res = f
+            .request(
+                "POST",
+                &plans,
+                json!({"direction":direction,"summary":"从渡口出发"}),
+            )
+            .unwrap();
+        let plan = &res["plan"];
+        assert_eq!(plan["firstChapterNumber"], 2);
+        let at = database::now();
+        database::execute(&f.db,r#"INSERT INTO DraftChapter(id,projectId,planId,"index",title,content,createdAt,updatedAt) VALUES(?,?,?,1,'启程',?,?,?)"#,
+            &[json!(database::id()),json!(project),plan["id"].clone(),json!(direction),json!(at),json!(at)]).unwrap();
+        let workflow = json!({"id":database::id(),"projectId":project,"configJson":json!({"planId":plan["id"]}).to_string()});
+        archived.push(changyi_desktop::works::archive(&f.db, &workflow, at).unwrap());
+    }
+    let first = format!("/api/works/{}/merge", archived[0]);
+    let body = json!({"confirmed":true,"projectId":source});
+    let merged = f.request("POST", &first, body.clone()).unwrap();
+    assert_eq!(merged["merge"]["projectId"], project);
+    assert_eq!(
+        f.request("POST", &first, body.clone()).unwrap()["alreadyMerged"],
+        true
+    );
+    let second = format!("/api/works/{}", archived[1]);
+    let detail = f.request("GET", &second, Value::Null).unwrap();
+    assert_eq!(detail["work"]["continuationScope"], "fork_end");
+    assert_eq!(detail["work"]["isBranch"], false);
+    assert!(f
+        .request("POST", &format!("{second}/fork-project"), body.clone())
+        .is_err());
+    assert!(f
+        .request("POST", &format!("{second}/merge"), body)
+        .unwrap_err()
+        .contains("末章已变化"));
+    assert_eq!(export(&mut f, project)["chapters"][1]["content"], "西行");
+    assert_eq!(export(&mut f, &source)["chapters"][1]["content"], "乙");
+    let next = f
+        .request(
+            "POST",
+            &plans,
+            json!({"direction":"再出发","summary":"继续西行"}),
+        )
+        .unwrap();
+    assert_eq!(next["plan"]["firstChapterNumber"], 3);
+    let list = f.request("GET", &plans, Value::Null).unwrap();
+    assert!(list["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["isBranch"] == false));
+}

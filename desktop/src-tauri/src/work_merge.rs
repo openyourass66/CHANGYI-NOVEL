@@ -60,11 +60,16 @@ pub(crate) fn merge(db: &mut Connection, root: &Path, work_id: &str) -> Result<V
         offset += part.encode_utf16().count() as i64;
         text.push_str(&part);
     }
-    let first_number = original
-        .iter()
-        .filter_map(|chapter| chapter["normalizedIndex"].as_i64())
-        .max()
-        .unwrap_or(0);
+    let first_number = if work["continuationScope"].is_string() {
+        let last = crate::continuation::ending_number(&original);
+        let first = crate::chapter_titles::work_first(&tx, work_id)?;
+        if first != last + 1 || original.last().map(|row| &row["id"]) != work.get("startChapterId").filter(|id| !id.is_null()) {
+            return Err(format!("项目末章已变化，作品从第 {first} 章开始，当前应从第 {} 章续写。请核对正文后再处理，作品已保留。", last + 1));
+        }
+        last
+    } else {
+        original.iter().filter_map(|chapter| chapter["normalizedIndex"].as_i64()).max().unwrap_or(0)
+    };
     let first_order = original
         .iter()
         .filter_map(|chapter| chapter["sortOrder"].as_i64())
@@ -400,6 +405,9 @@ pub(crate) fn fork_to_project(
         "SELECT * FROM NativeWork WHERE id=? AND deletedAt IS NULL",
         &[json!(work_id)],
     )?;
+    if work["continuationScope"].is_string() {
+        return Err("末章续写作品只能并入所属项目。".into());
+    }
     if let Some(previous) = query(
         &tx,
         "SELECT * FROM NativeWorkMerge WHERE workId=?",

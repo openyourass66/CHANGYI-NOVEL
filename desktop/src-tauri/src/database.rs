@@ -125,6 +125,7 @@ fn migrate_creation_scope(db: &Connection) -> Result<()> {
         "sourceChaptersJson",
         "TEXT NOT NULL DEFAULT '[]'",
     )?;
+    ensure_column(db, "NativeWork", "continuationScope", "TEXT")?;
     ensure_column(db, "NativeWork", "startChapterId", "TEXT")?;
     ensure_column(db, "NativeWork", "startChapterNumber", "INTEGER")?;
     ensure_column(

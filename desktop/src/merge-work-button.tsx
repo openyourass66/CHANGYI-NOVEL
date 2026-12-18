@@ -24,7 +24,7 @@ export function MergeWorkButton({ work }: { work: Work }) {
     try {
       const result = await api<{ merge: { chapterCount: number; memoryAdded: number; memoryConflicts: number; memorySkipped: number }; alreadyMerged: boolean }>(`/api/works/${work.id}/merge`, "POST", { confirmed: true });
       setMerged(true); setConflicts(result.merge.memoryConflicts);
-      notify.success(result.alreadyMerged ? "这部作品已经并入原作，无需重复操作。" : `已将 ${result.merge.chapterCount} 章正文并入「${work.sourceProjectName}」，${result.merge.memoryAdded} 条记忆已加入故事记忆。`, { description: `${result.merge.memorySkipped ? `${result.merge.memorySkipped} 条已采纳、已忽略或重复的记忆未重复写入。` : ""}${result.merge.memoryConflicts ? `${result.merge.memoryConflicts} 条记忆与人工修改存在冲突，已保留待处理，请到故事记忆中裁决。` : "正文与记忆已同步保存。"}` });
+      notify.success(result.alreadyMerged ? "这部作品已经并入所属项目，无需重复操作。" : `已将 ${result.merge.chapterCount} 章正文并入「${work.sourceProjectName}」，${result.merge.memoryAdded} 条记忆已加入故事记忆。`, { description: `${result.merge.memorySkipped ? `${result.merge.memorySkipped} 条已采纳、已忽略或重复的记忆未重复写入。` : ""}${result.merge.memoryConflicts ? `${result.merge.memoryConflicts} 条记忆与人工修改存在冲突，已保留待处理，请到故事记忆中裁决。` : "正文与记忆已同步保存。"}` });
     } catch (error) { notify.error(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   }
@@ -97,6 +97,7 @@ export function MergeWorkButton({ work }: { work: Work }) {
     </>;
   }
 
+  const target = work.continuationScope === "fork_end" ? "分支项目" : "原作";
   return <>
     <Button
       variant="outline"
@@ -105,12 +106,12 @@ export function MergeWorkButton({ work }: { work: Work }) {
       onClick={() => setOpen(true)}
     >
       {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : merged ? <Check className="size-4" /> : <BookPlus className="size-4" />}
-      {merged ? "已并入原作" : busy ? "正在并入…" : work.sourceProjectId ? "一键并入原作" : "原作已删除"}
+      {merged ? `已并入${target}` : busy ? "正在并入…" : work.sourceProjectId ? `一键并入${target}` : `${target}已删除`}
     </Button>
     {conflicts > 0 && work.sourceProjectId && <Link className="text-xs underline" to={`/projects/${work.sourceProjectId}/memory`}>查看记忆冲突</Link>}
     <AlertDialog open={open} onOpenChange={setOpen}><AlertDialogContent><AlertDialogHeader>
-      <AlertDialogTitle>确认并入原作？</AlertDialogTitle>
-      <AlertDialogDescription>将「{work.title}」的 {work.chapterCount ?? work.chapters?.length ?? 0} 章正文追加到「{work.sourceProjectName}」末尾，接续原作编号，同时处理这部作品保存的 {work.memoryCount ?? 0} 条记忆变化。新记忆自动加入故事记忆；已采纳或已忽略的记忆不重复写入，人工修改冲突留待处理。原有章节和作品库副本保留，同一作品只并入一次。</AlertDialogDescription>
+      <AlertDialogTitle>确认并入{target}？</AlertDialogTitle>
+      <AlertDialogDescription>将「{work.title}」的 {work.chapterCount ?? work.chapters?.length ?? 0} 章正文追加到「{work.sourceProjectName}」末尾，接续该项目编号，同时处理这部作品保存的 {work.memoryCount ?? 0} 条记忆变化。新记忆自动加入故事记忆；已采纳或已忽略的记忆不重复写入，人工修改冲突留待处理。原有章节和作品库副本保留，同一作品只并入一次。</AlertDialogDescription>
     </AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>取消</AlertDialogCancel><AlertDialogAction onClick={() => void merge()}>确认并入</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
   </>;
 }
