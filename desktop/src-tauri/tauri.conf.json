@@ -6,7 +6,7 @@
   "identifier": "com.changyi.novel.preview",
   "build": {
     "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://127.0.0.1:1420",
+    "devUrl": "http://127.0.0.1:1421",
     "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },

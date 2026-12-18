@@ -51,12 +51,41 @@ export function CloudAuthorizeDialog({
               <dd className="col-span-2">{preview.taskLabel}</dd>
               <dt className="text-muted-foreground">数据范围</dt>
               <dd className="col-span-2">
+                {(preview.taskType === "chapter-extract" ||
+                  preview.taskType === "range-understanding" ||
+                  preview.taskType === "targeted-understanding") &&
+                  preview.chapterCount !== undefined && (
+                    <span>
+                      {preview.taskType === "targeted-understanding"
+                        ? `命中 ${preview.chapterCount} 章`
+                        : `${preview.chapterCount} 章`}
+                      {(preview.skippedCount ?? 0) > 0
+                        ? `（跳过已分析 ${preview.skippedCount} 章）`
+                        : ""}
+                      {" · "}
+                    </span>
+                  )}
                 {preview.unitCount} {preview.unitLabel} · {preview.totalChars} 字
                 <span className="text-muted-foreground">
                   （预计提示约 {preview.estimatedPromptChars} 字）
                 </span>
               </dd>
             </dl>
+            {preview.matchedChapters && preview.matchedChapters.length > 0 && (
+              <div className="space-y-1">
+                <p className="text-muted-foreground">检索命中的章节</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {preview.matchedChapters.map((label, i) => (
+                    <span
+                      key={i}
+                      className="rounded border bg-muted/40 px-2 py-0.5 text-xs"
+                    >
+                      {label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
             {preview.note && <p className="text-muted-foreground">{preview.note}</p>}
             <div className="space-y-1">
               <p className="text-muted-foreground">样例片段</p>

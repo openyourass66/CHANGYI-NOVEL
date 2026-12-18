@@ -12,6 +12,27 @@ export type EvidenceRef = {
   excerpt?: string;
 };
 
+export type BranchMode = "follow_mainline" | "free";
+
+export type OutlineSourceRelation = "follow" | "adapt" | "original";
+
+export const BRANCH_MODE_LABEL: Record<BranchMode, string> = {
+  follow_mainline: "参照原著主线",
+  free: "自由分支",
+};
+
+export const SOURCE_RELATION_LABEL: Record<OutlineSourceRelation, string> = {
+  follow: "沿用原著",
+  adapt: "微调原著",
+  original: "间隙原创",
+};
+
+export const SOURCE_RELATION_TONE: Record<OutlineSourceRelation, Tone> = {
+  follow: "info",
+  adapt: "warning",
+  original: "success",
+};
+
 export type OutlineItem = {
   index: number;
   chapterNumber?: number;
@@ -19,9 +40,23 @@ export type OutlineItem = {
   summary: string;
   beats: string[];
   relatedThreads: string[];
+  sourceRelation?: OutlineSourceRelation;
+  originalChapterRef?: string;
 };
 
 export type PlanStatus = "draft" | "active" | "done";
+
+export type CreationSettingsView = {
+  startChapterId: string | null;
+  configuredStartChapterId?: string | null;
+  startChapterNumber: number | null;
+  startChapterTitle: string | null;
+  isDefaultLastChapter: boolean;
+  startChapterMissing?: boolean;
+  requirement: string;
+  branchMode?: BranchMode;
+  updatedAt: string | null;
+};
 
 export type ContinuationPlanView = {
   id: string;
@@ -34,9 +69,120 @@ export type ContinuationPlanView = {
   version: number;
   draftCount: number;
   firstChapterNumber?: number;
+  startChapterId?: string | null;
+  startChapterNumber?: number | null;
+  startChapterTitle?: string | null;
+  creationRequirement?: string;
+  branchMode?: BranchMode;
+  refEndChapterNumber?: number | null;
+  continuationScope?: "project_end" | null;
+  isBranch?: boolean;
   createdAt: string;
   updatedAt: string;
 };
+
+export function formatPlanStartLabel(plan: Pick<ContinuationPlanView, "startChapterNumber" | "startChapterTitle" | "isBranch" | "firstChapterNumber" | "continuationScope">): string {
+  if (plan.continuationScope === "project_end" && plan.firstChapterNumber) {
+    return `从第 ${plan.firstChapterNumber} 章开始`;
+  }
+  if (plan.startChapterNumber && plan.startChapterNumber > 0) {
+    return plan.isBranch
+      ? `从第 ${plan.startChapterNumber} 章开始（创作分支）`
+      : `从第 ${plan.startChapterNumber} 章开始`;
+  }
+  return "全书末尾续写";
+}
+
+export function summarizeRequirement(text: string | null | undefined, maxChars = 90): string {
+  const clean = (text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > maxChars ? `${clean.slice(0, maxChars)}…` : clean;
+}
+
+export type ChapterMatch<T> = {
+  chapter: T;
+  ordinal: number;
+};
+
+/**
+ * 按「全书顺序号（1–N）」或「卷名/章名关键词」定位章节，兼容按卷重新计章号的多卷小说。
+ */
+export function resolveChapterInput<
+  T extends {
+    id: string;
+    normalizedIndex: number;
+    rawTitle: string;
+    volumeTitle?: string | null;
+  },
+>(
+  chapters: T[],
+  rawInput: string,
+): {
+  chapter: T | null;
+  ordinal: number | null;
+  matches: ChapterMatch<T>[];
+  error: string | null;
+} {
+  const total = chapters.length;
+  if (total === 0) {
+    return { chapter: null, ordinal: null, matches: [], error: "项目尚无章节。" };
+  }
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    const last = chapters[total - 1];
+    return {
+      chapter: last,
+      ordinal: total,
+      matches: [{ chapter: last, ordinal: total }],
+      error: null,
+    };
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const ordinal = Number(trimmed);
+    if (!Number.isInteger(ordinal) || ordinal < 1 || ordinal > total) {
+      return {
+        chapter: null,
+        ordinal: null,
+        matches: [],
+        error: `未找到全书第 ${trimmed} 章（共 ${total} 章，请输入 1–${total}，或输入卷名/章名关键词）。`,
+      };
+    }
+    const matched = chapters[ordinal - 1];
+    return {
+      chapter: matched,
+      ordinal,
+      matches: [{ chapter: matched, ordinal }],
+      error: null,
+    };
+  }
+  const keywords = trimmed
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const matches: ChapterMatch<T>[] = [];
+  for (let i = 0; i < total; i++) {
+    const ch = chapters[i];
+    const haystack = `${ch.volumeTitle ?? ""} ${ch.rawTitle}`.toLowerCase();
+    if (keywords.every((kw) => haystack.includes(kw))) {
+      matches.push({ chapter: ch, ordinal: i + 1 });
+      if (matches.length >= 6) break;
+    }
+  }
+  if (matches.length === 0) {
+    return {
+      chapter: null,
+      ordinal: null,
+      matches: [],
+      error: `未找到包含「${trimmed}」的章节，请尝试输入全书序号（1–${total}）或其他关键词。`,
+    };
+  }
+  return {
+    chapter: matches[0].chapter,
+    ordinal: matches[0].ordinal,
+    matches,
+    error: null,
+  };
+}
 
 export type MemoryUpdateStatus = "none" | "proposed" | "applied";
 
@@ -144,12 +290,24 @@ function toOutlineItem(value: unknown, fallbackIndex: number): OutlineItem | nul
   const title = typeof value.title === "string" ? value.title : "";
   if (!title.trim()) return null;
   const rawIndex = value.index;
+  const sourceRelation =
+    value.sourceRelation === "follow" ||
+    value.sourceRelation === "adapt" ||
+    value.sourceRelation === "original"
+      ? value.sourceRelation
+      : undefined;
+  const originalChapterRef =
+    typeof value.originalChapterRef === "string" && value.originalChapterRef.trim()
+      ? value.originalChapterRef.trim()
+      : undefined;
   return {
     index: typeof rawIndex === "number" && Number.isFinite(rawIndex) ? rawIndex : fallbackIndex,
     title,
     summary: typeof value.summary === "string" ? value.summary : "",
     beats: toStringArray(value.beats),
     relatedThreads: toStringArray(value.relatedThreads),
+    ...(sourceRelation ? { sourceRelation } : {}),
+    ...(originalChapterRef ? { originalChapterRef } : {}),
   };
 }
 

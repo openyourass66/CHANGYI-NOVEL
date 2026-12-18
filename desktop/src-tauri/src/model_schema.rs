@@ -110,6 +110,65 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
                 }
             }
         }
+        "targeted-understanding" => {
+            for item in rows(value, "items", 0, 30, true)? {
+                choice(
+                    item,
+                    "category",
+                    &["character", "story-bible", "timeline", "thread", "glossary", "summary"],
+                    true,
+                )?;
+                text(item, "key", 1, 120, false)?;
+                text(item, "title", 1, 200, true)?;
+                text(item, "content", 1, 2000, true)?;
+                choice(
+                    item,
+                    "status",
+                    &["confirmed", "inferred", "unknown", "open", "advanced", "resolved", "uncertain"],
+                    false,
+                )?;
+                text(item, "chapterId", 1, 120, false)?;
+                text(item, "excerpt", 0, 300, false)?;
+            }
+        }
+        "chapter-extract-v2" => {
+            let chapters = rows(value, "chapters", 1, 8, true)?;
+            for item in chapters {
+                text(item, "summary", 1, 600, true)?;
+                text(item, "excerpt", 1, 250, true)?;
+                for row in rows(item, "characters", 0, 8, false)? {
+                    text(row, "name", 1, 60, true)?;
+                    text(row, "state", 0, 250, false)?;
+                    for knowledge in rows(row, "knowledge", 0, 5, false)? {
+                        text(knowledge, "infoItem", 1, 120, true)?;
+                        choice(
+                            knowledge,
+                            "relation",
+                            &["known", "misbelieved", "unknown"],
+                            true,
+                        )?;
+                    }
+                }
+                for (field, name, detail, name_max, detail_max, max) in [
+                    ("settings", "name", "detail", 60, 200, 4),
+                    ("threads", "title", "detail", 60, 200, 4),
+                    ("glossary", "term", "definition", 60, 150, 2),
+                ] {
+                    for row in rows(item, field, 0, max, false)? {
+                        text(row, name, 1, name_max, true)?;
+                        text(row, detail, 1, detail_max, true)?;
+                        if field == "threads" {
+                            choice(
+                                row,
+                                "state",
+                                &["open", "advanced", "resolved", "uncertain"],
+                                false,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
         "book-synthesis" => {
             text(value, "overview", 1, 2000, true)?;
             text(value, "endingState", 1, 2000, true)?;
@@ -134,6 +193,13 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
                 text(row, "summary", 1, 1200, true)?;
                 strings(row, "beats", 20, 300)?;
                 strings(row, "relatedThreads", 20, 120)?;
+                choice(
+                    row,
+                    "sourceRelation",
+                    &["follow", "adapt", "original"],
+                    false,
+                )?;
+                text(row, "originalChapterRef", 0, 120, false)?;
             }
             text(value, "notes", 0, 1000, false)?;
             strings(value, "conflicts", 10, 1000)?;
@@ -142,6 +208,10 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
             text(value, "title", 1, 120, true)?;
             text(value, "content", 1, 200000, true)?;
             validate_draft(value["content"].as_str().unwrap_or(""))?;
+        }
+        "continuity-fix" => {
+            text(value, "title", 0, 120, false)?;
+            text(value, "content", 100, 200000, true)?;
         }
         "continuity-check" => {
             for row in rows(value, "issues", 0, 12, true)? {

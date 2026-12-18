@@ -34,6 +34,12 @@ export function useAnalysisRun(options: {
   const [authorizing, setAuthorizing] = useState(false);
 
   const pendingArgs = useRef<StartRunArgs | null>(null);
+  const starting = useRef(false);
+  const closeAuthorization = useCallback(() => {
+    pendingArgs.current = null;
+    setAuthOpen(false);
+    setPreview(null);
+  }, []);
   const settledRef = useRef(onSettled);
   useEffect(() => {
     settledRef.current = onSettled;
@@ -81,8 +87,6 @@ export function useAnalysisRun(options: {
       });
       const data = (await res.json()) as { runId?: string; error?: string };
       if (!res.ok || !data.runId) throw new Error(data.error ?? "启动失败");
-      setAuthOpen(false);
-      setPreview(null);
       setRunId(data.runId);
       setRun(null);
       if (document.documentElement.dataset.nativeDesktop !== "true") notify.success("任务已开始");
@@ -92,11 +96,12 @@ export function useAnalysisRun(options: {
 
   const start = useCallback(
     async (args: StartRunArgs) => {
+      if (starting.current || pendingArgs.current) return;
       if (!args.profileId) {
         notify.error("请先在设置中新增模型档案。");
         return;
       }
-      pendingArgs.current = args;
+      starting.current = true;
       setBusy(true);
       try {
         const res = await fetch(`/api/projects/${projectId}/analysis/preview`, {
@@ -112,6 +117,7 @@ export function useAnalysisRun(options: {
         const data = (await res.json()) as { preview?: RunPreview; error?: string };
         if (!res.ok || !data.preview) throw new Error(data.error ?? "预览失败");
         if (!data.preview.isLocal) {
+          pendingArgs.current = args;
           setPreview(data.preview);
           setAuthOpen(true);
           return;
@@ -120,6 +126,7 @@ export function useAnalysisRun(options: {
       } catch (error) {
         notify.error(error instanceof Error ? error.message : "启动失败");
       } finally {
+        starting.current = false;
         setBusy(false);
       }
     },
@@ -128,16 +135,19 @@ export function useAnalysisRun(options: {
 
   const confirmAuthorize = useCallback(async () => {
     const args = pendingArgs.current;
-    if (!args) return;
+    if (!args || starting.current) return;
+    starting.current = true;
     setAuthorizing(true);
     try {
       await launch(args, true);
     } catch (error) {
       notify.error(error instanceof Error ? error.message : "启动失败");
     } finally {
+      closeAuthorization();
+      starting.current = false;
       setAuthorizing(false);
     }
-  }, [launch]);
+  }, [closeAuthorization, launch]);
 
   const runAction = useCallback(
     async (action: "cancel" | "resume") => {
@@ -166,7 +176,7 @@ export function useAnalysisRun(options: {
     preview,
     authOpen,
     setAuthOpen: (open: boolean) => {
-      if (!authorizing) setAuthOpen(open);
+      if (!open && !starting.current) closeAuthorization();
     },
     authorizing,
     start,

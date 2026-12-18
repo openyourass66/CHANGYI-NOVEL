@@ -3,12 +3,14 @@
 import { useState } from "react";
 import { notify } from "@/components/operation-prompt";
 import {
+  AlertTriangle,
   Download,
   Loader2,
   Pencil,
   RotateCcw,
   Save,
   ScrollText,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -24,26 +26,31 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
-import type { DraftChapterView } from "@/lib/continuation-view";
+import { ISSUE_SEVERITY } from "@/lib/domain";
+import type { ContinuityIssueView, DraftChapterView } from "@/lib/continuation-view";
 
 /** 单章草稿的阅读 / 编辑对话框。保存走 PATCH，正文一改即 version+1。 */
 export function DraftEditor({
   draft,
   open,
   regenerating,
+  issues = [],
   onOpenChange,
   onSaved,
   onDeleted,
   onRegenerate,
+  onFixIssues,
   onExportText,
 }: {
   draft: DraftChapterView;
   open: boolean;
   regenerating: boolean;
+  issues?: ContinuityIssueView[];
   onOpenChange: (open: boolean) => void;
   onSaved: (draft: DraftChapterView) => void;
   onDeleted: (id: string) => void;
   onRegenerate: () => void;
+  onFixIssues?: () => void;
   onExportText?: (fileName: string, text: string) => Promise<void>;
 }) {
   const [mode, setMode] = useState<"read" | "edit">("read");
@@ -112,10 +119,11 @@ export function DraftEditor({
     URL.revokeObjectURL(url);
   }
 
-  const busy = saving || deleting || regenerating;
+  const writing = saving || deleting;
+  const busy = writing || regenerating;
 
   return (
-    <Dialog open={open} onOpenChange={(o) => !busy && onOpenChange(o)}>
+    <Dialog open={open} onOpenChange={(o) => !writing && onOpenChange(o)}>
       <DialogContent className="flex max-h-[88vh] flex-col sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle className="flex flex-wrap items-center gap-2">
@@ -181,6 +189,32 @@ export function DraftEditor({
         <Separator />
 
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
+          {issues.length > 0 && (
+            <div className="space-y-2 rounded-md border border-warning/40 bg-warning/5 p-3 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="flex items-center gap-1.5 font-medium text-warning">
+                  <AlertTriangle className="size-4 shrink-0" aria-hidden />
+                  本章待处理的连续性问题（{issues.length} 处）
+                </p>
+                {onFixIssues && (
+                  <Button size="sm" variant="outline" disabled={busy} onClick={onFixIssues}>
+                    <Sparkles className="size-3.5" />
+                    AI 修订本章
+                  </Button>
+                )}
+              </div>
+              <ul className="space-y-1.5 text-xs text-muted-foreground">
+                {issues.map((issue) => (
+                  <li key={issue.id} className="leading-relaxed">
+                    <span className="font-medium text-foreground">
+                      [{ISSUE_SEVERITY[issue.severity]}·{issue.category}]
+                    </span>{" "}
+                    {issue.description}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {mode === "read" ? (
               <div>
                 <h2 className="mb-3 text-lg font-semibold">{title || "（无标题）"}</h2>
@@ -222,7 +256,7 @@ export function DraftEditor({
                 setContent(draft.content);
                 setMode("read");
               }}
-              disabled={busy}
+              disabled={writing}
             >
               放弃修改
             </Button>

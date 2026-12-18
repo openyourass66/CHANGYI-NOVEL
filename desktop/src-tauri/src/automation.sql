@@ -31,6 +31,27 @@ CREATE TABLE IF NOT EXISTS NativeGlobalAutomation (
 );
 INSERT OR IGNORE INTO NativeGlobalAutomation(id,autoAccept,autoSynthesis)
  SELECT 1,COALESCE(MIN(autoAccept),1),COALESCE(MIN(autoSynthesis),1) FROM NativeAutomationSettings;
+CREATE TABLE IF NOT EXISTS NativeSettingMigration (
+ id INTEGER PRIMARY KEY
+);
+UPDATE NativeGlobalAutomation SET autoAccept=0
+ WHERE id=1 AND NOT EXISTS (SELECT 1 FROM NativeSettingMigration WHERE id=1);
+INSERT OR IGNORE INTO NativeSettingMigration(id) VALUES(1);
+UPDATE NativeGlobalAutomation SET autoAccept=1
+ WHERE id=1 AND NOT EXISTS (SELECT 1 FROM NativeSettingMigration WHERE id=2);
+INSERT OR IGNORE INTO NativeSettingMigration(id) VALUES(2);
+CREATE TABLE IF NOT EXISTS NativeAnalysisSettings (
+ id INTEGER PRIMARY KEY CHECK(id=1),
+ modelProfileId TEXT,
+ batchSize INTEGER NOT NULL DEFAULT 3,
+ concurrency INTEGER NOT NULL DEFAULT 2,
+ skipAnalyzed INTEGER NOT NULL DEFAULT 1,
+ onDemandUnderstanding INTEGER NOT NULL DEFAULT 0,
+ onDemandMaxCalls INTEGER NOT NULL DEFAULT 1,
+ onDemandMaxChars INTEGER NOT NULL DEFAULT 8000
+);
+INSERT OR IGNORE INTO NativeAnalysisSettings(id,modelProfileId,batchSize,concurrency,skipAnalyzed)
+ VALUES(1,NULL,3,2,1);
 CREATE TABLE IF NOT EXISTS NativeWork (
  id TEXT PRIMARY KEY,
  workflowId TEXT NOT NULL UNIQUE,
@@ -39,7 +60,9 @@ CREATE TABLE IF NOT EXISTS NativeWork (
  sourceProjectName TEXT NOT NULL,
  direction TEXT NOT NULL,
  generatedAt INTEGER NOT NULL,
- deletedAt INTEGER
+ deletedAt INTEGER,
+ startChapterId TEXT,
+ startChapterNumber INTEGER
 );
 CREATE TABLE IF NOT EXISTS NativeWorkChapter (
  id TEXT PRIMARY KEY,
@@ -73,4 +96,20 @@ CREATE TABLE IF NOT EXISTS NativePlanNumbering (
 CREATE TABLE IF NOT EXISTS NativeWorkNumbering (
  workId TEXT PRIMARY KEY REFERENCES NativeWork(id) ON DELETE CASCADE,
  firstNumber INTEGER NOT NULL CHECK(firstNumber>0)
+);
+CREATE TABLE IF NOT EXISTS NativeProjectFork (
+ projectId TEXT PRIMARY KEY REFERENCES NovelProject(id) ON DELETE CASCADE,
+ sourceProjectId TEXT NOT NULL,
+ snapshotJson TEXT NOT NULL,
+ requestId TEXT,
+ requestHash TEXT,
+ statsJson TEXT,
+ UNIQUE(sourceProjectId, requestId)
+);
+CREATE TABLE IF NOT EXISTS NativeCreationSettings (
+ projectId TEXT PRIMARY KEY REFERENCES NovelProject(id) ON DELETE CASCADE,
+ startChapterId TEXT REFERENCES Chapter(id) ON DELETE SET NULL,
+ requirement TEXT NOT NULL DEFAULT '',
+ branchMode TEXT NOT NULL DEFAULT 'follow_mainline',
+ updatedAt INTEGER NOT NULL
 );

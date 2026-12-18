@@ -73,7 +73,7 @@ pub fn dispatch(db: &mut Connection, root: &Path, req: &ApiRequest) -> Result<Va
         }
         if let ["api", "projects", project_id, rest @ ..] = parts.as_slice() {
             if crate::automation::active(db, project_id)?
-                && !matches!(rest, ["proposals", "accept-all"])
+                && !matches!(rest, ["proposals", "accept-all"] | ["plans", _, "fork"])
             {
                 return Err("自动流程正在运行，请先停止后再修改项目内容。".into());
             }
@@ -108,11 +108,21 @@ pub fn dispatch(db: &mut Connection, root: &Path, req: &ApiRequest) -> Result<Va
             execute(db, "INSERT INTO NovelProject(id,name,language,genre,createdAt,updatedAt) VALUES(?,?,?,?,?,?)", &[json!(project_id), json!(name), json!(language), if genre.is_empty() { Value::Null } else { json!(genre) }, json!(now()), json!(now())])?;
             Ok(json!({"project": project(db, &project_id)?}))
         }
+        ("POST", ["api", "projects", project_id, "fork"]) => {
+            crate::project_fork::create(db, root, project_id, None, body)
+        }
+        ("POST", ["api", "projects", project_id, "plans", plan_id, "fork"]) => {
+            crate::project_fork::create(db, root, project_id, Some(plan_id), body)
+        }
         ("GET", ["api", "projects", project_id]) => {
             Ok(json!({"project": project(db, project_id)?}))
         }
         ("GET", ["api", "projects", project_id, "workspace"]) => {
-            let p = project(db, project_id)?;
+            let mut p = project(db, project_id)?;
+            if let Some(id) = p["fork"]["sourceProjectId"].as_str() {
+                let exists = !query(db, "SELECT id FROM NovelProject WHERE id=?", &[json!(id)])?.is_empty();
+                p["fork"]["sourceExists"] = json!(exists);
+            }
             let source = query(
                 db,
                 "SELECT * FROM SourceDocument WHERE projectId=? ORDER BY importedAt DESC LIMIT 1",
@@ -211,7 +221,7 @@ pub fn dispatch(db: &mut Connection, root: &Path, req: &ApiRequest) -> Result<Va
     }
 }
 
-fn text<'a>(body: &'a Value, key: &str, min: usize, max: usize) -> Result<&'a str> {
+pub(crate) fn text<'a>(body: &'a Value, key: &str, min: usize, max: usize) -> Result<&'a str> {
     let text = body[key]
         .as_str()
         .ok_or_else(|| format!("缺少字段：{key}"))?
@@ -227,7 +237,11 @@ pub fn list_projects(db: &Connection) -> Result<Vec<Value>> {
 }
 
 fn project(db: &Connection, id: &str) -> Result<Value> {
-    one(db, "SELECT * FROM NovelProject WHERE id=?", &[json!(id)])
+    let mut p = one(db, "SELECT * FROM NovelProject WHERE id=?", &[json!(id)])?;
+    if let Some(origin) = crate::project_fork::origin(db, id)? {
+        p["fork"] = origin;
+    }
+    Ok(p)
 }
 fn chapter(db: &Connection, id: &str) -> Result<Value> {
     one(db, "SELECT * FROM Chapter WHERE id=?", &[json!(id)])
@@ -253,11 +267,13 @@ fn view_chapter(row: &mut Value, content: bool) {
 pub fn chapters(db: &Connection, project_id: &str) -> Result<Vec<Value>> {
     let mut rows = query(
         db,
-        "SELECT * FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        "SELECT id,projectId,sourceDocumentId,volumeNumber,volumeTitle,rawTitle,normalizedIndex,startOffset,endOffset,sortOrder,splitMethod,parseConfidence,flagsJson,analysisStatus,createdAt,updatedAt,CASE WHEN endOffset>=startOffset THEN endOffset-startOffset ELSE LENGTH(content) END AS charCount FROM Chapter WHERE projectId=? ORDER BY sortOrder",
         &[json!(project_id)],
     )?;
     for row in &mut rows {
-        view_chapter(row, false);
+        row["rawTitle"] = json!(crate::chapter_titles::original_title(row));
+        row["flags"] =
+            serde_json::from_str(row["flagsJson"].as_str().unwrap_or("[]")).unwrap_or(json!([]));
     }
     Ok(rows)
 }
@@ -505,6 +521,16 @@ fn export_project(db: &Connection, project_id: &str, path: &str) -> Result<Value
         );
     }
     let mut out = json!({"app":"novel-continuation","exportVersion":2,"backupScope":{"kind":"project","excludes":["works","workflows","globalSettings","modelProfiles","readerPreferences"],"fullBackup":"关闭应用后复制整个工作区，包括隐藏的 .changyi-storage.json；阅读进度与样式需保留当前设备数据。"},"exportedAt":chrono::Utc::now().to_rfc3339(),"project":p});
+    if let Some(creation) = query(
+        db,
+        "SELECT startChapterId,requirement,branchMode,updatedAt FROM NativeCreationSettings WHERE projectId=?",
+        &[json!(project_id)],
+    )?
+    .into_iter()
+    .next()
+    {
+        out["creationSettings"] = creation;
+    }
     for (key, table, order) in [
         ("sources", "SourceDocument", "importedAt"),
         ("chapters", "Chapter", "sortOrder"),
@@ -525,6 +551,7 @@ fn export_project(db: &Connection, project_id: &str, path: &str) -> Result<Value
             for (from, to) in [
                 ("flagsJson", "flags"),
                 ("sourceCitationsJson", "citations"),
+                ("sourceChaptersJson", "sourceChapters"),
                 ("evidenceJson", "evidence"),
                 ("outlineJson", "outline"),
                 ("relatedThreadsJson", "relatedThreads"),

@@ -14,6 +14,8 @@ export type CitationView = CitationRef & {
   chapterIndex: number;
 };
 
+export type MemoryLayer = "original" | "creation";
+
 export type MemoryEntryView = {
   id: string;
   category: MemoryCategory;
@@ -22,11 +24,24 @@ export type MemoryEntryView = {
   content: string;
   status: MemoryStatus;
   citations: CitationView[];
+  layer?: MemoryLayer;
+  planId?: string | null;
+  planTitle?: string | null;
+  sourceChapters?: string[];
   isUserEdited: boolean;
   revision: number;
   supersedesId: string | null;
   updatedAt: string;
 };
+
+export function formatMemoryScopeLabel(
+  entry: Pick<MemoryEntryView, "layer" | "planTitle">,
+): string {
+  if (entry.layer === "creation") {
+    return entry.planTitle ? `创作记忆 · ${entry.planTitle}` : "创作记忆";
+  }
+  return "原著记忆";
+}
 
 export type KeyConflict = {
   category: MemoryCategory;

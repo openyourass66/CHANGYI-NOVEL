@@ -1,7 +1,7 @@
 use crate::database::{one, query, Result};
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const CATEGORY_ORDER: &[(&str, &str)] = &[
     ("summary", "全书概要"),
@@ -15,11 +15,75 @@ const CATEGORY_ORDER: &[(&str, &str)] = &[
     ("chapter-note", "章节笔记"),
 ];
 
+#[derive(Clone, Debug, Default)]
+pub struct CreationScope {
+    pub start_chapter_id: Option<String>,
+    pub start_chapter_number: Option<i64>,
+    pub requirement: String,
+    pub plan_id: Option<String>,
+    pub branch_mode: String,
+    pub ref_range: Option<(usize, usize)>,
+}
+
+impl CreationScope {
+    pub fn is_follow_mainline(&self) -> bool {
+        self.branch_mode.trim() != "free"
+    }
+
+    pub fn from_project(db: &Connection, project_id: &str) -> Result<Self> {
+        let snap = crate::continuation::creation_snapshot(db, project_id)?;
+        Ok(Self {
+            start_chapter_id: snap.start_chapter_id,
+            start_chapter_number: snap.start_chapter_number,
+            requirement: snap.requirement,
+            plan_id: None,
+            branch_mode: snap.branch_mode,
+            ref_range: None,
+        })
+    }
+
+    pub fn from_plan(db: &Connection, project_id: &str, plan_id: &str) -> Result<Self> {
+        let plan = one(
+            db,
+            "SELECT startChapterId,startChapterNumber,creationRequirement,branchMode,refEndChapterNumber FROM ContinuationPlan WHERE id=? AND projectId=?",
+            &[json!(plan_id), json!(project_id)],
+        )?;
+        let branch_mode =
+            crate::continuation::normalize_branch_mode(plan["branchMode"].as_str()).to_string();
+        let ref_end = plan["refEndChapterNumber"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .map(|n| n as usize);
+        let start_num = plan["startChapterNumber"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .map(|n| n as usize);
+        let ref_range = match (start_num, ref_end) {
+            (Some(s), Some(e)) if e > s => Some((s + 1, e)),
+            _ => None,
+        };
+        Ok(Self {
+            start_chapter_id: plan["startChapterId"].as_str().map(str::to_string),
+            start_chapter_number: plan["startChapterNumber"].as_i64().filter(|n| *n > 0),
+            requirement: plan["creationRequirement"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            plan_id: Some(plan_id.to_string()),
+            branch_mode,
+            ref_range,
+        })
+    }
+}
+
 pub struct Context {
     pub text: String,
     pub total_chars: usize,
     pub memory_count: usize,
     pub chapter_count: usize,
+    pub before_chapter_count: usize,
+    pub is_middle_start: bool,
     pub memory_sample: String,
     pub memories: Vec<Value>,
 }
@@ -29,45 +93,10 @@ pub fn build(db: &Connection, project_id: &str, last_n: usize) -> Result<Context
 }
 
 pub fn build_for(db: &Connection, project_id: &str, last_n: usize, focus: &str) -> Result<Context> {
-    let project = one(
-        db,
-        "SELECT name FROM NovelProject WHERE id=?",
-        &[json!(project_id)],
-    )?;
-    let chapters = query(
-        db,
-        "SELECT rawTitle,content FROM Chapter WHERE projectId=? ORDER BY sortOrder",
-        &[json!(project_id)],
-    )?;
-    let all = query(
-        db,
-        "SELECT * FROM MemoryEntry WHERE projectId=? AND isCurrent=1 ORDER BY updatedAt DESC,id",
-        &[json!(project_id)],
-    )?;
-    let focus = format!(
-        "{}\n{}",
-        focus,
-        chapters
-            .iter()
-            .rev()
-            .take(last_n)
-            .map(|row| row["content"].as_str().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    let memories = select_memories(&all, &focus, 12000);
-    let mut blocks = vec![format!(
-        "【作品】{}",
-        project["name"].as_str().unwrap_or("未命名作品")
-    )];
-    if !chapters.is_empty() {
-        let titles = chapters
-            .iter()
-            .enumerate()
-            .map(|(i, row)| format!("{}. {}", i + 1, row["rawTitle"].as_str().unwrap_or("")))
-            .collect::<Vec<_>>();
-        blocks.push(format!("【章节目录】\n{}", titles.join("\n")));
-    }
+    build_scoped(db, project_id, last_n, focus, &CreationScope::default())
+}
+
+fn format_memories(memories: &[Value]) -> (String, usize) {
     let mut digest = Vec::new();
     let mut included = 0usize;
     for (category, label) in CATEGORY_ORDER {
@@ -101,16 +130,428 @@ pub fn build_for(db: &Connection, project_id: &str, last_n: usize, focus: &str) 
             digest.push(format!("## {label}\n{}", lines.join("\n")));
         }
     }
-    let memory_text = digest.join("\n\n");
-    blocks.push(if memory_text.is_empty() {
-        "【故事记忆】\n（暂无已确认的记忆条目）".into()
+    (digest.join("\n\n"), included)
+}
+
+fn source_chapters(row: &Value) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(row["sourceChaptersJson"].as_str().unwrap_or("[]"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect()
+}
+
+fn is_within_start(
+    sources: &[String],
+    chapter_order: &HashMap<String, usize>,
+    start_pos: usize,
+) -> bool {
+    !sources.is_empty()
+        && sources
+            .iter()
+            .all(|cid| chapter_order.get(cid).is_some_and(|&idx| idx <= start_pos))
+}
+
+pub(crate) fn original_versions<'a>(
+    row: &'a Value,
+    by_id: &'a HashMap<&'a str, &'a Value>,
+) -> impl Iterator<Item = &'a Value> {
+    let mut seen = HashSet::new();
+    std::iter::successors(Some(row), move |current| {
+        let previous = current["supersedesId"].as_str()?;
+        by_id.get(previous).copied()
+    })
+    .take_while(move |item| {
+        item["layer"].as_str().unwrap_or("original") == "original"
+            && seen.insert(item["id"].as_str())
+    })
+}
+
+fn select_relevant_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
+    let query = terms(focus);
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let filtered: Vec<Value> = all
+        .iter()
+        .filter(|row| {
+            let title = format!(
+                "{} {}",
+                row["title"].as_str().unwrap_or(""),
+                row["key"].as_str().unwrap_or("")
+            );
+            relevance(&title, &query) > 0
+                || relevance(row["content"].as_str().unwrap_or(""), &query) > 0
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        return Vec::new();
+    }
+    select_memories(&filtered, focus, budget)
+}
+
+fn select_chapter_excerpts(
+    chapters: &[Value],
+    focus: &str,
+    max_chapters: usize,
+    per_chapter_budget: usize,
+    total_budget: usize,
+) -> Vec<String> {
+    let query = terms(focus);
+    if query.is_empty() || chapters.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, usize)> = chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            let title = row["rawTitle"].as_str().unwrap_or("");
+            let content = row["content"].as_str().unwrap_or("");
+            let score = relevance(title, &query) * 10 + relevance(content, &query);
+            (score > 0).then_some((i, score))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(max_chapters);
+    scored.sort_by_key(|(i, _)| *i);
+    let mut blocks = Vec::new();
+    let mut used = 0usize;
+    for (i, _) in scored {
+        let remaining = total_budget.saturating_sub(used);
+        if remaining < 200 {
+            break;
+        }
+        let row = &chapters[i];
+        let header = format!("### {}\n", crate::chapter_titles::original_title(row));
+        let budget = remaining
+            .min(per_chapter_budget)
+            .saturating_sub(header.encode_utf16().count() + 4);
+        if budget < 120 {
+            break;
+        }
+        let body = excerpt(row["content"].as_str().unwrap_or(""), focus, budget);
+        if body.is_empty() {
+            continue;
+        }
+        let block = format!("{header}{body}");
+        used += block.encode_utf16().count() + 2;
+        blocks.push(block);
+    }
+    blocks
+}
+
+pub fn build_scoped(
+    db: &Connection,
+    project_id: &str,
+    last_n: usize,
+    focus: &str,
+    scope: &CreationScope,
+) -> Result<Context> {
+    let project = one(
+        db,
+        "SELECT name FROM NovelProject WHERE id=?",
+        &[json!(project_id)],
+    )?;
+    let chapters = query(
+        db,
+        "SELECT id,volumeTitle,rawTitle,normalizedIndex,sortOrder,content,splitMethod,flagsJson FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        &[json!(project_id)],
+    )?;
+    let start_pos = if chapters.is_empty() {
+        None
+    } else if let Some(cid) = scope.start_chapter_id.as_deref() {
+        chapters
+            .iter()
+            .position(|row| row["id"].as_str() == Some(cid))
+            .or_else(|| {
+                scope
+                    .start_chapter_number
+                    .filter(|n| *n > 0)
+                    .and_then(|num| {
+                        chapters
+                            .iter()
+                            .rposition(|row| row["normalizedIndex"].as_i64().unwrap_or(0) <= num)
+                    })
+            })
+            .or_else(|| chapters.len().checked_sub(1))
+    } else if let Some(num) = scope.start_chapter_number.filter(|n| *n > 0) {
+        chapters
+            .iter()
+            .rposition(|row| row["normalizedIndex"].as_i64().unwrap_or(0) <= num)
+            .or_else(|| chapters.len().checked_sub(1))
     } else {
-        format!("【故事记忆】\n{memory_text}")
+        chapters.len().checked_sub(1)
+    };
+    let (before_chapters, after_chapters): (&[Value], &[Value]) = match start_pos {
+        Some(pos) => (&chapters[..=pos], &chapters[pos + 1..]),
+        None => (&[], &chapters[..]),
+    };
+    // A later merge must not turn a saved ending into a reference-based branch.
+    let advanced_ending = if let Some(plan_id) = scope.plan_id.as_deref().filter(|_| !after_chapters.is_empty()) {
+        !query(db, "SELECT id FROM ContinuationPlan WHERE id=? AND projectId=? AND continuationScope='project_end'",
+            &[json!(plan_id), json!(project_id)])?.is_empty()
+    } else {
+        false
+    };
+    let is_middle_start = !advanced_ending && !after_chapters.is_empty();
+    let chapters = if advanced_ending { before_chapters } else { chapters.as_slice() };
+    let chapter_order: HashMap<String, usize> = chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| Some((row["id"].as_str()?.to_string(), i)))
+        .collect();
+
+    let all_rows = query(
+        db,
+        "SELECT * FROM MemoryEntry WHERE projectId=? ORDER BY updatedAt DESC,id",
+        &[json!(project_id)],
+    )?;
+    let by_id: HashMap<_, _> = all_rows
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
+
+    let mut fact_pool = Vec::new();
+    let mut creation_pool = Vec::new();
+    let mut reference_pool = Vec::new();
+    for row in &all_rows {
+        if row["isCurrent"] != true {
+            continue;
+        }
+        let layer = row["layer"].as_str().unwrap_or("original");
+        if layer == "creation" {
+            if scope
+                .plan_id
+                .as_deref()
+                .is_some_and(|pid| row["planId"].as_str() == Some(pid))
+            {
+                creation_pool.push(row.clone());
+            }
+            continue;
+        }
+        if after_chapters.is_empty() {
+            fact_pool.push(row.clone());
+            continue;
+        }
+        let Some(pos) = start_pos else {
+            reference_pool.push(row.clone());
+            continue;
+        };
+        let sources = source_chapters(row);
+        if is_within_start(&sources, &chapter_order, pos) {
+            fact_pool.push(row.clone());
+        } else {
+            if let Some(ancestor) = original_versions(row, &by_id)
+                .skip(1)
+                .take(100)
+                .find(|prev| is_within_start(&source_chapters(prev), &chapter_order, pos))
+            {
+                fact_pool.push(ancestor.clone());
+            }
+            reference_pool.push(row.clone());
+        }
+    }
+
+    let query_focus = format!("{}\n{}", scope.requirement, focus);
+    let combined_focus = format!(
+        "{}\n{}",
+        query_focus,
+        before_chapters
+            .iter()
+            .rev()
+            .take(last_n)
+            .map(|row| row["content"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let fact_memories = select_memories(
+        &fact_pool,
+        &combined_focus,
+        if is_middle_start { 10000 } else { 12000 },
+    );
+    let creation_memories = if creation_pool.is_empty() {
+        Vec::new()
+    } else {
+        select_memories(&creation_pool, &combined_focus, 4000)
+    };
+    let follow_mainline = is_middle_start && scope.is_follow_mainline();
+    let mainline_window: Option<(usize, usize)> = if is_middle_start {
+        let after_start = start_pos.map(|p| p + 1).unwrap_or(0);
+        if after_start < chapters.len() {
+            let last_idx = chapters.len() - 1;
+            let (win_start, win_end) = if let Some((r_start, r_end)) = scope.ref_range {
+                let s = r_start.saturating_sub(1).max(after_start).min(last_idx);
+                let e = r_end.saturating_sub(1).max(s).min(last_idx);
+                (s, e)
+            } else {
+                (after_start, (after_start + 14).min(last_idx))
+            };
+            Some((win_start, win_end))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let reference_memories = if follow_mainline {
+        if let Some((win_start, win_end)) = mainline_window {
+            let mut in_window: Vec<(usize, Value)> = Vec::new();
+            let mut outside_window: Vec<Value> = Vec::new();
+            for row in &reference_pool {
+                let sources = source_chapters(row);
+                let first_in_win = sources
+                    .iter()
+                    .filter_map(|cid| chapter_order.get(cid).copied())
+                    .filter(|pos| *pos >= win_start && *pos <= win_end)
+                    .min();
+                if let Some(pos) = first_in_win {
+                    in_window.push((pos, row.clone()));
+                } else {
+                    outside_window.push(row.clone());
+                }
+            }
+            in_window.sort_by_key(|(pos, _)| *pos);
+            let mut chosen = Vec::new();
+            let mut used = 0usize;
+            for (_, mut row) in in_window {
+                if used >= 5000 {
+                    break;
+                }
+                let content = row["content"].as_str().unwrap_or("");
+                let len = content.encode_utf16().count();
+                let remaining = 5000usize.saturating_sub(used);
+                if len > remaining {
+                    if remaining < 120 {
+                        break;
+                    }
+                    row["content"] = json!(excerpt(content, &query_focus, remaining));
+                }
+                used += row["content"].as_str().unwrap_or("").encode_utf16().count();
+                chosen.push(row);
+            }
+            let extra_budget = 6500usize.saturating_sub(used);
+            if extra_budget >= 400 && !outside_window.is_empty() {
+                chosen.extend(select_relevant_memories(
+                    &outside_window,
+                    &query_focus,
+                    extra_budget,
+                ));
+            }
+            chosen
+        } else {
+            select_relevant_memories(&reference_pool, &query_focus, 4000)
+        }
+    } else if is_middle_start {
+        select_relevant_memories(&reference_pool, &query_focus, 3000)
+    } else {
+        Vec::new()
+    };
+
+    let mut blocks = vec![format!(
+        "【作品】{}",
+        project["name"].as_str().unwrap_or("未命名作品")
+    )];
+    if !scope.requirement.trim().is_empty() {
+        let req_heading = if follow_mainline {
+            "【创作要求（起点之后优先遵循；请在尽量沿用原著主线骨架的基础上落实本要求，不得推翻起点之前的原著事实）】"
+        } else {
+            "【创作要求（用于后续情节，提纲和线索不代表已发生的事实；不得推翻已有正文和记忆）】"
+        };
+        blocks.push(format!("{req_heading}\n{}", scope.requirement.trim()));
+    }
+    if !chapters.is_empty() {
+        let format_dir_row = |i: usize, row: &Value| -> String {
+            let num = row["normalizedIndex"]
+                .as_i64()
+                .filter(|n| *n > 0)
+                .unwrap_or(i as i64 + 1);
+            let title = crate::chapter_titles::original_title(row);
+            if start_pos.is_some_and(|pos| i > pos) {
+                if follow_mainline
+                    && mainline_window.is_some_and(|(ws, we)| i >= ws && i <= we)
+                {
+                    format!("{num}. {title}（起点之后，当前对照主线）")
+                } else {
+                    format!("{num}. {title}（起点之后，仅供检索参考）")
+                }
+            } else {
+                format!("{num}. {title}")
+            }
+        };
+        if chapters.len() <= 80 {
+            let titles = chapters
+                .iter()
+                .enumerate()
+                .map(|(i, row)| format_dir_row(i, row))
+                .collect::<Vec<_>>();
+            blocks.push(format!("【章节目录】\n{}", titles.join("\n")));
+        } else {
+            let mut lines = Vec::new();
+            let mut seen_volumes = HashSet::new();
+            let mut vol_lines = Vec::new();
+            for (i, row) in chapters.iter().enumerate() {
+                if let Some(vt) = row["volumeTitle"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if seen_volumes.insert(vt.to_string()) {
+                        vol_lines.push(format!("- {vt}（起于全书第 {} 章）", i + 1));
+                    }
+                }
+            }
+            if !vol_lines.is_empty() {
+                lines.push("【卷级结构】".to_string());
+                lines.extend(vol_lines.into_iter().take(20));
+            }
+            let pos = start_pos.unwrap_or(chapters.len().saturating_sub(1));
+            let before_from = pos.saturating_sub(14);
+            let (after_from, after_to) = mainline_window.unwrap_or_else(|| {
+                let s = (pos + 1).min(chapters.len().saturating_sub(1));
+                let e = (pos + 25).min(chapters.len().saturating_sub(1));
+                (s, e)
+            });
+            lines.push(format!(
+                "【当前窗口目录（全书共 {} 章，已精简展示起点前后与对照区间）】",
+                chapters.len()
+            ));
+            for i in before_from..=pos {
+                lines.push(format_dir_row(i, &chapters[i]));
+            }
+            if is_middle_start && after_from > pos {
+                if after_from > pos + 1 {
+                    lines.push(format!("……（略去第 {}–{} 章）", pos + 2, after_from));
+                }
+                for i in after_from..=after_to.min(chapters.len().saturating_sub(1)) {
+                    lines.push(format_dir_row(i, &chapters[i]));
+                }
+            }
+            blocks.push(format!("【章节目录】\n{}", lines.join("\n")));
+        }
+    }
+
+    let (fact_text, fact_included) = format_memories(&fact_memories);
+    let (creation_text, creation_included) = format_memories(&creation_memories);
+    let fact_heading = if is_middle_start {
+        "【原著事实记忆（起点及之前，不可推翻）】"
+    } else {
+        "【故事记忆】"
+    };
+    blocks.push(if fact_text.is_empty() {
+        format!("{fact_heading}\n（暂无已确认的记忆条目）")
+    } else {
+        format!("{fact_heading}\n{fact_text}")
     });
+    if !creation_text.is_empty() {
+        blocks.push(format!("【本分支创作记忆（当前方向已发生）】\n{creation_text}"));
+    }
+
     let mut recent_blocks = Vec::new();
     let mut recent_used = 0usize;
-    for row in chapters.iter().rev().take(last_n) {
-        let header = format!("### {}\n", row["rawTitle"].as_str().unwrap_or(""));
+    for row in before_chapters.iter().rev().take(last_n) {
+        let header = format!("### {}\n", crate::chapter_titles::original_title(row));
         let content = row["content"].as_str().unwrap_or("");
         let whole = format!("{header}{content}");
         let remaining = 8000usize.saturating_sub(recent_used);
@@ -139,14 +580,102 @@ pub fn build_for(db: &Connection, project_id: &str, last_n: usize, focus: &str) 
     recent_blocks.reverse();
     let recent = recent_blocks.join("\n\n");
     if !recent.is_empty() {
-        blocks.push(format!("【最近章节原文】\n{recent}"));
+        let heading = if is_middle_start {
+            "【起点及之前最近章节原文（硬事实）】"
+        } else {
+            "【最近章节原文】"
+        };
+        blocks.push(format!("{heading}\n{recent}"));
     }
-    if all.len() > included {
+
+    if before_chapters.len() > last_n {
+        let earlier = &before_chapters[..before_chapters.len() - last_n];
+        let earlier_excerpts = select_chapter_excerpts(earlier, &query_focus, 2, 1500, 3000);
+        if !earlier_excerpts.is_empty() {
+            blocks.push(format!(
+                "【起点前相关原著片段（硬事实）】\n{}",
+                earlier_excerpts.join("\n\n")
+            ));
+        }
+    }
+
+    if is_middle_start {
+        let mut ref_parts = Vec::new();
+        let (ref_mem_text, _) = format_memories(&reference_memories);
+        if !ref_mem_text.is_empty() {
+            ref_parts.push(ref_mem_text);
+        }
+        if follow_mainline {
+            if let Some((win_start, win_end)) = mainline_window {
+                let mut seq_blocks = Vec::new();
+                let mut seq_used = 0usize;
+                for i in win_start..=win_end.min(chapters.len().saturating_sub(1)) {
+                    if seq_blocks.len() >= 6 || seq_used >= 5400 {
+                        break;
+                    }
+                    let row = &chapters[i];
+                    let title = crate::chapter_titles::original_title(row);
+                    let content = row["content"].as_str().unwrap_or("").trim();
+                    if content.is_empty() {
+                        continue;
+                    }
+                    let remaining = 5400usize.saturating_sub(seq_used);
+                    let per_budget = remaining.min(900);
+                    if per_budget < 120 {
+                        break;
+                    }
+                    let body = excerpt(content, &query_focus, per_budget);
+                    let block = format!("### 第 {} 章 · {title}\n{body}", i + 1);
+                    seq_used += block.encode_utf16().count() + 2;
+                    seq_blocks.push(block);
+                }
+                if !seq_blocks.is_empty() {
+                    ref_parts.push(format!(
+                        "【按顺序节选的后续原著原文（第 {}–{} 章）】\n{}",
+                        win_start + 1,
+                        win_end + 1,
+                        seq_blocks.join("\n\n")
+                    ));
+                }
+                if !ref_parts.is_empty() {
+                    blocks.push(format!(
+                        "【起点之后的原著主线（当前对照：第 {}–{} 章；请尽量沿用此主线骨架与时间线，仅在与创作要求冲突处微调或在间隙穿插原创）】\n{}",
+                        win_start + 1,
+                        win_end + 1,
+                        ref_parts.join("\n\n")
+                    ));
+                }
+            }
+        } else {
+            let after_excerpts = select_chapter_excerpts(after_chapters, &query_focus, 2, 1200, 2400);
+            if !after_excerpts.is_empty() {
+                ref_parts.push(after_excerpts.join("\n\n"));
+            }
+            if !ref_parts.is_empty() {
+                blocks.push(format!(
+                    "【起点之后的原著（仅供参考，不是已发生事实，可被创作要求修改）】\n{}",
+                    ref_parts.join("\n\n")
+                ));
+            }
+        }
+    }
+
+    let total_scoped_memories = fact_pool.len() + creation_pool.len();
+    let included = fact_included + creation_included;
+    if total_scoped_memories > included {
         blocks.push(format!(
             "（注：按当前任务相关性选取记忆，另有 {} 条未纳入；检查结果仅覆盖提供的上下文。）",
-            all.len() - included
+            total_scoped_memories - included
         ));
     }
+
+    let mut memories = fact_memories;
+    memories.extend(creation_memories);
+    let sample_source = if !fact_text.is_empty() {
+        &fact_text
+    } else {
+        &creation_text
+    };
     let total_chars = blocks
         .iter()
         .map(|block| block.encode_utf16().count())
@@ -157,7 +686,9 @@ pub fn build_for(db: &Connection, project_id: &str, last_n: usize, focus: &str) 
         total_chars,
         memory_count: included,
         chapter_count: chapters.len(),
-        memory_sample: memory_text.chars().take(400).collect(),
+        before_chapter_count: before_chapters.len(),
+        is_middle_start,
+        memory_sample: sample_source.chars().take(400).collect(),
         memories,
     })
 }
@@ -173,6 +704,72 @@ fn terms(text: &str) -> HashSet<String> {
 }
 fn relevance(text: &str, focus: &HashSet<String>) -> usize {
     terms(text).intersection(focus).count()
+}
+
+#[derive(Clone, Debug)]
+pub struct TargetedChapter {
+    pub chapter_id: String,
+    pub ordinal: usize,
+    pub title: String,
+    pub excerpt: String,
+    pub chars: usize,
+}
+
+/// 按检索目标从原著章节中选出最相关的章节并按预算节选，不发送整本小说。
+pub fn retrieve_targeted_chapters(
+    chapters: &[Value],
+    query_text: &str,
+    max_chapters: usize,
+    per_chapter_budget: usize,
+    total_budget: usize,
+) -> Vec<TargetedChapter> {
+    let query = terms(query_text);
+    if query.is_empty() || chapters.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, usize)> = chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            let title = row["rawTitle"].as_str().unwrap_or("");
+            let content = row["content"].as_str().unwrap_or("");
+            let score = relevance(title, &query) * 10 + relevance(content, &query);
+            (score > 0).then_some((i, score))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(max_chapters.max(1));
+    scored.sort_by_key(|(i, _)| *i);
+
+    let mut result = Vec::new();
+    let mut used = 0usize;
+    for (i, _) in scored {
+        let remaining = total_budget.saturating_sub(used);
+        if remaining < 200 {
+            break;
+        }
+        let row = &chapters[i];
+        let Some(chapter_id) = row["id"].as_str() else {
+            continue;
+        };
+        let title = crate::chapter_titles::original_title(row);
+        let ordinal = row["ordinal"].as_u64().map(|n| n as usize).unwrap_or(i + 1);
+        let budget = remaining.min(per_chapter_budget);
+        let body = excerpt(row["content"].as_str().unwrap_or(""), query_text, budget);
+        if body.trim().is_empty() {
+            continue;
+        }
+        let chars = body.encode_utf16().count();
+        used += chars;
+        result.push(TargetedChapter {
+            chapter_id: chapter_id.to_string(),
+            ordinal,
+            title,
+            excerpt: body,
+            chars,
+        });
+    }
+    result
 }
 
 /// 在容量受限时保留相关原文片段，省略处明确标记，不生成或改写事实。
@@ -223,9 +820,7 @@ pub fn excerpt(text: &str, focus: &str, budget: usize) -> String {
 
 fn select_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
     let query = terms(focus);
-    let mut order: Vec<usize> = (0..all.len()).collect();
-    order.sort_by_cached_key(|&i| {
-        let row = &all[i];
+    let score = |row: &Value| {
         let title = format!(
             "{} {}",
             row["title"].as_str().unwrap_or(""),
@@ -236,12 +831,12 @@ fn select_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
             "thread" if row["status"] != "resolved" => 8,
             _ => 0,
         };
-        std::cmp::Reverse(
-            relevance(&title, &query) * 20
-                + relevance(row["content"].as_str().unwrap_or(""), &query).min(80)
-                + baseline,
-        )
-    });
+        relevance(&title, &query) * 20
+            + relevance(row["content"].as_str().unwrap_or(""), &query).min(80)
+            + baseline
+    };
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by_cached_key(|&i| std::cmp::Reverse(score(&all[i])));
     let mut selected = Vec::new();
     let mut used = 0;
     // 基础概要及文风各保留一条，其余容量按任务相关性分配。
@@ -255,6 +850,19 @@ fn select_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
     for i in reserved.into_iter().chain(order) {
         if !seen.insert(i) {
             continue;
+        }
+        let category = all[i]["category"].as_str().unwrap_or("");
+        if !query.is_empty() && !matches!(category, "summary" | "style") {
+            let title = format!(
+                "{} {}",
+                all[i]["title"].as_str().unwrap_or(""),
+                all[i]["key"].as_str().unwrap_or("")
+            );
+            if relevance(&title, &query) == 0
+                && relevance(all[i]["content"].as_str().unwrap_or(""), &query) == 0
+            {
+                continue;
+            }
         }
         let mut row = all[i].clone();
         let overhead = row["title"].as_str().unwrap_or("").encode_utf16().count()

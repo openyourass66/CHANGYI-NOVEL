@@ -1,12 +1,24 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import Link from "@/compat/link";
 import { notify } from "@/components/operation-prompt";
-import { Download, Loader2, MapPin, Plus, Search, TriangleAlert } from "lucide-react";
+import { ArrowRight, Check, Download, Loader2, MapPin, Pencil, Plus, RotateCcw, Search, ShieldAlert, Trash2, TriangleAlert, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import {
   MEMORY_CATEGORY,
   MEMORY_STATUS,
@@ -15,7 +27,14 @@ import {
   type MemoryCategory,
 } from "@/lib/domain";
 import { cn } from "@/lib/utils";
-import type { KeyConflict, KnowledgeView, MemoryEntryView } from "@/lib/memory-view";
+import {
+  formatMemoryScopeLabel,
+  type KeyConflict,
+  type KnowledgeView,
+  type MemoryEntryView,
+  type MemoryLayer,
+} from "@/lib/memory-view";
+import type { ProposalView } from "@/lib/ai/types";
 import { MemoryEditor, type ChapterOption } from "@/components/projects/memory-editor";
 import { MemoryImportDialog } from "@/components/projects/memory-import-dialog";
 import { KnowledgePanel } from "@/components/projects/knowledge-panel";
@@ -29,7 +48,8 @@ type MemoryListResponse = {
 };
 
 const ALL = "all" as const;
-type CategoryFilter = MemoryCategory | typeof ALL;
+const CORE = "core" as const;
+type CategoryFilter = MemoryCategory | typeof CORE | typeof ALL;
 
 const dateFmt = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
@@ -38,7 +58,16 @@ const dateFmt = new Intl.DateTimeFormat("zh-CN", {
   minute: "2-digit",
 });
 
-const CATEGORIES = Object.keys(MEMORY_CATEGORY) as MemoryCategory[];
+const CORE_CATEGORIES: MemoryCategory[] = [
+  "character",
+  "story-bible",
+  "timeline",
+  "thread",
+  "style",
+  "glossary",
+];
+const INDEX_CATEGORIES: MemoryCategory[] = ["chapter-note", "summary", "outline"];
+const CORE_SET = new Set<MemoryCategory>(CORE_CATEGORIES);
 
 export function MemoryWorkbench({
   projectId,
@@ -47,7 +76,9 @@ export function MemoryWorkbench({
   initialCounts,
   initialConflicts,
   initialKnowledge,
+  initialProposals = [],
   chapters,
+  plans = [],
   focusEntryId = null,
 }: {
   projectId: string;
@@ -56,17 +87,34 @@ export function MemoryWorkbench({
   initialCounts: Record<string, number>;
   initialConflicts: KeyConflict[];
   initialKnowledge: KnowledgeView[];
+  initialProposals?: ProposalView[];
   chapters: ChapterOption[];
+  plans?: { id: string; direction: string }[];
   /** 由 ?entry= 传入时，进入页面后滚动到该条目并短暂高亮。 */
   focusEntryId?: string | null;
 }) {
   const [entries, setEntries] = useState(initialEntries);
   const [counts, setCounts] = useState(initialCounts);
   const [conflicts, setConflicts] = useState(initialConflicts);
-  const [category, setCategory] = useState<CategoryFilter>(ALL);
+  const [proposals, setProposals] = useState<ProposalView[]>(initialProposals);
+  const [category, setCategory] = useState<CategoryFilter>(() => {
+    if (focusEntryId) {
+      const target = initialEntries.find((e) => e.id === focusEntryId);
+      if (target && !CORE_SET.has(target.category)) return target.category;
+    }
+    const coreCount = CORE_CATEGORIES.reduce((sum, c) => sum + (initialCounts[c] ?? 0), 0);
+    const totalCount = Object.values(initialCounts).reduce((a, b) => a + b, 0);
+    return coreCount > 0 || totalCount === 0 ? CORE : ALL;
+  });
+  const [layer, setLayer] = useState<MemoryLayer | typeof ALL>(ALL);
+  const [planFilter, setPlanFilter] = useState<string>(ALL);
   const [query, setQuery] = useState("");
-  const [tab, setTab] = useState<"entries" | "knowledge" | "conflicts">("entries");
+  const [tab, setTab] = useState<"entries" | "inbox" | "knowledge" | "conflicts">("entries");
   const [loading, setLoading] = useState(false);
+  const [proposalBusy, setProposalBusy] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [deleting, setDeleting] = useState(false);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [flashEntryId, setFlashEntryId] = useState<string | null>(focusEntryId);
   const [editor, setEditor] = useState<{
     entry: MemoryEntryView | null;
@@ -111,12 +159,19 @@ export function MemoryWorkbench({
   }, [focusEntryId]);
 
   const load = useCallback(
-    async (nextCategory: CategoryFilter, nextQuery: string) => {
+    async (
+      nextCategory: CategoryFilter,
+      nextQuery: string,
+      nextLayer: MemoryLayer | typeof ALL = layer,
+      nextPlan: string = planFilter,
+    ) => {
       setLoading(true);
       try {
         const p = new URLSearchParams();
-        if (nextCategory !== ALL) p.set("category", nextCategory);
+        if (nextCategory !== ALL && nextCategory !== CORE) p.set("category", nextCategory);
         if (nextQuery.trim()) p.set("q", nextQuery.trim());
+        if (nextLayer !== ALL) p.set("layer", nextLayer);
+        if (nextLayer === "creation" && nextPlan !== ALL) p.set("planId", nextPlan);
         const res = await fetch(`/api/projects/${projectId}/memory?${p.toString()}`, {
           cache: "no-store",
         });
@@ -125,28 +180,96 @@ export function MemoryWorkbench({
         setEntries(data.entries);
         setCounts(data.counts);
         setConflicts(data.conflicts);
+        setSelectedIds((prev) => {
+          if (prev.size === 0) return prev;
+          const valid = new Set(data.entries.map((e) => e.id));
+          const next = new Set([...prev].filter((id) => valid.has(id)));
+          return next.size === prev.size ? prev : next;
+        });
       } catch (err) {
         notify.error(err instanceof Error ? err.message : "加载失败");
       } finally {
         setLoading(false);
       }
     },
-    [projectId],
+    [projectId, layer, planFilter],
   );
 
   function selectCategory(next: CategoryFilter) {
     setCategory(next);
-    void load(next, query);
+    void load(next, query, layer, planFilter);
+  }
+
+  function selectLayer(next: MemoryLayer | typeof ALL) {
+    setLayer(next);
+    const nextPlan = next === "creation" ? planFilter : ALL;
+    if (next !== "creation") setPlanFilter(ALL);
+    void load(category, query, next, nextPlan);
+  }
+
+  function selectPlanFilter(next: string) {
+    setPlanFilter(next);
+    void load(category, query, layer, next);
   }
 
   function onQueryChange(value: string) {
     setQuery(value);
     if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(() => void load(category, value), 300);
+    debounceRef.current = setTimeout(() => void load(category, value, layer, planFilter), 300);
+  }
+
+  const refreshProposals = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/projects/${projectId}/proposals`, { cache: "no-store" });
+      const data = (await res.json()) as { proposals?: ProposalView[] };
+      if (res.ok && data.proposals) setProposals(data.proposals);
+    } catch {
+      // 刷新失败不打断主流程
+    }
+  }, [projectId]);
+
+  async function resolveProposal(id: string, action: "accept" | "reject" | "force-accept") {
+    setProposalBusy(id);
+    try {
+      const url =
+        action === "force-accept"
+          ? `/api/proposals/${id}/accept?force=1`
+          : `/api/proposals/${id}/${action}`;
+      const res = await fetch(url, { method: "POST" });
+      const data = (await res.json()) as { message?: string; error?: string };
+      if (!res.ok) throw new Error(data.error ?? "操作失败");
+      if (data.message) notify.warning(data.message);
+      else notify.success(action === "reject" ? "已忽略提案，保留现有记忆" : "已采纳并写入记忆");
+      await Promise.all([refreshProposals(), load(category, query, layer, planFilter)]);
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : "操作失败");
+    } finally {
+      setProposalBusy(null);
+    }
+  }
+
+  async function acceptAllPending() {
+    setProposalBusy("accept-all");
+    try {
+      const res = await fetch(`/api/projects/${projectId}/proposals/accept-all`, { method: "POST" });
+      const data = (await res.json()) as { accepted?: number; conflicted?: number; error?: string };
+      if (!res.ok) throw new Error(data.error ?? "批量采纳失败");
+      notify.success(
+        `已采纳 ${data.accepted ?? 0} 条${data.conflicted ? `，${data.conflicted} 条冲突待裁决` : ""}`,
+      );
+      await Promise.all([refreshProposals(), load(category, query, layer, planFilter)]);
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : "批量采纳失败");
+    } finally {
+      setProposalBusy(null);
+    }
   }
 
   function openCreate() {
-    setEditor({ entry: null, category: category === ALL ? CATEGORIES[0] : category });
+    setEditor({
+      entry: null,
+      category: category === ALL || category === CORE ? CORE_CATEGORIES[0] : category,
+    });
   }
 
   function openEdit(entry: MemoryEntryView) {
@@ -158,8 +281,59 @@ export function MemoryWorkbench({
     void load(category, query);
   }
 
+  function toggleSelected(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function bulkDelete() {
+    if (selectedIds.size === 0) return;
+    setDeleting(true);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/memory/bulk-delete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [...selectedIds] }),
+      });
+      const data = (await res.json()) as { deleted?: number; entries?: number; error?: string };
+      if (!res.ok) throw new Error(data.error ?? "删除失败");
+      notify.success(`已删除 ${data.entries ?? selectedIds.size} 条记忆（含历史版本共 ${data.deleted ?? 0} 条）`);
+      setSelectedIds(new Set());
+      setConfirmBulkDelete(false);
+      await load(category, query);
+    } catch (err) {
+      notify.error(err instanceof Error ? err.message : "删除失败");
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  const visibleEntries = useMemo(
+    () => (category === CORE ? entries.filter((e) => CORE_SET.has(e.category)) : entries),
+    [entries, category],
+  );
+  const entryById = useMemo(
+    () => new Map(entries.map((e) => [e.id, e])),
+    [entries],
+  );
+  const inboxProposals = useMemo(
+    () => proposals.filter((p) => p.state === "conflicted" || p.state === "pending"),
+    [proposals],
+  );
+  const pendingInboxCount = useMemo(
+    () => inboxProposals.filter((p) => p.state === "pending").length,
+    [inboxProposals],
+  );
+  const conflictedInboxCount = inboxProposals.length - pendingInboxCount;
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
-  const currentCount = category === ALL ? total : (counts[category] ?? 0);
+  const coreTotal = CORE_CATEGORIES.reduce((sum, c) => sum + (counts[c] ?? 0), 0);
+  const currentCount =
+    category === ALL ? total : category === CORE ? coreTotal : (counts[category] ?? 0);
+  const allSelected = visibleEntries.length > 0 && visibleEntries.every((e) => selectedIds.has(e.id));
 
   return (
     <div ref={rootRef} className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 lg:px-6">
@@ -168,10 +342,16 @@ export function MemoryWorkbench({
         <div className="space-y-1.5">
           <h1 className="text-2xl font-semibold tracking-tight">{projectName}</h1>
           <p className="text-sm text-muted-foreground">
-            故事记忆 · 明述与推断分列，出处可回溯到原文；更新生成新版本，人工修改不被覆盖。
+            故事记忆 · 默认聚焦人物、设定、时间线与悬念等核心资产；章节笔记归入下方索引区，人工修改不被覆盖。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" asChild>
+            <Link href={`/projects/${projectId}/continuation`}>
+              前往续写创作
+              <ArrowRight className="size-4" aria-hidden />
+            </Link>
+          </Button>
           <MemoryImportDialog
             projectId={projectId}
             onImported={() => {
@@ -181,7 +361,7 @@ export function MemoryWorkbench({
           <Button variant="outline" size="sm" asChild>
             <a href={`/api/projects/${projectId}/memory/export`}>
               <Download className="size-4" aria-hidden />
-              导出记忆（Markdown）
+              导出记忆
             </a>
           </Button>
         </div>
@@ -189,10 +369,21 @@ export function MemoryWorkbench({
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)} className="gap-4">
         <TabsList>
-          <TabsTrigger value="entries">记忆条目 {total}</TabsTrigger>
+          <TabsTrigger value="entries">故事记忆 {coreTotal}</TabsTrigger>
+          <TabsTrigger value="inbox">
+            待处理提案
+            {inboxProposals.length > 0 && (
+              <Badge
+                variant="outline"
+                className={cn("ml-1", toneClass(conflictedInboxCount > 0 ? "warning" : "info"))}
+              >
+                {inboxProposals.length}
+              </Badge>
+            )}
+          </TabsTrigger>
           <TabsTrigger value="knowledge">人物认知 {initialKnowledge.length}</TabsTrigger>
           <TabsTrigger value="conflicts">
-            冲突审阅
+            同键并存
             {conflicts.length > 0 && (
               <Badge variant="outline" className={cn("ml-1", toneClass("warning"))}>
                 {conflicts.length}
@@ -203,18 +394,58 @@ export function MemoryWorkbench({
 
         <TabsContent value="entries" className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative w-full max-w-xs">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
-                aria-hidden
-              />
-              <Input
-                value={query}
-                onChange={(e) => onQueryChange(e.target.value)}
-                placeholder="搜索标题、键或内容"
-                className="pl-8"
-                aria-label="搜索记忆条目"
-              />
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-full max-w-xs sm:w-64">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+                  aria-hidden
+                />
+                <Input
+                  value={query}
+                  onChange={(e) => onQueryChange(e.target.value)}
+                  placeholder="搜索标题、键或内容"
+                  className="pl-8"
+                  aria-label="搜索记忆条目"
+                />
+              </div>
+              <div className="flex items-center gap-1 rounded-md border bg-card p-0.5 text-xs" role="group" aria-label="记忆分层筛选">
+                {(
+                  [
+                    [ALL, "全部"],
+                    ["original", "原著记忆"],
+                    ["creation", "创作记忆"],
+                  ] as const
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => selectLayer(value)}
+                    className={cn(
+                      "rounded px-2.5 py-1 transition-colors",
+                      layer === value
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:bg-muted",
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {layer === "creation" && plans.length > 0 && (
+                <select
+                  aria-label="按方向筛选创作记忆"
+                  value={planFilter}
+                  onChange={(e) => selectPlanFilter(e.target.value)}
+                  className="h-8 max-w-[200px] truncate rounded-md border bg-background px-2 text-xs"
+                >
+                  <option value={ALL}>全部方向</option>
+                  {plans.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.direction.slice(0, 24)}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
             <Button onClick={openCreate}>
               <Plus className="size-4" />
@@ -224,33 +455,82 @@ export function MemoryWorkbench({
 
           <div ref={entriesPanelRef} className="grid min-h-0 gap-4 md:grid-cols-[220px_minmax(0,1fr)]">
             <aside aria-label="记忆分类" className="min-h-0">
-              <div className="rounded-lg border bg-card p-1.5 md:h-full md:overflow-y-auto md:overscroll-contain">
-                <CategoryButton
-                  active={category === ALL}
-                  label="全部"
-                  count={total}
-                  onClick={() => selectCategory(ALL)}
-                />
-                {CATEGORIES.map((c) => (
+              <div className="space-y-3 rounded-lg border bg-card p-1.5 md:h-full md:overflow-y-auto md:overscroll-contain">
+                <div className="space-y-0.5">
+                  <p className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-muted-foreground">
+                    核心故事记忆
+                  </p>
                   <CategoryButton
-                    key={c}
-                    active={category === c}
-                    label={MEMORY_CATEGORY[c]}
-                    count={counts[c] ?? 0}
-                    onClick={() => selectCategory(c)}
+                    active={category === CORE}
+                    label="核心全部"
+                    count={coreTotal}
+                    onClick={() => selectCategory(CORE)}
                   />
-                ))}
+                  {CORE_CATEGORIES.map((c) => (
+                    <CategoryButton
+                      key={c}
+                      active={category === c}
+                      label={MEMORY_CATEGORY[c]}
+                      count={counts[c] ?? 0}
+                      onClick={() => selectCategory(c)}
+                    />
+                  ))}
+                </div>
+                <div className="space-y-0.5 border-t pt-2">
+                  <p className="px-2.5 pt-0.5 pb-1 text-[11px] font-medium text-muted-foreground">
+                    索引与摘要
+                  </p>
+                  {INDEX_CATEGORIES.map((c) => (
+                    <CategoryButton
+                      key={c}
+                      active={category === c}
+                      label={MEMORY_CATEGORY[c]}
+                      count={counts[c] ?? 0}
+                      onClick={() => selectCategory(c)}
+                    />
+                  ))}
+                  <CategoryButton
+                    active={category === ALL}
+                    label="全部（含索引）"
+                    count={total}
+                    onClick={() => selectCategory(ALL)}
+                  />
+                </div>
               </div>
             </aside>
 
             <section aria-label="记忆条目区域" aria-busy={loading} className="relative h-[420px] min-h-0 min-w-0 overflow-hidden rounded-lg border bg-card md:h-auto">
               <div className="absolute inset-0 flex min-h-0 flex-col">
                 <div className="flex shrink-0 items-center justify-between gap-3 border-b px-3 py-2.5 text-xs text-muted-foreground" role="status">
-                  <span>共 {currentCount} 条</span>
-                  {loading ? <span className="flex items-center gap-1.5"><Loader2 className="size-3 animate-spin" aria-hidden />加载中…</span> : <span>条目列表</span>}
+                  <div className="flex items-center gap-3">
+                    <span>共 {currentCount} 条</span>
+                    {visibleEntries.length > 0 && (
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <Checkbox
+                          checked={allSelected}
+                          onCheckedChange={(checked) =>
+                            setSelectedIds(checked ? new Set(visibleEntries.map((e) => e.id)) : new Set())
+                          }
+                        />
+                        全选当前列表
+                      </label>
+                    )}
+                    {selectedIds.size > 0 && (
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        disabled={deleting}
+                        onClick={() => setConfirmBulkDelete(true)}
+                      >
+                        <Trash2 className="size-3.5" aria-hidden />
+                        删除所选（{selectedIds.size}）
+                      </Button>
+                    )}
+                  </div>
+                  {loading ? <span className="flex items-center gap-1.5"><Loader2 className="size-3 animate-spin" aria-hidden />加载中…</span> : <span>{category === CORE ? "核心记忆列表（已隐藏章节笔记）" : "条目列表"}</span>}
                 </div>
                 <div ref={entriesScrollRef} role="region" aria-label="记忆条目列表" tabIndex={0} className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3 [overflow-anchor:none] [scrollbar-gutter:stable] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
-              {entries.length === 0 && (
+              {visibleEntries.length === 0 && (
                 <div className="rounded-lg border border-dashed p-10 text-center">
                   <p className="text-sm text-muted-foreground">
                     {query.trim() ? "没有匹配的记忆条目。" : "该分类下暂无记忆条目。"}
@@ -261,61 +541,81 @@ export function MemoryWorkbench({
                   </Button>
                 </div>
               )}
-              {entries.length > 0 && (
+              {visibleEntries.length > 0 && (
                 <>
-                  <ul role="list" className="space-y-3">
-                    {entries.map((e) => (
+                  <ul role="list" className="space-y-2.5">
+                    {visibleEntries.map((e) => (
                       <li key={e.id} data-entry-id={e.id}>
-                        <button
-                          type="button"
-                          onClick={() => openEdit(e)}
-                          className={cn(
-                            "w-full rounded-lg border bg-card p-5 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                            flashEntryId === e.id && "ring-2 ring-warning",
-                          )}
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-medium">
-                                  {e.title || e.key || "（无标题）"}
-                                </span>
-                                <Badge
-                                  variant="outline"
-                                  className={toneClass(MEMORY_STATUS_TONE[e.status] ?? "muted")}
-                                >
-                                  {MEMORY_STATUS[e.status]}
-                                </Badge>
-                                <Badge variant="secondary" className="text-xs">
-                                  {MEMORY_CATEGORY[e.category]}
-                                </Badge>
-                                {e.revision > 1 && (
-                                  <span className="font-mono text-xs text-muted-foreground">
-                                    v{e.revision}
+                        <div className="flex items-start gap-3 rounded-lg border bg-card p-4">
+                          <Checkbox
+                            className="mt-1"
+                            aria-label={`选择 ${e.title || e.key || "记忆条目"}`}
+                            checked={selectedIds.has(e.id)}
+                            onCheckedChange={() => toggleSelected(e.id)}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => openEdit(e)}
+                            className={cn(
+                              "min-w-0 flex-1 rounded-md text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                              flashEntryId === e.id && "ring-2 ring-warning",
+                            )}
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-medium">
+                                    {e.title || e.key || "（无标题）"}
                                   </span>
+                                  {(category === CORE || category === ALL) && (
+                                    <Badge variant="secondary" className="text-xs">
+                                      {MEMORY_CATEGORY[e.category]}
+                                    </Badge>
+                                  )}
+                                  <Badge
+                                    variant="outline"
+                                    className={cn("text-xs", toneClass(MEMORY_STATUS_TONE[e.status] ?? "muted"))}
+                                  >
+                                    {MEMORY_STATUS[e.status]}
+                                  </Badge>
+                                  {e.layer === "creation" && (
+                                    <Badge variant="outline" className={cn("text-xs", toneClass("info"))}>
+                                      {formatMemoryScopeLabel(e)}
+                                    </Badge>
+                                  )}
+                                  {e.revision > 1 && (
+                                    <span className="font-mono text-xs text-muted-foreground">
+                                      v{e.revision}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="line-clamp-3 text-sm leading-relaxed text-muted-foreground">
+                                  {e.content}
+                                </p>
+                                {e.citations.length > 0 && (
+                                  <p className="flex flex-wrap items-center gap-1 pt-0.5">
+                                    {e.citations.slice(0, 3).map((c, i) => (
+                                      <span
+                                        key={i}
+                                        className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs text-muted-foreground"
+                                      >
+                                        <MapPin className="size-3" aria-hidden />第 {c.chapterIndex} 章
+                                      </span>
+                                    ))}
+                                    {e.citations.length > 3 && (
+                                      <span className="text-xs text-muted-foreground">
+                                        +{e.citations.length - 3} 章
+                                      </span>
+                                    )}
+                                  </p>
                                 )}
                               </div>
-                              <p className="line-clamp-3 text-sm leading-relaxed text-muted-foreground">
-                                {e.content}
-                              </p>
-                              {e.citations.length > 0 && (
-                                <p className="flex flex-wrap items-center gap-1 pt-1">
-                                  {e.citations.map((c, i) => (
-                                    <span
-                                      key={i}
-                                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs text-muted-foreground"
-                                    >
-                                      <MapPin className="size-3" aria-hidden />第 {c.chapterIndex} 章
-                                    </span>
-                                  ))}
-                                </p>
-                              )}
+                              <span className="shrink-0 text-xs text-muted-foreground">
+                                {dateFmt.format(new Date(e.updatedAt))}
+                              </span>
                             </div>
-                            <span className="shrink-0 text-xs text-muted-foreground">
-                              {dateFmt.format(new Date(e.updatedAt))}
-                            </span>
-                          </div>
-                        </button>
+                          </button>
+                        </div>
                       </li>
                     ))}
                   </ul>
@@ -325,6 +625,146 @@ export function MemoryWorkbench({
               </div>
             </section>
           </div>
+        </TabsContent>
+
+        <TabsContent value="inbox" className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-muted-foreground">
+              集中处理待审阅与冲突提案（共 {inboxProposals.length} 条{conflictedInboxCount > 0 ? `，其中 ${conflictedInboxCount} 条与人工修改冲突` : ""}）。
+            </p>
+            <div className="flex items-center gap-2">
+              {pendingInboxCount > 0 && (
+                <Button size="sm" disabled={Boolean(proposalBusy)} onClick={() => void acceptAllPending()}>
+                  {proposalBusy === "accept-all" ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
+                  全部采纳待审阅（{pendingInboxCount}）
+                </Button>
+              )}
+              <Button variant="outline" size="sm" disabled={Boolean(proposalBusy)} onClick={() => void refreshProposals()}>
+                <RotateCcw className="size-4" />
+                刷新
+              </Button>
+            </div>
+          </div>
+
+          {inboxProposals.length === 0 ? (
+            <div className="rounded-lg border border-dashed p-10 text-center">
+              <p className="text-sm text-muted-foreground">
+                暂无待处理提案。开启自动采纳时，无冲突的新记忆会直接写入故事记忆，只有与人工编辑冲突的条目会留在这里等待裁决。
+              </p>
+            </div>
+          ) : (
+            <ul role="list" className="space-y-3">
+              {inboxProposals.map((p) => {
+                const existing = p.targetEntryId ? entryById.get(p.targetEntryId) ?? null : null;
+                const busy = proposalBusy === p.id;
+                return (
+                  <li key={p.id} className="space-y-3 rounded-lg border bg-card p-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge
+                        variant="outline"
+                        className={toneClass(p.state === "conflicted" ? "warning" : "info")}
+                      >
+                        {p.state === "conflicted" ? "冲突待裁决" : "待审阅"}
+                      </Badge>
+                      <Badge variant="secondary" className="text-xs">
+                        {MEMORY_CATEGORY[p.category]}
+                      </Badge>
+                      <span className="font-medium">{p.title || p.key || "（无标题）"}</span>
+                      {p.layer === "creation" && (
+                        <Badge variant="outline" className={cn("text-xs", toneClass("info"))}>
+                          {p.planTitle ? `创作记忆 · ${p.planTitle}` : "创作记忆"}
+                        </Badge>
+                      )}
+                      {p.draftLabel && (
+                        <Badge variant="outline" className="text-xs font-normal">
+                          来自 {p.draftLabel}
+                        </Badge>
+                      )}
+                    </div>
+
+                    {p.state === "conflicted" && p.reason && (
+                      <p className="flex items-center gap-1.5 text-xs text-warning">
+                        <ShieldAlert className="size-3.5 shrink-0" aria-hidden />
+                        {p.reason}
+                      </p>
+                    )}
+
+                    {p.state === "conflicted" && existing ? (
+                      <div className="grid gap-3 md:grid-cols-2">
+                        <div className="space-y-1 rounded-md border bg-muted/30 p-3">
+                          <p className="text-xs font-medium text-muted-foreground">
+                            当前已保存版本（v{existing.revision} · 人工修改）
+                          </p>
+                          <p className="text-sm whitespace-pre-wrap">{existing.content}</p>
+                        </div>
+                        <div className="space-y-1 rounded-md border border-warning/40 bg-warning/5 p-3">
+                          <p className="text-xs font-medium text-warning">新提取提案</p>
+                          <p className="text-sm whitespace-pre-wrap">{p.content}</p>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-sm whitespace-pre-wrap text-muted-foreground">{p.content}</p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {p.state === "conflicted" ? (
+                        <>
+                          {existing && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => openEdit(existing)}
+                            >
+                              <Pencil className="size-3.5" />
+                              编辑现有条目
+                            </Button>
+                          )}
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => void resolveProposal(p.id, "reject")}
+                          >
+                            <X className="size-3.5" />
+                            保留现有（忽略提案）
+                          </Button>
+                          <Button
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => void resolveProposal(p.id, "force-accept")}
+                          >
+                            {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
+                            采用新提案（覆盖现有）
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => void resolveProposal(p.id, "reject")}
+                          >
+                            <X className="size-3.5" />
+                            忽略
+                          </Button>
+                          <Button
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => void resolveProposal(p.id, "accept")}
+                          >
+                            {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
+                            采纳
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </TabsContent>
 
         <TabsContent value="knowledge">
@@ -393,6 +833,26 @@ export function MemoryWorkbench({
           onDeleted={afterMutate}
         />
       )}
+
+      <AlertDialog open={confirmBulkDelete} onOpenChange={setConfirmBulkDelete}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除所选的 {selectedIds.size} 条记忆？</AlertDialogTitle>
+            <AlertDialogDescription>
+              将同时删除这些条目的全部历史版本；人工编辑版本也会一并删除，且无法恢复。相关待审阅提案会被标记为已忽略。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={deleting}
+              onClick={(e) => { e.preventDefault(); void bulkDelete(); }}
+            >
+              {deleting ? "删除中…" : "确认删除"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

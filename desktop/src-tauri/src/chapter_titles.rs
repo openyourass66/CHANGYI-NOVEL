@@ -131,9 +131,14 @@ pub(crate) fn plan_first(db: &Connection, plan: &str) -> Result<i64> {
     }
     let row = one(
         db,
-        "SELECT projectId,outlineJson FROM ContinuationPlan WHERE id=?",
+        "SELECT projectId,outlineJson,startChapterNumber FROM ContinuationPlan WHERE id=?",
         &[json!(plan)],
     )?;
+    if let Some(start_number) = row["startChapterNumber"].as_i64().filter(|n| *n > 0) {
+        let first = start_number + 1;
+        save_plan(db, plan, first)?;
+        return Ok(first);
+    }
     let outline: Value =
         serde_json::from_str(row["outlineJson"].as_str().unwrap_or("[]")).unwrap_or(json!([]));
     let drafts = query(

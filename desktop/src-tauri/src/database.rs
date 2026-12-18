@@ -39,9 +39,235 @@ pub fn open(directory: &Path) -> Result<Connection> {
     validate(&db)?;
     db.execute_batch(include_str!("automation.sql"))
         .map_err(|e| e.to_string())?;
+    migrate_creation_scope(&db)?;
+    crate::project_fork::recover(&db, directory)?;
     crate::works::backfill(&db)?;
     crate::chapter_titles::backfill(&db)?;
     crate::token_usage::migrate(&db)?;
+    Ok(db)
+}
+
+fn ensure_column(db: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let columns = query(db, &format!("PRAGMA table_info(\"{table}\")"), &[])?;
+    if columns.iter().any(|row| row["name"].as_str() == Some(column)) {
+        return Ok(());
+    }
+    db.execute(
+        &format!("ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {definition}"),
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn extract_source_chapters(citations_json: &str, extra_chapter: Option<&str>) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |cid: &str| {
+        let trimmed = cid.trim();
+        if !trimmed.is_empty() && !ids.iter().any(|item| item == trimmed) {
+            ids.push(trimmed.to_string());
+        }
+    };
+    if let Some(cid) = extra_chapter {
+        push(cid);
+    }
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(citations_json) {
+        for item in items {
+            if let Some(cid) = item["chapterId"].as_str() {
+                push(cid);
+            }
+        }
+    }
+    ids
+}
+
+fn migrate_creation_scope(db: &Connection) -> Result<()> {
+    ensure_column(db, "ContinuationPlan", "continuationScope", "TEXT")?;
+    ensure_column(db, "ContinuationPlan", "startChapterId", "TEXT")?;
+    ensure_column(db, "ContinuationPlan", "startChapterNumber", "INTEGER")?;
+    ensure_column(
+        db,
+        "ContinuationPlan",
+        "creationRequirement",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        db,
+        "ContinuationPlan",
+        "branchMode",
+        "TEXT NOT NULL DEFAULT 'follow_mainline'",
+    )?;
+    ensure_column(db, "ContinuationPlan", "refEndChapterNumber", "INTEGER")?;
+    ensure_column(
+        db,
+        "NativeCreationSettings",
+        "branchMode",
+        "TEXT NOT NULL DEFAULT 'follow_mainline'",
+    )?;
+    ensure_column(db, "MemoryEntry", "layer", "TEXT NOT NULL DEFAULT 'original'")?;
+    ensure_column(db, "MemoryEntry", "planId", "TEXT")?;
+    ensure_column(
+        db,
+        "MemoryEntry",
+        "sourceChaptersJson",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(
+        db,
+        "MemoryProposal",
+        "layer",
+        "TEXT NOT NULL DEFAULT 'original'",
+    )?;
+    ensure_column(db, "MemoryProposal", "planId", "TEXT")?;
+    ensure_column(
+        db,
+        "MemoryProposal",
+        "sourceChaptersJson",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(db, "NativeWork", "continuationScope", "TEXT")?;
+    ensure_column(db, "NativeWork", "startChapterId", "TEXT")?;
+    ensure_column(db, "NativeWork", "startChapterNumber", "INTEGER")?;
+    ensure_column(
+        db,
+        "NativeAnalysisSettings",
+        "onDemandUnderstanding",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        db,
+        "NativeAnalysisSettings",
+        "onDemandMaxCalls",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    ensure_column(
+        db,
+        "NativeAnalysisSettings",
+        "onDemandMaxChars",
+        "INTEGER NOT NULL DEFAULT 8000",
+    )?;
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS \"MemoryEntry_scope_idx\" ON \"MemoryEntry\"(\"projectId\", \"layer\", \"planId\", \"category\", \"isCurrent\");
+         CREATE INDEX IF NOT EXISTS \"MemoryProposal_scope_idx\" ON \"MemoryProposal\"(\"projectId\", \"layer\", \"planId\", \"state\");
+         CREATE TABLE IF NOT EXISTS NativeCreationScopeMigration (id INTEGER PRIMARY KEY);",
+    )
+    .map_err(|e| e.to_string())?;
+    if one(
+        db,
+        "SELECT count(*) AS count FROM NativeCreationScopeMigration WHERE id=1",
+        &[],
+    )?["count"]
+        == 0
+    {
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let chapter_set: std::collections::HashSet<(String, String)> = query(
+            &tx,
+            "SELECT id,projectId FROM Chapter",
+            &[],
+        )?
+        .into_iter()
+        .filter_map(|row| {
+            Some((
+                row["projectId"].as_str()?.to_string(),
+                row["id"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+        for row in query(
+            &tx,
+            "SELECT id,projectId,category,key,sourceCitationsJson,sourceChaptersJson FROM MemoryEntry",
+            &[],
+        )? {
+            if row["sourceChaptersJson"].as_str().unwrap_or("[]") != "[]" {
+                continue;
+            }
+            let project_id = row["projectId"].as_str().unwrap_or("");
+            let mut chapters = extract_source_chapters(
+                row["sourceCitationsJson"].as_str().unwrap_or("[]"),
+                None,
+            );
+            if chapters.is_empty() && row["category"] == "chapter-note" {
+                if let Some(cid) = row["key"].as_str().and_then(|k| k.strip_prefix("ch:")) {
+                    if chapter_set.contains(&(project_id.to_string(), cid.to_string())) {
+                        chapters.push(cid.to_string());
+                    }
+                }
+            }
+            if !chapters.is_empty() {
+                execute(
+                    &tx,
+                    "UPDATE MemoryEntry SET sourceChaptersJson=? WHERE id=?",
+                    &[json!(json!(chapters).to_string()), row["id"].clone()],
+                )?;
+            }
+        }
+        for row in query(
+            &tx,
+            "SELECT id,chapterId,citationsJson,sourceChaptersJson FROM MemoryProposal",
+            &[],
+        )? {
+            if row["sourceChaptersJson"].as_str().unwrap_or("[]") != "[]" {
+                continue;
+            }
+            let chapters = extract_source_chapters(
+                row["citationsJson"].as_str().unwrap_or("[]"),
+                row["chapterId"].as_str(),
+            );
+            if !chapters.is_empty() {
+                execute(
+                    &tx,
+                    "UPDATE MemoryProposal SET sourceChaptersJson=? WHERE id=?",
+                    &[json!(json!(chapters).to_string()), row["id"].clone()],
+                )?;
+            }
+        }
+        execute(
+            &tx,
+            "INSERT OR IGNORE INTO NativeCreationScopeMigration(id) VALUES(1)",
+            &[],
+        )?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    migrate_ending_snapshots(db)
+}
+
+// Only classify an old snapshot when its chapter was demonstrably last at
+// creation. Leave missing IDs, mixed timestamp formats and reference plans alone.
+fn migrate_ending_snapshots(db: &Connection) -> Result<()> {
+    if one(db, "SELECT count(*) AS count FROM NativeCreationScopeMigration WHERE id=2", &[])?["count"] != 0 {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    for (table, project, time, condition) in [
+        ("ContinuationPlan", "projectId", "createdAt", "snapshot.refEndChapterNumber IS NULL"),
+        ("NativeWork", "sourceProjectId", "generatedAt",
+         "NOT EXISTS (SELECT 1 FROM NativeWorkMerge m WHERE m.workId=snapshot.id AND m.projectId IS NOT snapshot.sourceProjectId)"),
+    ] {
+        execute(&tx, &format!(
+            "UPDATE {table} AS snapshot SET continuationScope='project_end'
+             WHERE snapshot.continuationScope IS NULL AND {condition}
+               AND typeof(snapshot.{time})='integer'
+               AND EXISTS (
+                 SELECT 1 FROM Chapter start
+                 WHERE start.id=snapshot.startChapterId AND start.projectId=snapshot.{project}
+                   AND typeof(start.createdAt)='integer' AND start.createdAt<=snapshot.{time}
+                   AND NOT EXISTS (
+                     SELECT 1 FROM Chapter later WHERE later.projectId=start.projectId
+                       AND later.sortOrder>start.sortOrder
+                       AND (typeof(later.createdAt)!='integer' OR later.createdAt<=snapshot.{time})
+                   )
+               )"), &[])?;
+    }
+    execute(&tx, "INSERT OR IGNORE INTO NativeCreationScopeMigration(id) VALUES(2)", &[])?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+pub fn open_worker(directory: &Path) -> Result<Connection> {
+    let db = Connection::open(directory.join("app.db")).map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    db.execute_batch("PRAGMA foreign_keys=ON;")
+        .map_err(|e| e.to_string())?;
     Ok(db)
 }
 

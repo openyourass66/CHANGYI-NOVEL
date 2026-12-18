@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { notify } from "@/components/operation-prompt";
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   Compass,
   FileText,
   Loader2,
@@ -40,19 +41,32 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { PLAN_STATUS_LABEL, PLAN_STATUS_TONE } from "@/lib/continuation-view";
+import {
+  BRANCH_MODE_LABEL,
+  PLAN_STATUS_LABEL,
+  PLAN_STATUS_TONE,
+  SOURCE_RELATION_LABEL,
+  SOURCE_RELATION_TONE,
+  formatPlanStartLabel,
+  summarizeRequirement,
+} from "@/lib/continuation-view";
 import type {
+  ContinuityIssueView,
   ContinuationPlanView,
+  CreationSettingsView,
   DraftChapterView,
   OutlineItem,
+  OutlineSourceRelation,
   AutomaticContinuationProgress,
 } from "@/lib/continuation-view";
+import type { ChapterSummary } from "@/lib/chapters-view";
 import type { ProfileView } from "@/lib/ai/profiles";
 import type { RunStatusView } from "@/lib/ai/runner";
 import type { TaskSummary } from "@/lib/ai/tasks/registry";
 import { toneClass } from "@/lib/domain";
 import { REQUIREMENT_HINT, requirementMet } from "@/lib/ai/requirements";
 import { stageMetaOf, stageStatusOf } from "@/lib/ai/progress-view";
+import { HistoryFork, ProjectFork, type ForkOrigin } from "./project-fork";
 import { ProjectNav } from "@/components/projects/project-nav";
 import { CloudAuthorizeDialog } from "@/components/projects/cloud-authorize-dialog";
 import { ContinuationResults } from "@/components/projects/continuation-results";
@@ -73,14 +87,74 @@ const PRODUCED_LABEL: Record<string, string> = {
   outline: "章",
   draft: "章",
   "continuity-check": "处问题",
+  "continuity-fix": "章已修订",
   "draft-memory": "条提案",
 };
 
 type Editing = { planId: string; items: OutlineItem[] };
 
+function EndingSettings({ projectId, initial, disabled }: { projectId: string; initial: string; disabled: boolean }) {
+  const [expanded, setExpanded] = useState(true);
+  const [saved, setSaved] = useState(initial);
+  const [value, setValue] = useState(initial);
+  const [saving, setSaving] = useState(false);
+  async function save() {
+    setSaving(true);
+    try {
+      const response = await fetch(`/api/projects/${projectId}/creation`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requirement: value, startChapterId: null, branchMode: "free" }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.creation) throw new Error(result.error || "保存失败");
+      setSaved(result.creation.requirement);
+      setValue(result.creation.requirement);
+      notify.success("已保存创作要求，之后新建的方向将使用这些要求。");
+    } catch (e) {
+      notify.error(e instanceof Error ? e.message : "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+  return <Card aria-label="创作起点与要求配置">
+    <CardContent className="space-y-3 py-4">
+      <div className="flex items-center justify-between gap-3">
+        <Label htmlFor="ending-requirement">创作要求（可选）</Label>
+        <Button type="button" variant="ghost" size="sm" aria-expanded={expanded} aria-controls="ending-requirement-editor"
+          onClick={() => setExpanded(!expanded)}>
+          {expanded ? "收起创作要求" : "展开创作要求"}
+        </Button>
+      </div>
+      {!expanded && value !== saved && <p className="text-xs text-muted-foreground">有未保存的修改</p>}
+      <div id="ending-requirement-editor" hidden={!expanded} className="space-y-3">
+        <Textarea id="ending-requirement" className="max-h-40 resize-none overflow-y-auto" value={value}
+          disabled={saving || disabled} onChange={e => setValue(e.target.value)} />
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-sm text-muted-foreground">要求只用于之后新建的方向，已有方向和草稿保持原有要求。</p>
+          <Button disabled={saving || disabled || value === saved} onClick={() => void save()}>保存配置</Button>
+        </div>
+      </div>
+    </CardContent>
+  </Card>;
+}
+
+function PlanText({ label, text }: { label: string; text: string }) {
+  return <details className="group rounded-md border bg-muted/30 text-sm text-muted-foreground">
+    <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md px-3 py-2 focus-visible:outline-2 focus-visible:outline-ring">
+      <ChevronDown className="size-4 shrink-0 group-open:rotate-180" aria-hidden />
+      <span className="shrink-0 font-medium text-foreground">{label}</span>
+      <span className="min-w-0 truncate group-open:hidden">{summarizeRequirement(text)}</span>
+    </summary>
+    <p className="px-3 pb-3 break-words whitespace-pre-wrap">{text}</p>
+  </details>;
+}
+
 export function ContinuationPanel({
   projectId,
   projectName,
+  origin,
+  chapters = [],
+  initialCreation = null,
   profiles,
   tasks,
   initialPlans,
@@ -95,6 +169,9 @@ export function ContinuationPanel({
 }: {
   projectId: string;
   projectName: string;
+  origin?: ForkOrigin;
+  chapters?: ChapterSummary[];
+  initialCreation?: CreationSettingsView | null;
   profiles: ProfileView[];
   tasks: TaskSummary[];
   initialPlans: ContinuationPlanView[];
@@ -110,15 +187,28 @@ export function ContinuationPanel({
   const [profileId, setProfileId] = useState(
     () => profiles.find((p) => p.isDefault)?.id ?? profiles[0]?.id ?? "",
   );
-  const [taskType, setTaskType] = useState(() => initialStage ?? tasks[0]?.type ?? "direction");
+  const [taskType, setTaskType] = useState(() => {
+    if (initialStage === "continuity-fix") return "continuity-check";
+    return initialStage ?? tasks[0]?.type ?? "direction";
+  });
   const [outlineCount, setOutlineCount] = useState(5);
   const [outlineMode, setOutlineMode] = useState<"auto" | "manual">("auto");
+  const [appendOutlineChoice, setAppendOutlineChoice] = useState(false);
+  const [arcInstruction, setArcInstruction] = useState("");
+  const [refStartInput, setRefStartInput] = useState("");
+  const [refEndInput, setRefEndInput] = useState("");
   const [taskRuns, setTaskRuns] = useState(initialTaskRuns);
 
+  const lastNumber = useMemo(() => {
+    const ordered = chapters.every((c, i) => c.normalizedIndex > (chapters[i - 1]?.normalizedIndex ?? 0));
+    return ordered ? chapters.at(-1)?.normalizedIndex ?? 0 : chapters.length;
+  }, [chapters]);
   const [plans, setPlans] = useState(initialPlans);
+  const [showHistory, setShowHistory] = useState(false);
+  const historyCount = plans.filter(plan => plan.isBranch).length;
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(
     () =>
-      initialPlans.find((p) => p.status === "active")?.id ?? initialPlans[0]?.id ?? null,
+      initialPlans.find((p) => p.status === "active")?.id ?? initialPlans.find(p => !p.isBranch)?.id ?? null,
   );
   const [editing, setEditing] = useState<Editing | null>(null);
   const [actingPlan, setActingPlan] = useState<string | null>(null);
@@ -131,6 +221,7 @@ export function ContinuationPanel({
   const [loadedDraftScope, setLoadedDraftScope] = useState<string | null>(null);
   const [loadedDraftError, setLoadedDraftError] = useState<string | null>(null);
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [editingDraftIssues, setEditingDraftIssues] = useState<ContinuityIssueView[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
   const [previousData, setPreviousData] = useState({ plans: initialPlans, runs: initialTaskRuns });
   const [previousAutomation, setPreviousAutomation] = useState<AutomaticContinuationProgress | undefined>(undefined);
@@ -148,7 +239,9 @@ export function ContinuationPanel({
         setPlans((previous) => [plan, ...previous.filter((item) => item.id !== plan.id)]);
       }
       if (automationProgress.status === "running") {
-        if (automationProgress.currentTask) setTaskType(automationProgress.currentTask);
+        if (automationProgress.currentTask) {
+          setTaskType(automationProgress.currentTask === "continuity-fix" ? "continuity-check" : automationProgress.currentTask);
+        }
         if (automationProgress.planId) setSelectedPlanId(automationProgress.planId);
       }
       if (previousAutomation?.run?.id !== automationProgress.run?.id || previousAutomation?.run?.progress.unitsDone !== automationProgress.run?.progress.unitsDone || previousAutomation?.status !== automationProgress.status) {
@@ -224,11 +317,26 @@ export function ContinuationPanel({
   }, [showDrafts, draftRequestKey, draftScope, targetPlanId, projectId]);
 
   /** 某一步骤要展示的运行：进行中的那次优先，否则用该步骤的服务端最近一次。 */
-  function runForStage(key: string): RunStatusView | null {
-    if (automationProgress?.status === "running" && automationProgress.planId === targetPlanId && automationProgress.currentTask === key) {
-      return automationProgress.run?.taskType === key ? automationProgress.run : automationProgress.taskRuns?.[key] ?? null;
+  function matchesStageTask(runTask: string | null | undefined, stageKey: string): boolean {
+    if (!runTask) return false;
+    if (stageKey === "continuity-check") {
+      return runTask === "continuity-check" || runTask === "continuity-fix";
     }
-    const candidates = [taskRuns[key], hookRun?.taskType === key ? hookRun : null, automationProgress?.taskRuns?.[key], automationProgress?.run?.taskType === key ? automationProgress.run : null];
+    return runTask === stageKey;
+  }
+
+  function runForStage(key: string): RunStatusView | null {
+    if (automationProgress?.status === "running" && automationProgress.planId === targetPlanId && matchesStageTask(automationProgress.currentTask, key)) {
+      const activeKey = automationProgress.currentTask ?? key;
+      return automationProgress.run?.taskType === activeKey ? automationProgress.run : automationProgress.taskRuns?.[activeKey] ?? null;
+    }
+    const keys = key === "continuity-check" ? ["continuity-check", "continuity-fix"] : [key];
+    const candidates = keys.flatMap((k) => [
+      taskRuns[k],
+      hookRun?.taskType === k ? hookRun : null,
+      automationProgress?.taskRuns?.[k],
+      automationProgress?.run?.taskType === k ? automationProgress.run : null,
+    ]);
     return candidates.reduce<RunStatusView | null>((latest, candidate) => {
       if (!candidate || (candidate.payload.planId && candidate.payload.planId !== targetPlanId)) return latest;
       return !latest || candidate.createdAt >= latest.createdAt ? candidate : latest;
@@ -255,12 +363,16 @@ export function ContinuationPanel({
             : null;
     const automated = automationProgress?.planId === targetPlanId ? automationProgress : null;
     const automatedSteps = automated?.steps ?? [];
-    const automatedIndex = automatedSteps.findIndex((step) => step.taskType === t.type);
-    const authoritative = automated && (automated.status === "running" || !stageRun || stageRun.id === automated.taskRuns?.[t.type]?.id);
-    const currentAutomated = authoritative && automated.currentTask === t.type && ["running", "failed", "stalled"].includes(automated.status);
+    const automatedIndices = automatedSteps
+      .map((step, idx) => (matchesStageTask(step.taskType, t.type) ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const automatedIndex = automatedIndices[0] ?? -1;
+    const automatedLastIndex = automatedIndices[automatedIndices.length - 1] ?? -1;
+    const authoritative = automated && (automated.status === "running" || !stageRun || stageRun.id === automated.taskRuns?.[stageRun.taskType]?.id);
+    const currentAutomated = authoritative && matchesStageTask(automated.currentTask, t.type) && ["running", "failed", "stalled"].includes(automated.status);
     const saving = currentAutomated && automated.status === "running" && automatedSteps.length > 0 && (automated.step ?? 0) >= automatedSteps.length;
     const reused = authoritative && automatedIndex < 0 && ((t.type === "outline" && (targetPlan?.outline.length ?? 0) > 0) || (t.type === "draft" && (targetPlan?.draftCount ?? 0) > 0));
-    const completedAutomatically = authoritative && automatedIndex >= 0 && automatedIndex < (automated.step ?? 0);
+    const completedAutomatically = authoritative && automatedLastIndex >= 0 && automatedLastIndex < (automated.step ?? 0);
     const automaticStatus = saving ? "done" : currentAutomated ? automated.status === "running" ? "running" : automated.status === "failed" ? "failed" : "stalled" : completedAutomatically || reused ? "done" : null;
     return {
       key: t.type,
@@ -280,16 +392,80 @@ export function ContinuationPanel({
       ? { busy, onCancel: () => void cancel(), onResume: () => void resume() }
       : null;
 
+  const effectiveAppendOutline = Boolean(
+    showOutlineCount &&
+      targetPlan &&
+      (targetPlan.draftCount > 0 || (targetPlan.outline.length > 0 && appendOutlineChoice)),
+  );
+  const isFollowMainlinePlan = Boolean(
+    targetPlan?.isBranch && (targetPlan.branchMode ?? "follow_mainline") === "follow_mainline",
+  );
+  const autoRefRange = useMemo(() => {
+    if (!targetPlan || !isFollowMainlinePlan || chapters.length === 0) return null;
+    const startOrd = targetPlan.startChapterId
+      ? chapters.findIndex((c) => c.id === targetPlan.startChapterId) + 1
+      : targetPlan.startChapterNumber ?? 0;
+    if (startOrd <= 0 || startOrd >= chapters.length) return null;
+    const minAfter = startOrd + 1;
+    const base =
+      effectiveAppendOutline && targetPlan.refEndChapterNumber
+        ? targetPlan.refEndChapterNumber + 1
+        : minAfter;
+    const s = Math.min(Math.max(base, minAfter), chapters.length);
+    const e = Math.min(s + 14, chapters.length);
+    return { start: s, end: e, minAfter, maxAfter: chapters.length };
+  }, [chapters, effectiveAppendOutline, isFollowMainlinePlan, targetPlan]);
+
   async function start() {
     if (needsPlan && !targetPlan) {
       notify.error("请先添加或生成一个续写方向。");
+      return;
+    }
+    const parsedRefStart = refStartInput.trim() ? Number(refStartInput.trim()) : undefined;
+    const parsedRefEnd = refEndInput.trim() ? Number(refEndInput.trim()) : undefined;
+    if (
+      showOutlineCount &&
+      isFollowMainlinePlan &&
+      ((parsedRefStart !== undefined && (!Number.isInteger(parsedRefStart) || parsedRefStart < 1)) ||
+        (parsedRefEnd !== undefined && (!Number.isInteger(parsedRefEnd) || parsedRefEnd < 1)))
+    ) {
+      notify.error("对照原著起止章必须为正整数。");
+      return;
+    }
+    if (
+      showOutlineCount &&
+      isFollowMainlinePlan &&
+      parsedRefStart !== undefined &&
+      parsedRefEnd !== undefined &&
+      parsedRefEnd < parsedRefStart
+    ) {
+      notify.error("对照原著结束章不能小于起始章。");
       return;
     }
     await startRun({
       taskType,
       profileId,
       payload: needsPlan
-        ? { planId: targetPlan!.id, ...(showOutlineCount ? outlineMode === "auto" ? { outlineMode: "auto" } : { outlineCount, outlineMode: "manual" } : {}) }
+        ? {
+            planId: targetPlan!.id,
+            ...(showOutlineCount
+              ? {
+                  ...(outlineMode === "auto"
+                    ? { outlineMode: "auto" as const }
+                    : { outlineCount, outlineMode: "manual" as const }),
+                  ...(effectiveAppendOutline ? { appendOutline: true } : {}),
+                  ...(effectiveAppendOutline && arcInstruction.trim()
+                    ? { arcInstruction: arcInstruction.trim() }
+                    : {}),
+                  ...(isFollowMainlinePlan && parsedRefStart
+                    ? { refStartChapter: parsedRefStart }
+                    : {}),
+                  ...(isFollowMainlinePlan && parsedRefEnd
+                    ? { refEndChapter: parsedRefEnd }
+                    : {}),
+                }
+              : {}),
+          }
         : undefined,
     });
   }
@@ -300,6 +476,28 @@ export function ContinuationPanel({
       taskType: "draft",
       profileId,
       payload: { planId: targetPlanId, outlineIndex: draft.index },
+    });
+  }
+
+  async function fixContinuityAll() {
+    if (!targetPlanId) return;
+    await startRun({
+      taskType: "continuity-fix",
+      profileId,
+      payload: { planId: targetPlanId },
+    });
+  }
+
+  async function fixContinuityDraft(draftId: string, issueId?: string) {
+    if (!targetPlanId) return;
+    await startRun({
+      taskType: "continuity-fix",
+      profileId,
+      payload: {
+        planId: targetPlanId,
+        draftId,
+        ...(issueId ? { issueIds: [issueId] } : {}),
+      },
     });
   }
 
@@ -415,19 +613,29 @@ export function ContinuationPanel({
   }
 
   const blocked =
-    showOutlineCount && targetPlan && targetPlan.draftCount > 0
-      ? `当前方向已有 ${targetPlan.draftCount} 章草稿。为避免旧草稿错配新章纲，请先导出需要保留的草稿并删除该方向的现有草稿。`
-      : needsPlan && !hasMemory ? REQUIREMENT_HINT.memory : activeStage?.hint ?? null;
+    needsPlan && !hasMemory && chapters.length === 0
+      ? REQUIREMENT_HINT.memory
+      : activeStage?.hint ?? null;
 
   return (
     <div className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 lg:px-6">
       <ProjectNav projectId={projectId} />
       <header className="space-y-1.5">
-        <h1 className="text-2xl font-semibold tracking-tight">{projectName}</h1>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-2xl font-semibold tracking-tight">{projectName}</h1>
+          <ProjectFork projectId={projectId} chapters={chapters} origin={origin} disabled={runActive || automationActive} />
+        </div>
         <p className="text-sm text-muted-foreground">
           {onAutoContinue ? "配置模型和章数后，选定方向即可自动完成章纲、正文、检查与记忆提取。已有章纲和正文会保留。" : "确定续写方向 → 排章纲 → 写草稿 → 核对并提取记忆变化。方向可以自己填写，也可以由 AI 生成。"}
         </p>
       </header>
+
+      {chapters.length > 0 && <>
+        <h2 className="text-sm font-medium">
+          {origin ? "分支续写" : "结局续写"} · 当前末章第 {lastNumber} 章 · 从第 {lastNumber + 1} 章开始
+        </h2>
+        <EndingSettings projectId={projectId} initial={initialCreation?.requirement ?? ""} disabled={runActive || automationActive} />
+      </>}
 
       {/* 步骤轨 + 当前步骤配置 */}
       <Card>
@@ -459,10 +667,10 @@ export function ContinuationPanel({
               <p className="text-xs text-muted-foreground">{activeTask?.description}</p>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label htmlFor="cn-profile">模型档案</Label>
               <Select value={profileId} onValueChange={setProfileId}>
-                <SelectTrigger id="cn-profile">
+                <SelectTrigger id="cn-profile" className="w-full min-w-0 max-w-full overflow-hidden">
                   <SelectValue placeholder="选择模型档案" />
                 </SelectTrigger>
                 <SelectContent>
@@ -489,11 +697,11 @@ export function ContinuationPanel({
                     onValueChange={(v) => setSelectedPlanId(v)}
                     disabled={plans.length === 0 || runActive}
                   >
-                    <SelectTrigger id="cn-plan">
+                    <SelectTrigger id="cn-plan" className="w-full min-w-0 max-w-full overflow-hidden">
                       <SelectValue placeholder="尚无方向" />
                     </SelectTrigger>
                     <SelectContent>
-                      {plans.map((p) => (
+                      {plans.filter(p => !p.isBranch || showHistory || p.id === selectedPlanId).map((p) => (
                         <SelectItem key={p.id} value={p.id}>
                           {PLAN_STATUS_LABEL[p.status]} · {p.direction.slice(0, 24)}
                         </SelectItem>
@@ -503,18 +711,42 @@ export function ContinuationPanel({
                   <p className="text-xs text-muted-foreground">
                     {showOutlineCount
                       ? targetPlan?.draftCount
-                        ? "该方向已有草稿，需先导出并删除现有草稿，才能重新生成章纲。"
-                        : `章纲会覆盖写入该方向，并把它的版本号 +1${
-                            targetPlan && targetPlan.outline.length > 0
-                              ? `（当前已有 ${targetPlan.outline.length} 章，将被覆盖）`
-                              : ""
-                          }`
+                        ? `该方向已有 ${targetPlan.draftCount} 章草稿，将自动采用「追加下一篇章纲」模式，保留已有章纲与草稿并向后继续排章。`
+                        : effectiveAppendOutline
+                          ? `将保留已有 ${targetPlan?.outline.length ?? 0} 章章纲，并在其后追加新一篇章纲。`
+                          : `章纲会覆盖写入该方向，并把它的版本号 +1${
+                              targetPlan && targetPlan.outline.length > 0
+                                ? `（当前已有 ${targetPlan.outline.length} 章，将被覆盖）`
+                                : ""
+                            }`
                       : isContinuityTask
                         ? "逐章核对这个方向的草稿，产出「待核对」的问题；重新检查会替换上一次的结果。"
                         : isDraftMemoryTask
                           ? "逐章对照记忆，提取草稿带来的新事件、人物变化与悬念进展，产出待确认的记忆提案。"
                           : "只生成还没有草稿的章；已有草稿的章请到下方草稿列表里单独重新生成。"}
                   </p>
+                  {showOutlineCount && targetPlan && targetPlan.outline.length > 0 && targetPlan.draftCount === 0 && (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={!appendOutlineChoice ? "default" : "outline"}
+                        disabled={runActive}
+                        onClick={() => setAppendOutlineChoice(false)}
+                      >
+                        覆盖重排
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={appendOutlineChoice ? "default" : "outline"}
+                        disabled={runActive}
+                        onClick={() => setAppendOutlineChoice(true)}
+                      >
+                        追加下一篇
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -526,7 +758,7 @@ export function ContinuationPanel({
                     onValueChange={(value) => setOutlineMode(value as "auto" | "manual")}
                     disabled={runActive}
                   >
-                    <SelectTrigger id="cn-count">
+                    <SelectTrigger id="cn-count" className="w-full min-w-0 max-w-full overflow-hidden">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -537,6 +769,66 @@ export function ContinuationPanel({
                   {outlineMode === "manual" && <div className="space-y-2 pt-1"><Input aria-label="手动续写章数" type="number" min={1} max={30} step={1} value={outlineCount || ""} disabled={runActive} onChange={(event) => setOutlineCount(Number(event.target.value))} /><div className="flex flex-wrap gap-2">{OUTLINE_COUNT_OPTIONS.map((count) => <Button key={count} variant="outline" size="sm" disabled={runActive} onClick={() => setOutlineCount(count)}>{count} 章</Button>)}</div></div>}
                   <p className="text-xs text-muted-foreground">{outlineMode === "auto" ? "不用先决定章数，模型会依据方向与剧情安排合适篇幅，通常为 3–8 章。已有章纲时沿用章纲。" : "可指定 1–30 章。已有章纲时沿用章纲；需要调整时，可在生成章纲步骤编辑。"}</p>
                   {outlineMode === "manual" && (!Number.isInteger(outlineCount) || outlineCount < 1 || outlineCount > 30) && <p role="alert" className="text-xs text-destructive">请输入 1–30 之间的整数章数。</p>}
+                </div>
+              )}
+            </div>
+          )}
+
+          {showOutlineCount && (isFollowMainlinePlan || effectiveAppendOutline) && (
+            <div className="grid gap-4 rounded-lg border bg-muted/20 p-3.5 md:grid-cols-2">
+              {isFollowMainlinePlan && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label>对照原著区间（全书序号，可选）</Label>
+                    {targetPlan?.refEndChapterNumber && (
+                      <span className="text-xs text-muted-foreground">
+                        上次已对照至第 {targetPlan.refEndChapterNumber} 章
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      aria-label="对照原著起始章"
+                      type="number"
+                      min={autoRefRange?.minAfter ?? 1}
+                      max={autoRefRange?.maxAfter ?? chapters.length}
+                      value={refStartInput}
+                      disabled={runActive}
+                      onChange={(e) => setRefStartInput(e.target.value)}
+                      placeholder={autoRefRange ? String(autoRefRange.start) : "起始章"}
+                      className="min-w-0 flex-1"
+                    />
+                    <span className="text-xs text-muted-foreground">至</span>
+                    <Input
+                      aria-label="对照原著结束章"
+                      type="number"
+                      min={autoRefRange?.minAfter ?? 1}
+                      max={autoRefRange?.maxAfter ?? chapters.length}
+                      value={refEndInput}
+                      disabled={runActive}
+                      onChange={(e) => setRefEndInput(e.target.value)}
+                      placeholder={autoRefRange ? String(autoRefRange.end) : "结束章"}
+                      className="min-w-0 flex-1"
+                    />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {autoRefRange
+                      ? `留空则自动按顺序对照原著第 ${autoRefRange.start}–${autoRefRange.end} 章主线。`
+                      : "指定本阶段主要参照的原著章节区间。"}
+                  </p>
+                </div>
+              )}
+              {effectiveAppendOutline && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="cn-arc-instruction">本篇追加要求（可选）</Label>
+                  <Textarea
+                    id="cn-arc-instruction"
+                    rows={2}
+                    value={arcInstruction}
+                    disabled={runActive}
+                    onChange={(e) => setArcInstruction(e.target.value)}
+                    placeholder="填写下一篇的阶段目标，例如重逢后两人决定同行。"
+                  />
                 </div>
               )}
             </div>
@@ -556,8 +848,7 @@ export function ContinuationPanel({
                 busy ||
                 runActive ||
                 profiles.length === 0 ||
-                (showOutlineCount && outlineMode === "manual" && (!Number.isInteger(outlineCount) || outlineCount < 1 || outlineCount > 30)) ||
-                (showOutlineCount && Boolean(targetPlan?.draftCount))
+                (showOutlineCount && outlineMode === "manual" && (!Number.isInteger(outlineCount) || outlineCount < 1 || outlineCount > 30))
               }
             >
               {busy ? (
@@ -565,7 +856,11 @@ export function ContinuationPanel({
               ) : (
                 <Play className="size-4" />
               )}
-              {taskType === "direction" ? "AI 生成候选方向" : `开始${activeTask?.label ?? "续写任务"}`}
+              {taskType === "direction"
+                ? "AI 生成候选方向"
+                : effectiveAppendOutline
+                  ? "追加下一篇章纲"
+                  : `开始${activeTask?.label ?? "续写任务"}`}
             </Button>
           </div>
         </CardContent>
@@ -573,12 +868,14 @@ export function ContinuationPanel({
 
       {/* 运行状态（常驻） */}
       <RunStatusPanel
-        taskLabel={activeTask?.label ?? "续写任务"}
+        taskLabel={displayRun?.taskLabel ?? activeTask?.label ?? "续写任务"}
         run={displayRun}
-        producedLabel={PRODUCED_LABEL[taskType] ?? "项"}
+        producedLabel={PRODUCED_LABEL[displayRun?.taskType ?? taskType] ?? "项"}
         idleHint={
-          automationProgress?.status === "running" && automationProgress.currentTask === taskType
-            ? "自动续写正在准备本步骤，进度会自动更新。"
+          automationProgress?.status === "running" && matchesStageTask(automationProgress.currentTask, taskType)
+            ? automationProgress.currentTask === "continuity-fix"
+              ? "正在自动修订严重与警告级连续性问题并复检，进度会自动更新。"
+              : "自动续写正在准备本步骤，进度会自动更新。"
             : taskType === "direction"
             ? "可以添加自定义方向，或使用上方的 AI 生成候选方向。"
             : blocked
@@ -607,6 +904,11 @@ export function ContinuationPanel({
             </div>
           </div>
 
+          {historyCount > 0 && (
+            <Button variant="outline" aria-expanded={showHistory} onClick={() => setShowHistory(!showHistory)}>
+              {showHistory ? "收起历史分支" : "历史分支"}（{historyCount}）
+            </Button>
+          )}
           {plans.length === 0 ? (
             <div className="rounded-lg border border-dashed p-10 text-center">
               <p className="text-sm text-muted-foreground">
@@ -618,7 +920,7 @@ export function ContinuationPanel({
             </div>
           ) : (
             <ul role="list" className="space-y-3">
-              {plans.map((plan) => {
+              {plans.filter(plan => !plan.isBranch || showHistory).map((plan) => {
                 return (
                   <li key={plan.id} className="rounded-lg border bg-card">
                     <div className="space-y-2 p-4">
@@ -632,14 +934,33 @@ export function ContinuationPanel({
                         <Badge variant="secondary" className="text-xs">
                           v{plan.version}
                         </Badge>
-
+                        <Badge
+                          variant="outline"
+                          className={plan.isBranch ? toneClass("info") : "text-xs text-muted-foreground"}
+                        >
+                          {formatPlanStartLabel(plan)}
+                        </Badge>
+                        {plan.isBranch && (
+                          <Badge
+                            variant="outline"
+                            className={toneClass((plan.branchMode ?? "follow_mainline") === "follow_mainline" ? "success" : "muted")}
+                          >
+                            {BRANCH_MODE_LABEL[plan.branchMode ?? "follow_mainline"]}
+                          </Badge>
+                        )}
+                        {plan.isBranch && plan.refEndChapterNumber && (
+                          <Badge variant="secondary" className="text-xs">
+                            已对照原著至第 {plan.refEndChapterNumber} 章
+                          </Badge>
+                        )}
                       </div>
 
                       <p className="font-medium">{plan.direction}</p>
+                      {plan.creationRequirement && (
+                        <PlanText label="创作要求" text={plan.creationRequirement} />
+                      )}
                       {plan.summary && (
-                        <p className="text-sm whitespace-pre-wrap text-muted-foreground">
-                          {plan.summary}
-                        </p>
+                        <PlanText label="方向文档" text={plan.summary} />
                       )}
 
                       {plan.relatedThreads.length > 0 && (
@@ -653,6 +974,7 @@ export function ContinuationPanel({
                       )}
 
                       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        {plan.isBranch && !origin && <HistoryFork projectId={projectId} plan={plan} />}
                         <Button variant="ghost" size="sm" disabled={runActive || actingPlan === plan.id}
                           onClick={() => setDirectionEditor({ plan })}>
                           <Pencil className="size-4" />
@@ -693,6 +1015,16 @@ export function ContinuationPanel({
 
       {taskType === "outline" && <Card aria-label="章纲结果"><CardContent className="space-y-4 py-5">
         <h2 className="font-medium">所选方向的章纲</h2>
+        {targetPlan?.isBranch && targetPlan.startChapterNumber && (
+          <p className="rounded-md border border-primary/25 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
+            当前为从第 {targetPlan.startChapterNumber} 章起步的创作分支（
+            {BRANCH_MODE_LABEL[targetPlan.branchMode ?? "follow_mainline"]}
+            {targetPlan.refEndChapterNumber
+              ? ` · 已对照原著至第 ${targetPlan.refEndChapterNumber} 章`
+              : ""}
+            ），新章从第 {targetPlan.firstChapterNumber ?? targetPlan.startChapterNumber + 1} 章起编号（与原著后续章节编号重合属于独立分支的正常显示）。
+          </p>
+        )}
         {targetPlan ? (() => {
           const plan = targetPlan;
           const isEditing = editing?.planId === plan.id;
@@ -731,6 +1063,41 @@ export function ContinuationPanel({
                         <X className="size-4" />
                       </Button>
                     </div>
+                    {plan.isBranch && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Select
+                          value={item.sourceRelation ?? "none"}
+                          onValueChange={(v) =>
+                            updateItem(i, {
+                              sourceRelation:
+                                v === "none" ? undefined : (v as OutlineSourceRelation),
+                            })
+                          }
+                        >
+                          <SelectTrigger
+                            aria-label={`第 ${(plan.firstChapterNumber ?? 1) + i} 章与原著关系`}
+                            className="w-36"
+                          >
+                            <SelectValue placeholder="与原著关系" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="none">未标注</SelectItem>
+                            <SelectItem value="follow">沿用原著</SelectItem>
+                            <SelectItem value="adapt">微调原著</SelectItem>
+                            <SelectItem value="original">间隙原创</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <Input
+                          value={item.originalChapterRef ?? ""}
+                          onChange={(e) =>
+                            updateItem(i, { originalChapterRef: e.target.value })
+                          }
+                          placeholder="对照原著章号（如 原著第144章，原创可留空）"
+                          aria-label={`第 ${(plan.firstChapterNumber ?? 1) + i} 章对照原著`}
+                          className="min-w-0 flex-1"
+                        />
+                      </div>
+                    )}
                     <Textarea
                       value={item.summary}
                       onChange={(e) => updateItem(i, { summary: e.target.value })}
@@ -792,9 +1159,25 @@ export function ContinuationPanel({
               <ol className="space-y-2">
                 {plan.outline.map((item) => (
                   <li key={item.index} className="rounded-md border bg-card p-3">
-                    <p className="text-sm font-medium">
-                      第 {item.chapterNumber ?? item.index} 章 · {item.title}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-sm font-medium">
+                        第 {item.chapterNumber ?? item.index} 章 · {item.title}
+                      </p>
+                      {item.sourceRelation && (
+                        <Badge
+                          variant="outline"
+                          className={toneClass(SOURCE_RELATION_TONE[item.sourceRelation])}
+                        >
+                          {SOURCE_RELATION_LABEL[item.sourceRelation]}
+                          {item.originalChapterRef ? ` · ${item.originalChapterRef}` : ""}
+                        </Badge>
+                      )}
+                      {!item.sourceRelation && item.originalChapterRef && (
+                        <Badge variant="outline" className="text-xs font-normal">
+                          {item.originalChapterRef}
+                        </Badge>
+                      )}
+                    </div>
                     {item.summary && (
                       <p className="mt-1 text-sm whitespace-pre-wrap text-muted-foreground">
                         {item.summary}
@@ -901,7 +1284,7 @@ export function ContinuationPanel({
                         <Button
                           variant="outline"
                           size="sm"
-                          onClick={() => setEditingDraftId(d.id)}
+                          onClick={() => { setEditingDraftIssues([]); setEditingDraftId(d.id); }}
                         >
                           <Pencil className="size-4" />
                           阅读 / 编辑
@@ -922,6 +1305,9 @@ export function ContinuationPanel({
         kind={isContinuityTask ? "continuity" : "memory"} reloadKey={reloadKey}
         loadingDrafts={draftsLoading} draftsError={draftsError} disabled={runActive}
         onRefresh={() => setReloadKey((value) => value + 1)}
+        onFixAll={isContinuityTask ? () => void fixContinuityAll() : undefined}
+        onFixIssue={isContinuityTask ? (draftId, issueId) => void fixContinuityDraft(draftId, issueId) : undefined}
+        onEditDraft={isContinuityTask ? (draftId, draftIssues) => { setEditingDraftIssues(draftIssues); setEditingDraftId(draftId); } : undefined}
       />}
 
       <AlertDialog
@@ -969,21 +1355,30 @@ export function ContinuationPanel({
           }} />
       )}
 
-      {taskType === "draft" && editingDraft && (
+      {editingDraft && (
         <DraftEditor
           key={`${editingDraft.id}-${editingDraft.version}`}
           draft={editingDraft}
           open
           regenerating={runActive}
-          onOpenChange={(o) => !o && setEditingDraftId(null)}
-          onSaved={(saved) =>
-            setDrafts((prev) => prev.map((d) => (d.id === saved.id ? saved : d)))
-          }
+          issues={editingDraftIssues}
+          onOpenChange={(o) => { if (!o) { setEditingDraftId(null); setEditingDraftIssues([]); } }}
+          onSaved={(saved) => {
+            setDrafts((prev) => prev.map((d) => (d.id === saved.id ? saved : d)));
+            setReloadKey((k) => k + 1);
+          }}
           onDeleted={(id) => {
             setDrafts((prev) => prev.filter((d) => d.id !== id));
             setEditingDraftId(null);
+            setEditingDraftIssues([]);
           }}
           onRegenerate={() => void regenerateDraft(editingDraft)}
+          onFixIssues={editingDraftIssues.length > 0 ? () => {
+            const targetId = editingDraft.id;
+            setEditingDraftId(null);
+            setEditingDraftIssues([]);
+            void fixContinuityDraft(targetId);
+          } : undefined}
           onExportText={onExportText}
         />
       )}

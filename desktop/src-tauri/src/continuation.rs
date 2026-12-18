@@ -11,6 +11,12 @@ pub fn route(
     body: &Value,
 ) -> Option<Result<Value>> {
     let result = match (method, parts) {
+        ("GET", ["api", "projects", project_id, "creation"]) => {
+            get_creation_settings(db, project_id)
+        }
+        ("PATCH", ["api", "projects", project_id, "creation"]) => {
+            save_creation_settings(db, project_id, body)
+        }
         ("GET", ["api", "projects", project_id, "plans"]) => {
             list_plans(db, project_id).map(|plans| json!({"plans":plans}))
         }
@@ -68,7 +74,245 @@ fn parse_json(value: &Value, field: &str, fallback: Value) -> Value {
     serde_json::from_str(value[field].as_str().unwrap_or("")).unwrap_or(fallback)
 }
 
-fn plan_view(mut row: Value, draft_count: i64, first: i64) -> Value {
+pub(crate) fn normalize_branch_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("free") => "free",
+        _ => "follow_mainline",
+    }
+}
+
+fn parse_branch_mode_input(body: &Value) -> Result<Option<&'static str>> {
+    let Some(value) = body.get("branchMode") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(Some("follow_mainline"));
+    }
+    match value.as_str().map(str::trim) {
+        Some("follow_mainline") | Some("") => Ok(Some("follow_mainline")),
+        Some("free") => Ok(Some("free")),
+        _ => Err("分支模式无效，仅支持参照原著主线或自由分支。".into()),
+    }
+}
+
+pub(crate) struct CreationSnapshot {
+    pub start_chapter_id: Option<String>,
+    pub start_chapter_number: Option<i64>,
+    pub requirement: String,
+    pub branch_mode: String,
+}
+
+fn project_chapters(db: &Connection, project_id: &str) -> Result<Vec<Value>> {
+    query(
+        db,
+        "SELECT id,rawTitle,normalizedIndex,sortOrder,splitMethod,flagsJson FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        &[json!(project_id)],
+    )
+}
+
+pub(crate) fn is_branch_start(
+    chapters: &[Value],
+    start_chapter_id: Option<&str>,
+    start_chapter_number: Option<i64>,
+) -> bool {
+    if chapters.is_empty() {
+        return false;
+    }
+    let last = chapters.last().unwrap();
+    if let Some(start_id) = start_chapter_id {
+        if let Some(pos) = chapters
+            .iter()
+            .position(|row| row["id"].as_str() == Some(start_id))
+        {
+            return pos + 1 < chapters.len();
+        }
+    }
+    if let Some(start_num) = start_chapter_number.filter(|n| *n > 0) {
+        let max_num = chapters
+            .iter()
+            .filter_map(|row| row["normalizedIndex"].as_i64())
+            .max()
+            .unwrap_or(0);
+        if max_num > 0 && start_num < max_num {
+            return true;
+        }
+    }
+    let _ = last;
+    false
+}
+
+fn is_monotonic_normalized(chapters: &[Value]) -> bool {
+    let mut prev = 0i64;
+    for row in chapters {
+        let Some(num) = row["normalizedIndex"].as_i64().filter(|n| *n > 0) else {
+            return false;
+        };
+        if num <= prev {
+            return false;
+        }
+        prev = num;
+    }
+    true
+}
+
+pub(crate) fn effective_chapter_number(chapters: &[Value], pos: usize) -> Option<i64> {
+    let row = chapters.get(pos)?;
+    if is_monotonic_normalized(chapters) {
+        row["normalizedIndex"].as_i64()
+    } else {
+        Some((pos + 1) as i64)
+    }
+}
+
+pub(crate) fn ending_number(chapters: &[Value]) -> i64 {
+    chapters.len().checked_sub(1)
+        .and_then(|pos| effective_chapter_number(chapters, pos))
+        .unwrap_or(0)
+}
+
+pub(crate) fn creation_snapshot(db: &Connection, project_id: &str) -> Result<CreationSnapshot> {
+    let chapters = project_chapters(db, project_id)?;
+    let settings = query(
+        db,
+        "SELECT requirement FROM NativeCreationSettings WHERE projectId=?",
+        &[json!(project_id)],
+    )?;
+    let requirement = settings.first()
+        .and_then(|row| row["requirement"].as_str())
+        .unwrap_or("").trim().to_owned();
+    let last = chapters.len().checked_sub(1);
+    Ok(CreationSnapshot {
+        start_chapter_id: chapters.last().and_then(|c| c["id"].as_str()).map(str::to_owned),
+        start_chapter_number: last.and_then(|pos| effective_chapter_number(&chapters, pos)),
+        requirement,
+        branch_mode: "free".into(),
+    })
+}
+
+fn get_creation_settings(db: &Connection, project_id: &str) -> Result<Value> {
+    project(db, project_id)?;
+    let chapters = project_chapters(db, project_id)?;
+    let saved = query(
+        db,
+        "SELECT startChapterId,requirement,branchMode,updatedAt FROM NativeCreationSettings WHERE projectId=?",
+        &[json!(project_id)],
+    )?
+    .into_iter()
+    .next();
+    let configured_id = saved
+        .as_ref()
+        .and_then(|row| row["startChapterId"].as_str())
+        .filter(|s| !s.is_empty());
+    let requirement = saved
+        .as_ref()
+        .and_then(|row| row["requirement"].as_str())
+        .unwrap_or("");
+    let branch_mode = normalize_branch_mode(
+        saved
+            .as_ref()
+            .and_then(|row| row["branchMode"].as_str()),
+    );
+    let updated_at = saved
+        .as_ref()
+        .map(|row| row["updatedAt"].clone())
+        .unwrap_or(Value::Null);
+    let selected = configured_id
+        .and_then(|cid| chapters.iter().find(|row| row["id"].as_str() == Some(cid)))
+        .or_else(|| chapters.last());
+    let missing = configured_id.is_some()
+        && !chapters
+            .iter()
+            .any(|row| row["id"].as_str() == configured_id);
+    let is_last = selected
+        .zip(chapters.last())
+        .is_none_or(|(s, last)| s["id"] == last["id"]);
+    Ok(json!({
+        "creation": {
+            "startChapterId": selected.and_then(|row| row["id"].as_str()),
+            "configuredStartChapterId": configured_id,
+            "startChapterNumber": selected.and_then(|row| row["normalizedIndex"].as_i64()),
+            "startChapterTitle": selected.map(crate::chapter_titles::original_title),
+            "isDefaultLastChapter": configured_id.is_none() || is_last,
+            "startChapterMissing": missing,
+            "requirement": requirement,
+            "branchMode": branch_mode,
+            "updatedAt": updated_at,
+        }
+    }))
+}
+
+fn save_creation_settings(db: &mut Connection, project_id: &str, body: &Value) -> Result<Value> {
+    project(db, project_id)?;
+    let existing = query(
+        db,
+        "SELECT startChapterId,requirement,branchMode FROM NativeCreationSettings WHERE projectId=?",
+        &[json!(project_id)],
+    )?
+    .into_iter()
+    .next();
+    let start_chapter_id: Option<String> = if body.get("startChapterId").is_some() {
+        if body["startChapterId"].is_null() {
+            None
+        } else {
+            let value = body["startChapterId"]
+                .as_str()
+                .ok_or("创作起点格式无效。")?
+                .trim();
+            if value.is_empty() {
+                None
+            } else {
+                one(
+                    db,
+                    "SELECT id FROM Chapter WHERE id=? AND projectId=?",
+                    &[json!(value), json!(project_id)],
+                )
+                .map_err(|_| "所选创作起点章节不存在或不属于当前项目。".to_string())?;
+                Some(value.to_string())
+            }
+        }
+    } else {
+        existing
+            .as_ref()
+            .and_then(|row| row["startChapterId"].as_str())
+            .map(str::to_string)
+    };
+    let requirement: String = if body.get("requirement").is_some() {
+        if body["requirement"].is_null() {
+            String::new()
+        } else {
+            trimmed_text(body, "requirement")?.to_owned()
+        }
+    } else {
+        existing
+            .as_ref()
+            .and_then(|row| row["requirement"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let branch_mode = parse_branch_mode_input(body)?.unwrap_or_else(|| {
+        normalize_branch_mode(
+            existing
+                .as_ref()
+                .and_then(|row| row["branchMode"].as_str()),
+        )
+    });
+    let at = now();
+    execute(
+        db,
+        "INSERT INTO NativeCreationSettings(projectId,startChapterId,requirement,branchMode,updatedAt) VALUES(?,?,?,?,?)
+         ON CONFLICT(projectId) DO UPDATE SET startChapterId=excluded.startChapterId,requirement=excluded.requirement,branchMode=excluded.branchMode,updatedAt=excluded.updatedAt",
+        &[
+            json!(project_id),
+            json!(start_chapter_id),
+            json!(requirement),
+            json!(branch_mode),
+            json!(at),
+        ],
+    )?;
+    get_creation_settings(db, project_id)
+}
+
+fn plan_view(mut row: Value, draft_count: i64, first: i64, chapters: &[Value]) -> Value {
     row["outline"] = parse_json(&row, "outlineJson", json!([]));
     row["firstChapterNumber"] = json!(first);
     if let Some(items) = row["outline"].as_array_mut() {
@@ -76,6 +320,21 @@ fn plan_view(mut row: Value, draft_count: i64, first: i64) -> Value {
     }
     row["relatedThreads"] = parse_json(&row, "relatedThreadsJson", json!([]));
     row["draftCount"] = json!(draft_count);
+    let start_id = row["startChapterId"].as_str().map(str::to_string);
+    let start_num = row["startChapterNumber"].as_i64().filter(|n| *n > 0);
+    let start_title = start_id
+        .as_deref()
+        .and_then(|cid| chapters.iter().find(|c| c["id"].as_str() == Some(cid)))
+        .map(crate::chapter_titles::original_title);
+    row["startChapterTitle"] = json!(start_title);
+    row["creationRequirement"] = json!(row["creationRequirement"].as_str().unwrap_or(""));
+    row["branchMode"] = json!(normalize_branch_mode(row["branchMode"].as_str()));
+    row["refEndChapterNumber"] = row["refEndChapterNumber"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .map(|n| json!(n))
+        .unwrap_or(Value::Null);
+    row["isBranch"] = json!(row["continuationScope"] != "project_end" && is_branch_start(chapters, start_id.as_deref(), start_num));
     for field in ["outlineJson", "relatedThreadsJson"] {
         row.as_object_mut().unwrap().remove(field);
     }
@@ -95,11 +354,13 @@ pub(crate) fn plan(db: &Connection, project_id: &str, plan_id: &str) -> Result<V
     )?[0]["count"]
         .as_i64()
         .unwrap_or(0);
-    Ok(plan_view(row, count, crate::chapter_titles::plan_first(db, plan_id)?))
+    let chapters = project_chapters(db, project_id)?;
+    Ok(plan_view(row, count, crate::chapter_titles::plan_first(db, plan_id)?, &chapters))
 }
 
 fn list_plans(db: &Connection, project_id: &str) -> Result<Vec<Value>> {
     project(db, project_id)?;
+    let chapters = project_chapters(db, project_id)?;
     let counts=query(db,"SELECT planId,COUNT(*) AS count FROM DraftChapter WHERE projectId=? AND planId IS NOT NULL GROUP BY planId",
         &[json!(project_id)])?.into_iter().filter_map(|row|Some((row["planId"].as_str()?.to_string(),row["count"].as_i64()?)))
         .collect::<HashMap<_,_>>();
@@ -107,15 +368,19 @@ fn list_plans(db: &Connection, project_id: &str) -> Result<Vec<Value>> {
         &[json!(project_id)])?.into_iter().map(|row|{
             let count=counts.get(row["id"].as_str().unwrap_or("")).copied().unwrap_or(0);
             let first = crate::chapter_titles::plan_first(db, row["id"].as_str().unwrap_or(""))?;
-            Ok(plan_view(row,count,first))
+            Ok(plan_view(row,count,first,&chapters))
         }).collect::<Result<Vec<_>>>()?)
 }
 
-fn text(body: &Value, field: &str, max: usize) -> Result<String> {
-    let value = body[field]
+fn trimmed_text<'a>(body: &'a Value, field: &str) -> Result<&'a str> {
+    body[field]
         .as_str()
-        .ok_or_else(|| format!("字段格式无效：{field}"))?
-        .trim();
+        .map(str::trim)
+        .ok_or_else(|| format!("字段格式无效：{field}"))
+}
+
+fn text(body: &Value, field: &str, max: usize) -> Result<String> {
+    let value = trimmed_text(body, field)?;
     if value.encode_utf16().count() > max {
         return Err(format!("字段过长：{field}"));
     }
@@ -159,13 +424,17 @@ fn create_plan(db: &mut Connection, project_id: &str, body: &Value) -> Result<Va
     let selected = body["select"] == true;
     let plan_id = id();
     let tx = db.transaction().map_err(|e| e.to_string())?;
+    let snapshot = creation_snapshot(&tx, project_id)?;
     if selected {
         execute(&tx,"UPDATE ContinuationPlan SET status='draft',updatedAt=? WHERE projectId=? AND status='active'",
         &[json!(now()),json!(project_id)])?;
     }
-    execute(&tx,"INSERT INTO ContinuationPlan(id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,createdAt,updatedAt) VALUES(?,?,?,?,'[]',?,?,1,?,?)",
+    execute(&tx,"INSERT INTO ContinuationPlan(continuationScope,id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,branchMode,createdAt,updatedAt) VALUES('project_end',?,?,?,?,'[]',?,?,1,?,?,?,?,?,?)",
         &[json!(plan_id),json!(project_id),json!(direction),json!(summary),json!(related),
-            json!(if selected{"active"}else{"draft"}),json!(now()),json!(now())])?;
+            json!(if selected{"active"}else{"draft"}),json!(snapshot.start_chapter_id),json!(snapshot.start_chapter_number),json!(snapshot.requirement),json!(snapshot.branch_mode),json!(now()),json!(now())])?;
+    if let Some(start_number) = snapshot.start_chapter_number.filter(|n| *n > 0) {
+        crate::chapter_titles::save_plan(&tx, &plan_id, start_number + 1)?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
     plan(db, project_id, &plan_id)
 }
@@ -209,10 +478,31 @@ fn normalize_outline(raw: &Value) -> Result<Value> {
                 .map(str::to_string)
                 .collect()
         };
-        clean.push(
-            json!({"index":clean.len()+1,"title":title,"summary":summary,
-            "beats":strings("beats"),"relatedThreads":strings("relatedThreads")}),
-        );
+        let source_relation = match item["sourceRelation"].as_str().map(str::trim) {
+            Some("follow") => Some("follow"),
+            Some("adapt") => Some("adapt"),
+            Some("original") => Some("original"),
+            _ => None,
+        };
+        let original_ref = item["originalChapterRef"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect::<String>());
+        let mut entry = json!({
+            "index": clean.len() + 1,
+            "title": title,
+            "summary": summary,
+            "beats": strings("beats"),
+            "relatedThreads": strings("relatedThreads"),
+        });
+        if let Some(rel) = source_relation {
+            entry["sourceRelation"] = json!(rel);
+        }
+        if let Some(oref) = original_ref {
+            entry["originalChapterRef"] = json!(oref);
+        }
+        clean.push(entry);
     }
     Ok(json!(clean))
 }
@@ -260,11 +550,19 @@ pub fn update_plan(
     {
         return Err("该方向已有章纲或草稿，请另存为新方向。".into());
     }
-    let outline = if let Some(raw) = body.get("outline") {
+    let mut outline = if let Some(raw) = body.get("outline") {
         normalize_outline(raw)?
     } else {
         normalize_outline(&current["outline"])?
     };
+    if current["continuationScope"] == "project_end" {
+        for item in outline.as_array_mut().into_iter().flatten() {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("sourceRelation");
+                fields.remove("originalChapterRef");
+            }
+        }
+    }
     let related = if let Some(raw) = body.get("relatedThreads") {
         let value = if let Some(text) = raw.as_str() {
             serde_json::from_str::<Value>(text).unwrap_or(json!([]))
@@ -293,16 +591,29 @@ pub fn update_plan(
     } else {
         current["status"].as_str().unwrap_or("draft")
     };
+    let ref_end = if current["continuationScope"] == "project_end" {
+        None
+    } else if let Some(raw) = body.get("refEndChapterNumber") {
+        if raw.is_null() {
+            None
+        } else {
+            let n = raw.as_i64().filter(|n| *n > 0).ok_or("对照原著进度章号无效。")?;
+            Some(n)
+        }
+    } else {
+        current["refEndChapterNumber"].as_i64().filter(|n| *n > 0)
+    };
     let material = changed
         || outline != normalize_outline(&current["outline"])?
         || related != current["relatedThreads"]
+        || ref_end != current["refEndChapterNumber"].as_i64().filter(|n| *n > 0)
         || selected;
     if outline.as_array().is_some_and(|rows| !rows.is_empty()) {
         crate::chapter_titles::save_plan(&tx, plan_id, current["firstChapterNumber"].as_i64().unwrap_or(1))?;
     }
     if material {
-        execute(&tx,"UPDATE ContinuationPlan SET direction=?,summary=?,outlineJson=?,relatedThreadsJson=?,status=?,version=version+1,updatedAt=? WHERE id=?",
-        &[json!(direction),json!(summary),json!(outline.to_string()),json!(related.to_string()),json!(status),json!(now()),json!(plan_id)])?;
+        execute(&tx,"UPDATE ContinuationPlan SET direction=?,summary=?,outlineJson=?,relatedThreadsJson=?,status=?,refEndChapterNumber=?,version=version+1,updatedAt=? WHERE id=?",
+        &[json!(direction),json!(summary),json!(outline.to_string()),json!(related.to_string()),json!(status),json!(ref_end),json!(now()),json!(plan_id)])?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     plan(db, project_id, plan_id)
@@ -325,6 +636,16 @@ fn activate(db: &mut Connection, project_id: &str, plan_id: &str) -> Result<Valu
 fn delete_plan(db: &mut Connection, project_id: &str, plan_id: &str) -> Result<Value> {
     plan(db, project_id, plan_id)?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
+    execute(
+        &tx,
+        "DELETE FROM MemoryProposal WHERE projectId=? AND layer='creation' AND planId=?",
+        &[json!(project_id), json!(plan_id)],
+    )?;
+    execute(
+        &tx,
+        "DELETE FROM MemoryEntry WHERE projectId=? AND layer='creation' AND planId=?",
+        &[json!(project_id), json!(plan_id)],
+    )?;
     execute(
         &tx,
         "DELETE FROM DraftChapter WHERE projectId=? AND planId=?",

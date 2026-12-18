@@ -8,10 +8,10 @@ import { cn } from "@/lib/utils";
 export function ProjectNav({ projectId }: { projectId: string }) {
   const pathname = usePathname();
   const items = [
-    { href: `/projects/${projectId}`, label: "章节校对", icon: BookOpenCheck, exact: true },
-    { href: `/projects/${projectId}/memory`, label: "记忆工作台", icon: BrainCircuit },
-    { href: `/projects/${projectId}/analysis`, label: "理解分析", icon: Sparkles },
-    { href: `/projects/${projectId}/continuation`, label: "续写规划", icon: Compass },
+    { href: `/projects/${projectId}`, label: "原文校对", icon: BookOpenCheck, exact: true },
+    { href: `/projects/${projectId}/analysis`, label: "提取记忆", icon: Sparkles },
+    { href: `/projects/${projectId}/continuation`, label: "续写创作", icon: Compass },
+    { href: `/projects/${projectId}/memory`, label: "故事记忆", icon: BrainCircuit },
   ];
 
   return (

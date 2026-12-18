@@ -16,6 +16,8 @@ pub mod secrets;
 pub mod storage;
 pub mod token_usage;
 mod work_merge;
+mod project_fork;
+mod history_fork;
 pub mod works;
 
 #[cfg(feature = "desktop")]

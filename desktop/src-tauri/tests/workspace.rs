@@ -119,7 +119,11 @@ fn interrupted_run_resumes_and_canceled_request_does_not_write_proposals() {
                 entered_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(8)).unwrap();
             }
-            let output = json!({"chapterNote":{"summary":"主角归乡。","excerpt":"回到故乡"}});
+            let output = if attempt == 0 {
+                json!({"chapterNote":{"summary":"主角归乡。","excerpt":"回到故乡"}})
+            } else {
+                json!({"chapters":[{"summary":"主角归乡。","excerpt":"回到故乡","characters":[],"settings":[],"threads":[],"glossary":[]}]})
+            };
             let payload =
                 json!({"choices":[{"message":{"content":output.to_string()}}]}).to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
@@ -172,6 +176,20 @@ fn interrupted_run_resumes_and_canceled_request_does_not_write_proposals() {
         assert!(Instant::now() < deadline, "resume timed out");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let skipped = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            json!({"taskType":"chapter-extract","profileId":profile}),
+        )
+        .unwrap_err();
+    assert!(skipped.contains("跳过已分析"), "{skipped}");
+    f.request(
+        "PATCH",
+        "/api/settings/analysis",
+        json!({"skipAnalyzed":false}),
+    )
+    .unwrap();
     let canceled = f
         .request(
             "POST",
@@ -378,9 +396,9 @@ fn chapter_analysis_calls_local_model_and_creates_reviewable_proposal() {
             let count = stream.read(&mut input).unwrap();
             assert!(String::from_utf8_lossy(&input[..count]).contains("POST /v1/chat/completions"));
             let answer = if attempt == 0 {
-                json!({"chapterNote":{"summary":"","excerpt":""}})
+                json!({"chapters":[]})
             } else {
-                json!({"chapterNote":{"summary":"主角回到故乡。","excerpt":"回到故乡"},"events":[],"characters":[],"settings":[],"threads":[],"glossary":[]})
+                json!({"chapters":[{"summary":"主角回到故乡。","excerpt":"回到故乡","characters":[],"settings":[],"threads":[],"glossary":[]}]})
             };
             let payload=json!({"choices":[{"message":{"content":answer.to_string()}}],"usage":{"prompt_tokens":20,"completion_tokens":30,"total_tokens":50}}).to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
@@ -399,6 +417,12 @@ fn chapter_analysis_calls_local_model_and_creates_reviewable_proposal() {
         "name":"Mock 模型","provider":"ollama","model":"mock","baseUrl":format!("http://{address}/v1"),"isLocal":true
     })).unwrap()["profile"]["id"].as_str().unwrap().to_string();
     let request = json!({"taskType":"chapter-extract","profileId":profile});
+    f.request(
+        "PATCH",
+        "/api/settings/analysis",
+        json!({"skipAnalyzed":false}),
+    )
+    .unwrap();
     let preview = f
         .request(
             "POST",
@@ -426,6 +450,7 @@ fn chapter_analysis_calls_local_model_and_creates_reviewable_proposal() {
             .clone();
         if run["status"] == "done" {
             assert_eq!(run["progress"]["produced"], 1);
+            assert_eq!(run["usage"]["totalTokens"], 100);
             break;
         }
         if run["status"] == "failed" {
@@ -1458,17 +1483,34 @@ fn existing_prisma_schema_is_accepted_without_rebuilding_it() {
     .unwrap();
     drop(old);
     let db = database::open(dir.path()).unwrap();
+    let altered = ["ContinuationPlan", "MemoryEntry", "MemoryProposal"];
     for original in schema {
-        assert_eq!(
-            database::one(
-                &db,
-                "SELECT name,sql FROM sqlite_master WHERE name=?",
-                &[original["name"].clone()]
-            )
-            .unwrap(),
-            original
-        );
+        let name = original["name"].as_str().unwrap_or("");
+        let current = database::one(
+            &db,
+            "SELECT name,sql FROM sqlite_master WHERE name=?",
+            &[original["name"].clone()],
+        )
+        .unwrap();
+        if altered.contains(&name) {
+            // 仅通过幂等 ALTER TABLE 增量加列，不重建原表。
+            let old_sql = original["sql"].as_str().unwrap_or("");
+            let new_sql = current["sql"].as_str().unwrap_or("");
+            assert!(new_sql.contains(&format!("CREATE TABLE \"{name}\"")));
+            assert!(old_sql.len() < new_sql.len());
+        } else {
+            assert_eq!(current, original);
+        }
     }
+    assert!(db
+        .prepare("SELECT startChapterId,startChapterNumber,creationRequirement FROM ContinuationPlan LIMIT 0")
+        .is_ok());
+    assert!(db
+        .prepare("SELECT layer,planId,sourceChaptersJson FROM MemoryEntry LIMIT 0")
+        .is_ok());
+    assert!(db
+        .prepare("SELECT layer,planId,sourceChaptersJson FROM MemoryProposal LIMIT 0")
+        .is_ok());
     assert_eq!(
         database::one(&db, "SELECT name FROM NovelProject WHERE id='old'", &[]).unwrap()["name"],
         "旧项目"
@@ -1606,7 +1648,7 @@ fn automation_draft(title: &str) -> Value {
 #[test]
 fn automatic_understanding_accepts_memory_then_synthesizes_with_one_overall_notice() {
     let (address, server) = automation_mock(vec![
-        json!({"chapterNote":{"summary":"主角回到故乡。","excerpt":"回到故乡"},"events":[],"characters":[],"settings":[],"threads":[],"glossary":[]}),
+        json!({"chapters":[{"summary":"主角回到故乡。","excerpt":"回到故乡","characters":[],"settings":[],"threads":[],"glossary":[]}]}),
         json!({"overview":"主角已归乡。","endingState":"抵达故乡。","unresolved":[],"constraints":[],"choices":[],"ambiguities":[]}),
     ]);
     let mut f = Fixture::new();
@@ -1662,6 +1704,12 @@ fn automatic_continuation_retries_only_missing_work_and_keeps_draft_memory_pendi
         json!({"items":[{"category":"chapter-note","key":"","title":"","content":"主角和同伴归来。"}]}),
     ]);
     let mut f = Fixture::new();
+    f.request(
+        "PATCH",
+        "/api/settings/automation",
+        json!({"autoAccept":false}),
+    )
+    .unwrap();
     let p = f.create();
     f.import(&p, "他回到故乡。");
     f.request("POST",&format!("/api/projects/{p}/memory"),json!({"category":"character","key":"hero","title":"主角","content":"已回故乡","status":"confirmed","citations":[]})).unwrap();
@@ -1763,6 +1811,101 @@ fn automatic_continuation_retries_only_missing_work_and_keeps_draft_memory_pendi
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 9);
     assert!(requests[0].contains("接下来 2 章"));
+}
+
+#[test]
+fn automatic_continuation_fixes_continuity_issues_rechecks_and_auto_accepts_memory() {
+    let bad_draft_1 = format!("林舟手持折扇踏入城门，{}", "月色冷清，街巷寂静无声。".repeat(170));
+    let fixed_draft_1 = format!("林舟手持长剑踏入城门，{}", "月色冷清，街巷寂静无声。".repeat(170));
+    let good_draft_2 = format!("林舟与苏青在城东客栈会合，{}", "灯火微明，二人低声商议对策。".repeat(155));
+    let (address, server) = automation_mock(vec![
+        // 1. outline (2 chapters)
+        automation_outline(),
+        // 2-3. draft chapter 1 & 2
+        json!({"title":"启程","content":bad_draft_1}),
+        json!({"title":"归来","content":good_draft_2}),
+        // 4-5. continuity-check chapter 1 (1 error) & chapter 2 (0 issues)
+        json!({"issues":[{"category":"设定","severity":"error","description":"原著设定林舟惯用长剑而非折扇。","draftExcerpts":["林舟手持折扇踏入城门"],"memoryRefs":[],"draftRefs":[]}]}),
+        json!({"issues":[]}),
+        // 6. continuity-fix chapter 1 (revises draft 1)
+        json!({"title":"启程","content":fixed_draft_1}),
+        // 7. immediate post-fix continuity-check for chapter 1 (0 issues)
+        json!({"issues":[]}),
+        // 8-9. draft-memory chapter 1 & 2 (auto-accepted by default)
+        json!({"items":[{"category":"character","key":"林舟武器","title":"林舟武器","content":"林舟手持长剑入城。","state":"open"}]}),
+        json!({"items":[{"category":"thread","key":"城东密议","title":"城东密议","content":"林舟与苏青在客栈商议对策。","state":"open"}]}),
+    ]);
+    let mut f = Fixture::new();
+    let p = f.create();
+    f.import(&p, "林舟自幼习剑，随身只佩长剑。");
+    f.request(
+        "POST",
+        &format!("/api/projects/{p}/memory"),
+        json!({"category":"character","key":"hero","title":"林舟","content":"惯用长剑","status":"confirmed","citations":[]}),
+    )
+    .unwrap();
+    let plan = f
+        .request(
+            "POST",
+            &format!("/api/projects/{p}/plans"),
+            json!({"direction":"入城追查","summary":"林舟入城与苏青会合"}),
+        )
+        .unwrap()["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let profile = automation_profile(&mut f, &address);
+    let started = f
+        .request(
+            "POST",
+            &format!("/api/projects/{p}/workflows"),
+            json!({"kind":"continue","profileId":profile,"planId":plan,"outlineCount":2}),
+        )
+        .unwrap();
+    let workflow = started["workflowId"].as_str().unwrap();
+    let completed = wait_workflow(&mut f, workflow, "done");
+    assert_eq!(completed["currentTask"], "draft-memory");
+    assert_eq!(completed["taskRuns"]["continuity-fix"]["status"], "done");
+    let drafts = f
+        .request(
+            "GET",
+            &format!("/api/projects/{p}/plans/{plan}/drafts"),
+            Value::Null,
+        )
+        .unwrap();
+    assert_eq!(drafts["drafts"][0]["version"], 2);
+    assert!(drafts["drafts"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("林舟手持长剑踏入城门"));
+    assert_eq!(drafts["drafts"][1]["version"], 1);
+    let issues = f
+        .request("GET", &format!("/api/projects/{p}/issues"), Value::Null)
+        .unwrap();
+    assert_eq!(issues["issues"].as_array().unwrap().len(), 0);
+    let proposals = f
+        .request("GET", &format!("/api/projects/{p}/proposals"), Value::Null)
+        .unwrap();
+    assert_eq!(proposals["counts"]["accepted"], 2);
+    assert!(proposals["counts"]["pending"].is_null());
+    let creation_memories = database::query(
+        &f.db,
+        "SELECT id,content FROM MemoryEntry WHERE projectId=? AND layer='creation' AND planId=? AND isCurrent=1",
+        &[json!(p), json!(plan)],
+    )
+    .unwrap();
+    assert_eq!(creation_memories.len(), 2);
+    let archived = f.request("GET", "/api/works", Value::Null).unwrap();
+    let work_id = archived["works"][0]["id"].as_str().unwrap();
+    let work_detail = f
+        .request("GET", &format!("/api/works/{work_id}"), Value::Null)
+        .unwrap();
+    assert!(work_detail["work"]["chapters"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("林舟手持长剑踏入城门"));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 9);
 }
 
 fn merge_fixture() -> (Fixture, String, String, String) {
@@ -1872,7 +2015,7 @@ fn automatic_workflow_requires_cloud_authorization_and_protects_model_changes_on
 #[test]
 fn automatic_acceptance_protects_author_edits_and_does_not_accept_older_proposals() {
     let (address, server) = automation_mock(vec![
-        json!({"chapterNote":{"summary":"模型笔记。","excerpt":"回到故乡"},"events":[],"characters":[],"settings":[],"threads":[],"glossary":[]}),
+        json!({"chapters":[{"summary":"模型笔记。","excerpt":"回到故乡","characters":[],"settings":[],"threads":[],"glossary":[]}]}),
     ]);
     let mut f = Fixture::new();
     let p = f.create();
@@ -1881,7 +2024,7 @@ fn automatic_acceptance_protects_author_edits_and_does_not_accept_older_proposal
     f.request(
         "PATCH",
         "/api/settings/automation",
-        json!({"autoSynthesis":false}),
+        json!({"autoAccept":true,"autoSynthesis":false}),
     )
     .unwrap();
     let entry=f.request("POST",&format!("/api/projects/{p}/memory"),json!({"category":"chapter-note","key":format!("ch:{chapter}"),"title":"作者笔记","content":"作者保留内容","status":"confirmed","citations":[]})).unwrap()["entry"]["id"].as_str().unwrap().to_string();
@@ -2483,4 +2626,558 @@ fn legacy_titles_are_cleaned_without_rewriting_source_or_losing_numbering() {
     let reopened = database::open(f.dir.path()).unwrap();
     assert_eq!(database::one(&reopened, "SELECT firstNumber FROM NativeWorkNumbering WHERE workId=?", &[json!(work)]).unwrap()["firstNumber"], 6);
     assert_eq!(f.request("GET", &format!("/api/works/{work}"), Value::Null).unwrap()["work"]["chapters"], first["work"]["chapters"]);
+}
+
+#[test]
+fn analysis_batches_skips_and_deduplicates_memory() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut batches = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                let mut chunk = [0u8; 8192];
+                let size = stream.read(&mut chunk).unwrap();
+                if size == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..size]);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&bytes[..end]).to_string();
+                    let length = header
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let request = String::from_utf8_lossy(&bytes).into_owned();
+            let count = if request.contains("请分析以下 2 章的原文") {
+                2
+            } else if request.contains("请分析以下 1 章的原文") {
+                1
+            } else {
+                panic!("unexpected batch prompt: {request}");
+            };
+            batches.push(count);
+            let items = (0..count)
+                .map(|_| {
+                    json!({
+                        "summary":"主角回到故乡。","excerpt":"回到故乡",
+                        "characters": [{
+                            "name":"主角",
+                            "state":"归乡",
+                            "knowledge": [{"infoItem":"故乡在北","relation":"known"}]
+                        }],
+                        "settings": [],
+                        "threads": [],
+                        "glossary": []
+                    })
+                })
+                .collect::<Vec<_>>();
+            let answer = json!({"chapters": items});
+            let payload = json!({
+                "choices":[{"message":{"content":answer.to_string()}}],
+                "usage":{"prompt_tokens":20,"completion_tokens":30,"total_tokens":50}
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        }
+        batches.sort_unstable();
+        batches
+    });
+
+    let mut f = Fixture::new();
+    let project = f.create();
+    f.request(
+        "PATCH",
+        "/api/settings/automation",
+        json!({"autoAccept":false,"autoSynthesis":false}),
+    )
+    .unwrap();
+    let content = "他回到故乡。";
+    let body = json!({
+        "fileName":"三章.txt","format":"txt","encoding":"UTF-8",
+        "bytes":STANDARD.encode("他回到故乡。他回到故乡。他回到故乡。".as_bytes()),
+        "warnings":[],
+        "chapters":[
+            {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第一章 归乡","normalizedIndex":1,"content":content,"startOffset":0,"endOffset":6,"confidence":1.0,"flags":[]},
+            {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第二章 旧友","normalizedIndex":2,"content":content,"startOffset":0,"endOffset":6,"confidence":1.0,"flags":[]},
+            {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第三章 启程","normalizedIndex":3,"content":content,"startOffset":0,"endOffset":6,"confidence":1.0,"flags":[]}
+        ]
+    });
+    f.request(
+        "POST",
+        &format!("/api/projects/{project}/import"),
+        body,
+    )
+    .unwrap();
+    let profile = f
+        .request(
+            "POST",
+            "/api/model-profiles",
+            json!({
+                "name":"批量测试模型","provider":"ollama","model":"mock",
+                "baseUrl":format!("http://{address}/v1"),"isLocal":true
+            }),
+        )
+        .unwrap()["profile"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(f
+        .request(
+            "PATCH",
+            "/api/settings/analysis",
+            json!({"batchSize":9})
+        )
+        .is_err());
+    let settings = f
+        .request(
+            "PATCH",
+            "/api/settings/analysis",
+            json!({
+                "modelProfileId":profile,"batchSize":2,
+                "concurrency":2,"skipAnalyzed":true
+            }),
+        )
+        .unwrap();
+    assert_eq!(settings["modelProfileId"], profile);
+    assert_eq!(settings["batchSize"], 2);
+    assert_eq!(settings["concurrency"], 2);
+    let listed = f
+        .request("GET", "/api/settings/analysis", Value::Null)
+        .unwrap();
+    assert_eq!(listed["skipAnalyzed"], true);
+    let request = json!({"taskType":"chapter-extract"});
+    let preview = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis/preview"),
+            request.clone(),
+        )
+        .unwrap();
+    assert_eq!(preview["preview"]["unitCount"], 2);
+    assert_eq!(preview["preview"]["chapterCount"], 3);
+    assert_eq!(preview["preview"]["skippedCount"], 0);
+    assert_eq!(preview["preview"]["isLocal"], true);
+    assert_eq!(preview["preview"]["model"], "mock");
+    let run_id = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            request.clone(),
+        )
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let run = f
+            .request("GET", &format!("/api/analysis/{run_id}"), Value::Null)
+            .unwrap()["run"]
+            .clone();
+        if run["status"] == "done" {
+            assert_eq!(run["progress"]["produced"], 4);
+            assert_eq!(run["progress"]["unitsTotal"], 2);
+            assert_eq!(run["usage"]["totalTokens"], 100);
+            break;
+        }
+        if run["status"] == "failed" {
+            panic!("analysis failed: {}", run["error"]);
+        }
+        assert!(Instant::now() < deadline, "analysis timed out");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(server.join().unwrap(), vec![1, 2]);
+    let proposals = f
+        .request(
+            "GET",
+            &format!("/api/projects/{project}/proposals"),
+            Value::Null,
+        )
+        .unwrap();
+    assert_eq!(proposals["counts"]["pending"], 4);
+    let rows = proposals["proposals"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["category"] == "chapter-note")
+            .count(),
+        3
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["category"] == "character")
+            .count(),
+        1
+    );
+    let chapters = f.chapters(&project);
+    database::execute(
+        &f.db,
+        "UPDATE Chapter SET analysisStatus='pending' WHERE id=?",
+        &[chapters[0]["id"].clone()],
+    )
+    .unwrap();
+    let preview = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis/preview"),
+            request.clone(),
+        )
+        .unwrap();
+    assert_eq!(preview["preview"]["unitCount"], 1);
+    assert_eq!(preview["preview"]["chapterCount"], 1);
+    assert_eq!(preview["preview"]["skippedCount"], 2);
+    database::execute(
+        &f.db,
+        "UPDATE Chapter SET analysisStatus='done' WHERE id=?",
+        &[chapters[0]["id"].clone()],
+    )
+    .unwrap();
+    assert!(f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/analysis"),
+            request
+        )
+        .unwrap_err()
+        .contains("跳过已分析"));
+    f.request(
+        "POST",
+        &format!("/api/projects/{project}/proposals/accept-all"),
+        Value::Null,
+    )
+    .unwrap();
+    let path = format!("/api/projects/{project}/memory");
+    let entries = f.request("GET", &path, Value::Null).unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(entries.len(), 4);
+    let character = entries
+        .iter()
+        .find(|entry| entry["category"] == "character")
+        .unwrap()
+        .clone();
+    let note = entries
+        .iter()
+        .find(|entry| entry["category"] == "chapter-note")
+        .unwrap()
+        .clone();
+    f.request(
+        "PATCH",
+        &format!("/api/memory/{}", character["id"].as_str().unwrap()),
+        json!({
+            "category":"character","key":"主角","title":"主角",
+            "content":"归乡后的新状态","status":"confirmed","citations":[]
+        }),
+    )
+    .unwrap();
+    let removed = f
+        .request(
+            "POST",
+            &format!("{path}/bulk-delete"),
+            json!({"ids":[character["id"], note["id"]]}),
+        )
+        .unwrap();
+    assert_eq!(removed["entries"], 2);
+    assert_eq!(removed["deleted"], 3);
+    assert_eq!(
+        f.request("GET", &path, Value::Null).unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn conflicted_proposal_can_be_force_accepted_preserving_history() {
+    let mut f = Fixture::new();
+    let p = f.create();
+    let entry_id = f
+        .request(
+            "POST",
+            &format!("/api/projects/{p}/memory"),
+            json!({
+                "category":"character","key":"linzhou","title":"林舟",
+                "content":"作者手工修改的设定","status":"confirmed","citations":[]
+            }),
+        )
+        .unwrap()["entry"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proposal_id = database::id();
+    let now = database::now();
+    database::execute(
+        &f.db,
+        "INSERT INTO MemoryProposal(id,projectId,kind,category,key,title,content,status,citationsJson,layer,sourceChaptersJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,'conflict','character','linzhou','林舟','新提取的林舟设定','inferred','[]','original','[]',?,'目标条目已人工修改，需人工裁决。','pending',?,?)",
+        &[json!(proposal_id), json!(p), json!(entry_id), json!(now), json!(now)],
+    )
+    .unwrap();
+    // 普通采纳保护人工修改，将提案标记为 conflicted
+    let normal = f
+        .request("POST", &format!("/api/proposals/{proposal_id}/accept"), Value::Null)
+        .unwrap();
+    assert_eq!(normal["proposal"]["state"], "conflicted");
+    // 明确带 force=1 时覆盖现有条目并保留历史版本
+    let forced = f
+        .request("POST", &format!("/api/proposals/{proposal_id}/accept?force=1"), Value::Null)
+        .unwrap();
+    assert_eq!(forced["proposal"]["state"], "accepted");
+    let current = f
+        .request("GET", &format!("/api/projects/{p}/memory"), Value::Null)
+        .unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["content"], "新提取的林舟设定");
+    assert_eq!(current[0]["revision"], 2);
+}
+
+#[test]
+fn branch_work_forks_into_independent_project_without_modifying_original() {
+    let mut f = Fixture::new();
+    let p = f.create();
+    let raw = "第一章 起步\n林舟在青山镇学剑。\n\n第二章 抉择\n林舟在渡口拿到密信。\n\n第一章 启程\n林舟准备启程。\n\n第二章 原著结局\n林舟在京城封侯。";
+    f.request(
+        "POST",
+        &format!("/api/projects/{p}/import"),
+        json!({
+            "fileName":"小说.txt","format":"txt","encoding":"UTF-8",
+            "bytes":STANDARD.encode(raw.as_bytes()),"warnings":[],
+            "chapters":[
+                {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第一章 起步","normalizedIndex":1,"content":"林舟在青山镇学剑。","startOffset":0,"endOffset":10,"confidence":1.0,"flags":[]},
+                {"volumeNumber":null,"volumeTitle":null,"rawTitle":"第二章 抉择","normalizedIndex":2,"content":"林舟在渡口拿到密信。","startOffset":10,"endOffset":20,"confidence":1.0,"flags":[]},
+                {"volumeNumber":2,"volumeTitle":"第二卷","rawTitle":"第一章 启程","normalizedIndex":1,"content":"林舟准备启程。","startOffset":20,"endOffset":30,"confidence":1.0,"flags":[]},
+                {"volumeNumber":2,"volumeTitle":"第二卷","rawTitle":"第二章 原著结局","normalizedIndex":2,"content":"林舟在京城封侯。","startOffset":30,"endOffset":40,"confidence":1.0,"flags":[]}
+            ]
+        }),
+    )
+    .unwrap();
+    let orig_chapters = f
+        .request("GET", &format!("/api/projects/{p}/chapters"), Value::Null)
+        .unwrap()["chapters"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(orig_chapters.len(), 4);
+    let ch1 = orig_chapters[0]["id"].as_str().unwrap().to_string();
+    let start = orig_chapters[2]["id"].as_str().unwrap();
+    let later = orig_chapters[3]["id"].as_str().unwrap();
+
+    // 原著记忆分别引用起点前、起点后和跨起点的章节。
+    f.request(
+        "POST",
+        &format!("/api/projects/{p}/memory"),
+        json!({
+            "category":"character","key":"linzhou","title":"林舟",
+            "content":"在青山镇学剑，拿到密信。","status":"confirmed",
+            "citations":[{"chapterId":ch1,"startOffset":0,"endOffset":5,"excerpt":"学剑"}]
+        }),
+    )
+    .unwrap();
+    f.request(
+        "POST",
+        &format!("/api/projects/{p}/memory"),
+        json!({
+            "category":"timeline","key":"capital","title":"赴京事件",
+            "content":"原著后文林舟赴京。","status":"confirmed",
+            "citations":[{"chapterId":later,"startOffset":0,"endOffset":5,"excerpt":"赴京"}]
+        }),
+    )
+    .unwrap();
+
+    f.request(
+        "POST",
+        &format!("/api/projects/{p}/memory"),
+        json!({
+            "category":"timeline","key":"mixed","title":"混合出处","content":"林舟学剑，后来在京城封侯。","status":"confirmed",
+            "citations":[{"chapterId":ch1,"startOffset":0,"endOffset":5,"excerpt":"学剑"},{"chapterId":later,"startOffset":0,"endOffset":5,"excerpt":"封侯"}]
+        }),
+    ).unwrap();
+    let mixed_sources = f.request(
+        "POST",
+        &format!("/api/projects/{p}/memory"),
+        json!({
+            "category":"timeline","key":"mixed-sources","title":"混合来源章","content":"密信和后来的封侯有关。","status":"confirmed",
+            "citations":[{"chapterId":ch1,"startOffset":0,"endOffset":5,"excerpt":"学剑"}]
+        }),
+    ).unwrap();
+    database::execute(
+        &f.db, "UPDATE MemoryEntry SET sourceChaptersJson=? WHERE id=?",
+        &[json!(json!([ch1, later]).to_string()), mixed_sources["entry"]["id"].clone()],
+    ).unwrap();
+
+    // 从全书第 3 章（第二卷第 1 章）起步。
+    let plan_id = database::id();
+    let wf_id = database::id();
+    let work_id = database::id();
+    let at = database::now();
+    database::execute(
+        &f.db,
+        "INSERT INTO ContinuationPlan(id,projectId,direction,summary,status,startChapterId,startChapterNumber,branchMode,createdAt,updatedAt) VALUES(?,?,?,'转向江南','active',?,3,'free',?,?)",
+        &[json!(plan_id), json!(p), json!("转向江南"), json!(start), json!(at), json!(at)],
+    )
+    .unwrap();
+    database::execute(
+        &f.db,
+        "INSERT INTO NativeWorkflow(id,projectId,kind,status,stepsJson,step,configJson,createdAt,updatedAt) VALUES(?,?,'continue','done','[]',0,?,?,?)",
+        &[json!(wf_id), json!(p), json!(json!({"planId":plan_id}).to_string()), json!(at), json!(at)],
+    )
+    .unwrap();
+    // 本分支创作记忆（覆盖 linzhou 键 + 新增江南线索）
+    database::execute(
+        &f.db,
+        "INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,layer,planId,sourceChaptersJson,isUserEdited,revision,isCurrent,createdAt,updatedAt) VALUES(?,?,'character','linzhou','林舟','林舟转赴江南追查旧案。','inferred','[]','creation',?,'[]',0,1,1,?,?)",
+        &[json!(database::id()), json!(p), json!(plan_id), json!(at), json!(at)],
+    )
+    .unwrap();
+    database::execute(
+        &f.db,
+        "INSERT INTO MemoryEntry(id,projectId,category,key,title,content,status,sourceCitationsJson,layer,planId,sourceChaptersJson,isUserEdited,revision,isCurrent,createdAt,updatedAt) VALUES(?,?,'thread','jiangnan','江南暗线','渡口密信指向姑苏。','open','[]','creation',?,'[]',0,1,1,?,?)",
+        &[json!(database::id()), json!(p), json!(plan_id), json!(at), json!(at)],
+    )
+    .unwrap();
+    database::execute(
+        &f.db,
+        "INSERT INTO NativeWork(id,workflowId,title,sourceProjectId,sourceProjectName,direction,generatedAt,startChapterId,startChapterNumber) VALUES(?,?,?,?,?,?,?,?,3)",
+        &[json!(work_id), json!(wf_id), json!("测试小说 · 转向江南"), json!(p), json!("测试小说"), json!("转向江南"), json!(at), json!(start)],
+    )
+    .unwrap();
+    database::execute(
+        &f.db,
+        "INSERT INTO NativeWorkChapter(id,workId,\"index\",title,content) VALUES(?,?,1,'夜下姑苏','林舟乘船南下姑苏。')",
+        &[json!(database::id()), json!(work_id)],
+    )
+    .unwrap();
+    database::execute(
+        &f.db,
+        "INSERT INTO NativeWorkChapter(id,workId,\"index\",title,content) VALUES(?,?,2,'雨夜相逢','林舟在雨夜遇见苏青。')",
+        &[json!(database::id()), json!(work_id)],
+    )
+    .unwrap();
+
+    for (key, snapshot_state, source_state) in [
+        ("linzhou", "pending", None),
+        ("disputed", "pending", Some("conflicted")),
+        ("dismissed", "pending", Some("rejected")),
+    ] {
+        let proposal_id = database::id();
+        if let Some(state) = source_state {
+            database::execute(
+                &f.db,
+                "INSERT INTO MemoryProposal(id,projectId,kind,category,key,content,status,state,reason,createdAt,updatedAt) VALUES(?,?,'add','character',?,'尚未采纳的内容','inferred',?,'需要人工确认',?,?)",
+                &[json!(proposal_id), json!(p), json!(key), json!(state), json!(at), json!(at)],
+            ).unwrap();
+        }
+        let snapshot = json!({"state":snapshot_state,"category":"character","key":key,"title":"待裁决内容","content":"尚未采纳的内容","status":"inferred"});
+        database::execute(
+            &f.db, "INSERT INTO NativeWorkMemory(id,workId,chapterIndex,sourceProposalId,payloadJson) VALUES(?,?,1,?,?)",
+            &[json!(database::id()), json!(work_id), json!(proposal_id), json!(snapshot.to_string())],
+        ).unwrap();
+    }
+
+    // 确认作品状态为分支且支持派生新项目
+    let works = f.request("GET", "/api/works", Value::Null).unwrap();
+    assert_eq!(works["works"][0]["isBranch"], true);
+    assert_eq!(works["works"][0]["canMerge"], false);
+    assert_eq!(works["works"][0]["canFork"], true);
+    assert!(works["works"][0]["mergedProjectId"].is_null());
+
+    // 派生为独立新项目
+    let forked = f
+        .request(
+            "POST",
+            &format!("/api/works/{work_id}/fork-project"),
+            json!({"confirmed": true, "name": "江南新分支"}),
+        )
+        .unwrap();
+    assert_eq!(forked["alreadyForked"], false);
+    let new_project_id = forked["project"]["id"].as_str().unwrap().to_string();
+    assert_eq!(forked["project"]["name"], "江南新分支");
+
+    // 派生后的新章沿用分支的全书章号。
+    let new_chapters = f
+        .request("GET", &format!("/api/projects/{new_project_id}/chapters"), Value::Null)
+        .unwrap()["chapters"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(new_chapters.len(), 5);
+    assert_eq!(new_chapters[2]["normalizedIndex"], 1);
+    assert_eq!(new_chapters[3]["rawTitle"], "第4章 夜下姑苏");
+    assert_eq!(new_chapters[4]["rawTitle"], "第5章 雨夜相逢");
+
+    // 新项目只生效已采纳的分支记忆，并过滤涉及起点之后的原著记忆。
+    let new_memories = f
+        .request("GET", &format!("/api/projects/{new_project_id}/memory"), Value::Null)
+        .unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(new_memories.len(), 2);
+    assert!(new_memories.iter().any(|m| m["key"] == "linzhou" && m["content"] == "林舟转赴江南追查旧案。"));
+    assert!(new_memories.iter().any(|m| m["key"] == "jiangnan"));
+    assert!(!new_memories.iter().any(|m| m["key"] == "capital"));
+    assert!(!new_memories.iter().any(|m| m["key"] == "mixed" || m["key"] == "mixed-sources"));
+
+    let proposals = f.request("GET", &format!("/api/projects/{new_project_id}/proposals"), Value::Null).unwrap();
+    assert_eq!(proposals["counts"]["pending"], 1);
+    assert_eq!(proposals["counts"]["conflicted"], 1);
+    let proposals = proposals["proposals"].as_array().unwrap();
+    let pending = proposals.iter().find(|p| p["key"] == "linzhou").unwrap();
+    assert_eq!(pending["chapterId"], new_chapters[3]["id"]);
+    assert_eq!(pending["targetEntryId"], new_memories.iter().find(|m| m["key"] == "linzhou").unwrap()["id"]);
+    assert!(!proposals.iter().any(|p| p["key"] == "dismissed"));
+    let accepted = f.request(
+        "POST",
+        &format!("/api/proposals/{}/accept", pending["id"].as_str().unwrap()),
+        Value::Null,
+    ).unwrap();
+    assert_eq!(accepted["proposal"]["state"], "accepted");
+
+    // 验证原项目完全未受影响（仍是 4 章原著 + 原著赴京记忆仍在）
+    let orig_after = f
+        .request("GET", &format!("/api/projects/{p}/chapters"), Value::Null)
+        .unwrap()["chapters"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(orig_after.len(), 4);
+    assert_eq!(orig_after[3]["rawTitle"], "第二章 原著结局");
+
+    // 验证幂等性：再次调用返回同一个新项目
+    let again = f
+        .request(
+            "POST",
+            &format!("/api/works/{work_id}/fork-project"),
+            json!({"confirmed": true, "name": "重复调用"}),
+        )
+        .unwrap();
+    assert_eq!(again["alreadyForked"], true);
+    assert_eq!(again["project"]["id"], new_project_id);
 }

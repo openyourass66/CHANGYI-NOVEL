@@ -67,7 +67,7 @@ fn insert(
     Ok(row_id)
 }
 
-fn references(
+pub(crate) fn references(
     value: &Value,
     chapter: &HashMap<String, String>,
     entries: &HashMap<String, String>,
@@ -97,6 +97,37 @@ fn references(
             out.push(item);
         } else {
             *dropped += 1;
+        }
+    }
+    json!(serde_json::to_string(&out).unwrap())
+}
+
+pub(crate) fn remap_source_chapters(
+    raw: &Value,
+    citations_json: &str,
+    chapters: &HashMap<String, String>,
+) -> Value {
+    let mut out = Vec::new();
+    if let Some(arr) = raw.as_array() {
+        for item in arr {
+            if let Some(old) = item.as_str() {
+                if let Some(mapped_id) = chapters.get(old) {
+                    if !mapped_id.is_empty() && !out.iter().any(|existing| existing == mapped_id) {
+                        out.push(mapped_id.clone());
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(citations_json) {
+            for item in items {
+                if let Some(cid) = item["chapterId"].as_str() {
+                    if !cid.is_empty() && !out.iter().any(|existing| existing == cid) {
+                        out.push(cid.to_string());
+                    }
+                }
+            }
         }
     }
     json!(serde_json::to_string(&out).unwrap())
@@ -154,6 +185,9 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
     let result = (|| -> Result<Value> {
         let tx = db.transaction().map_err(|e| e.to_string())?;
         execute(&tx,"INSERT INTO NovelProject(id,name,language,genre,createdAt,updatedAt) VALUES(?,?,?,?,?,?)",&[json!(project_id),json!(name),string(&input["project"],"language","zh",20),optional(&input["project"],"genre"),json!(now()),json!(now())])?;
+        if let Some(origin) = input["project"].get("fork").filter(|v| !v.is_null()) {
+            crate::project_fork::restore_origin(&tx, &project_id, origin)?;
+        }
         let content = array(input, "chapters")
             .iter()
             .map(|c| c["content"].as_str().unwrap_or(""))
@@ -227,8 +261,96 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                 }
             }
         }
+        if let Some(creation) = input.get("creationSettings").filter(|v| v.is_object()) {
+            let start_id = mapped(creation, "startChapterId", &chapters);
+            let req = creation["requirement"].as_str().unwrap_or("");
+            let branch_mode = crate::continuation::normalize_branch_mode(
+                creation["branchMode"].as_str(),
+            );
+            execute(
+                &tx,
+                "INSERT INTO NativeCreationSettings(projectId,startChapterId,requirement,branchMode,updatedAt) VALUES(?,?,?,?,?)",
+                &[json!(project_id), start_id, json!(req), json!(branch_mode), json!(now())],
+            )?;
+        }
+        for row in array(input, "continuationPlans") {
+            let start_chapter_id = mapped(row, "startChapterId", &chapters);
+            let start_chapter_number = row
+                .get("startChapterNumber")
+                .and_then(Value::as_i64)
+                .filter(|n| *n > 0)
+                .map(|n| json!(n))
+                .unwrap_or(Value::Null);
+            let creation_req = row["creationRequirement"].as_str().unwrap_or("");
+            let branch_mode = crate::continuation::normalize_branch_mode(
+                row["branchMode"].as_str(),
+            );
+            let ref_end_chapter = row
+                .get("refEndChapterNumber")
+                .and_then(Value::as_i64)
+                .filter(|n| *n > 0)
+                .map(|n| json!(n))
+                .unwrap_or(Value::Null);
+            let new_id = insert(
+                &tx,
+                "ContinuationPlan",
+                &project_id,
+                &[
+                    ("direction", string(row, "direction", "（未命名方向）", 300)),
+                    ("summary", optional(row, "summary")),
+                    (
+                        "outlineJson",
+                        json!(json!(array(row, "outline")).to_string()),
+                    ),
+                    (
+                        "relatedThreadsJson",
+                        json!(json!(array(row, "relatedThreads")).to_string()),
+                    ),
+                    ("status", string(row, "status", "draft", 20)),
+                    ("version", number(row, "version", 1)),
+                    ("continuationScope", if row["continuationScope"] == "project_end" { json!("project_end") } else { Value::Null }),
+                    ("startChapterId", start_chapter_id),
+                    ("startChapterNumber", start_chapter_number),
+                    ("creationRequirement", json!(creation_req)),
+                    ("branchMode", json!(branch_mode)),
+                    ("refEndChapterNumber", ref_end_chapter),
+                ],
+            )?;
+            if let Some(first) = row["firstChapterNumber"].as_i64().filter(|n| *n > 0) {
+                crate::chapter_titles::save_plan(&tx, &new_id, first)?;
+            }
+            if let Some(old) = row["id"].as_str() {
+                if plans.insert(old.to_string(), new_id).is_some() {
+                    return Err("备份中的方向编号重复。".into());
+                }
+            }
+        }
         let mut supersedes = Vec::new();
         for row in array(input, "memoryEntries") {
+            let citations_json = references(
+                &row["citations"],
+                &chapters,
+                &empty,
+                &empty,
+                false,
+                &mut dropped,
+            );
+            let mapped_plan = mapped(row, "planId", &plans);
+            let layer = if row["layer"].as_str() == Some("creation") && !mapped_plan.is_null() {
+                "creation"
+            } else {
+                "original"
+            };
+            let plan_id_val = if layer == "creation" {
+                mapped_plan
+            } else {
+                Value::Null
+            };
+            let source_chapters = remap_source_chapters(
+                &row["sourceChapters"],
+                citations_json.as_str().unwrap_or("[]"),
+                &chapters,
+            );
             let new_id = insert(
                 &tx,
                 "MemoryEntry",
@@ -239,17 +361,10 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                     ("title", optional(row, "title")),
                     ("content", string(row, "content", "", usize::MAX)),
                     ("status", string(row, "status", "unknown", 20)),
-                    (
-                        "sourceCitationsJson",
-                        references(
-                            &row["citations"],
-                            &chapters,
-                            &empty,
-                            &empty,
-                            false,
-                            &mut dropped,
-                        ),
-                    ),
+                    ("sourceCitationsJson", citations_json),
+                    ("layer", json!(layer)),
+                    ("planId", plan_id_val),
+                    ("sourceChaptersJson", source_chapters),
                     ("isUserEdited", json!(row["isUserEdited"] == true)),
                     ("revision", number(row, "revision", 1)),
                     ("isCurrent", json!(row["isCurrent"] != false)),
@@ -274,6 +389,8 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
             }
         }
         for row in array(input, "characterKnowledge") {
+            let sources = serde_json::from_str(row["sourceJson"].as_str().unwrap_or("[]")).unwrap_or(json!([]));
+            let mapped_sources = references(&sources, &chapters, &empty, &empty, false, &mut dropped);
             insert(
                 &tx,
                 "CharacterKnowledge",
@@ -284,36 +401,10 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                         string(row, "characterName", "（未知）", 120),
                     ),
                     ("infoItem", string(row, "infoItem", "", usize::MAX)),
+                    ("sourceJson", mapped_sources),
                     ("relation", string(row, "relation", "known", 20)),
                 ],
             )?;
-        }
-        for row in array(input, "continuationPlans") {
-            let new_id = insert(
-                &tx,
-                "ContinuationPlan",
-                &project_id,
-                &[
-                    ("direction", string(row, "direction", "（未命名方向）", 300)),
-                    ("summary", optional(row, "summary")),
-                    (
-                        "outlineJson",
-                        json!(json!(array(row, "outline")).to_string()),
-                    ),
-                    (
-                        "relatedThreadsJson",
-                        json!(json!(array(row, "relatedThreads")).to_string()),
-                    ),
-                    ("status", string(row, "status", "draft", 20)),
-                    ("version", number(row, "version", 1)),
-                ],
-            )?;
-            if let Some(first) = row["firstChapterNumber"].as_i64().filter(|n| *n > 0) { crate::chapter_titles::save_plan(&tx, &new_id, first)?; }
-            if let Some(old) = row["id"].as_str() {
-                if plans.insert(old.to_string(), new_id).is_some() {
-                    return Err("备份中的方向编号重复。".into());
-                }
-            }
         }
         for row in array(input, "draftChapters") {
             let new_id = insert(
@@ -380,6 +471,30 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
             )?;
         }
         for row in array(input, "memoryProposals") {
+            let citations_json = references(
+                &row["citations"],
+                &chapters,
+                &empty,
+                &empty,
+                false,
+                &mut dropped,
+            );
+            let mapped_plan = mapped(row, "planId", &plans);
+            let layer = if row["layer"].as_str() == Some("creation") && !mapped_plan.is_null() {
+                "creation"
+            } else {
+                "original"
+            };
+            let plan_id_val = if layer == "creation" {
+                mapped_plan
+            } else {
+                Value::Null
+            };
+            let source_chapters = remap_source_chapters(
+                &row["sourceChapters"],
+                citations_json.as_str().unwrap_or("[]"),
+                &chapters,
+            );
             insert(
                 &tx,
                 "MemoryProposal",
@@ -393,17 +508,10 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                     ("title", optional(row, "title")),
                     ("content", string(row, "content", "", usize::MAX)),
                     ("status", string(row, "status", "inferred", 20)),
-                    (
-                        "citationsJson",
-                        references(
-                            &row["citations"],
-                            &chapters,
-                            &empty,
-                            &empty,
-                            false,
-                            &mut dropped,
-                        ),
-                    ),
+                    ("citationsJson", citations_json),
+                    ("layer", json!(layer)),
+                    ("planId", plan_id_val),
+                    ("sourceChaptersJson", source_chapters),
                     ("targetEntryId", mapped(row, "targetEntryId", &entries)),
                     ("reason", optional(row, "reason")),
                     ("state", string(row, "state", "pending", 20)),
