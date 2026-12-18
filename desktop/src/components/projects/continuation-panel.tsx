@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { notify } from "@/components/operation-prompt";
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   ChevronDown,
   Compass,
@@ -214,6 +216,8 @@ export function ContinuationPanel({
   const [editing, setEditing] = useState<Editing | null>(null);
   const [actingPlan, setActingPlan] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [savingWork, setSavingWork] = useState(false);
+  const [savedWork, setSavedWork] = useState<{ planId: string; id: string } | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ContinuationPlanView | null>(null);
   const [directionEditor, setDirectionEditor] = useState<{ plan: ContinuationPlanView | null } | null>(null);
 
@@ -501,6 +505,29 @@ export function ContinuationPanel({
         ...(issueId ? { issueIds: [issueId] } : {}),
       },
     });
+  }
+
+  async function saveToWorks() {
+    if (!targetPlanId || savingWork) return;
+    setSavingWork(true);
+    try {
+      const res = await fetch("/api/works/from-plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId, planId: targetPlanId }),
+      });
+      const data = (await res.json()) as { work?: { id: string; title: string; chapterCount?: number }; error?: string };
+      if (!res.ok || !data.work) throw new Error(data.error ?? "保存到作品库失败");
+      setSavedWork({ planId: targetPlanId, id: data.work.id });
+      notify.success("已保存到作品库", {
+        description: `「${data.work.title}」（共 ${data.work.chapterCount ?? drafts.length} 章）已归档，可随时在作品库阅读。`,
+      });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "保存到作品库失败";
+      notify.error(message);
+    } finally {
+      setSavingWork(false);
+    }
   }
 
   async function activate(id: string) {
@@ -843,7 +870,28 @@ export function ContinuationPanel({
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {targetPlanId && drafts.length > 0 && (
+              <>
+                <Button
+                  variant="outline"
+                  onClick={() => void saveToWorks()}
+                  disabled={busy || runActive || savingWork}
+                >
+                  {savingWork ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <BookOpen className="size-4" />
+                  )}
+                  {savingWork ? "保存中…" : "保存到作品库"}
+                </Button>
+                {savedWork?.planId === targetPlanId && (
+                  <Button asChild variant="outline">
+                    <Link to={`/works/${savedWork.id}`}>前往阅读</Link>
+                  </Button>
+                )}
+              </>
+            )}
             <Button
               onClick={() => void start()}
               disabled={

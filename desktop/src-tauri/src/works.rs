@@ -65,6 +65,100 @@ pub fn archive(db: &Connection, workflow: &Value, generated_at: i64) -> Result<S
     capture_memory(db, &work_id)?;
     Ok(work_id)
 }
+
+pub fn archive_plan(db: &mut Connection, project_id: &str, plan_id: &str) -> Result<Value> {
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let project = one(
+        &tx,
+        "SELECT name FROM NovelProject WHERE id=?",
+        &[json!(project_id)],
+    )?;
+    let plan = one(
+        &tx,
+        "SELECT direction,startChapterId,startChapterNumber,continuationScope FROM ContinuationPlan WHERE id=? AND projectId=?",
+        &[json!(plan_id), json!(project_id)],
+    )?;
+    let chapters = query(
+        &tx,
+        "SELECT id,\"index\",title,content FROM DraftChapter WHERE projectId=? AND planId=? ORDER BY \"index\"",
+        &[json!(project_id), json!(plan_id)],
+    )?;
+    if chapters.is_empty() {
+        return Err("当前方向尚无草稿正文，无法保存到作品库。".into());
+    }
+    let work_id = id();
+    let workflow_id = format!("manual:{plan_id}:{}", id());
+    let generated_at = crate::database::now();
+    let title = format!(
+        "{} · {}",
+        project["name"].as_str().unwrap_or("续写作品"),
+        plan["direction"].as_str().unwrap_or("续写")
+    );
+    let scope = if plan["continuationScope"] == "project_end" {
+        if crate::project_fork::origin(&tx, project_id)?.is_some() {
+            json!("fork_end")
+        } else {
+            json!("project_end")
+        }
+    } else {
+        Value::Null
+    };
+    execute(
+        &tx,
+        "INSERT INTO NativeWork(continuationScope,id,workflowId,title,sourceProjectId,sourceProjectName,direction,generatedAt,startChapterId,startChapterNumber) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        &[
+            scope,
+            json!(work_id),
+            json!(workflow_id),
+            json!(title),
+            json!(project_id),
+            project["name"].clone(),
+            plan["direction"].clone(),
+            json!(generated_at),
+            plan["startChapterId"].clone(),
+            plan["startChapterNumber"].clone(),
+        ],
+    )?;
+    crate::chapter_titles::save_work(
+        &tx,
+        &work_id,
+        crate::chapter_titles::plan_first(&tx, plan_id)?,
+    )?;
+    for chapter in &chapters {
+        execute(
+            &tx,
+            "INSERT INTO NativeWorkChapter(id,workId,\"index\",title,content) VALUES(?,?,?,?,?)",
+            &[
+                json!(id()),
+                json!(work_id),
+                chapter["index"].clone(),
+                json!(crate::chapter_titles::display_title(&chapter["title"])),
+                chapter["content"].clone(),
+            ],
+        )?;
+    }
+    let proposals = query(
+        &tx,
+        "SELECT p.*,d.\"index\" AS workChapterIndex FROM DraftChapter d JOIN MemoryProposal p ON p.draftId=d.id JOIN AnalysisRun r ON r.id=p.runId WHERE d.projectId=? AND d.planId=? AND p.state!='rejected' AND r.taskType='draft-memory' ORDER BY d.\"index\",p.createdAt",
+        &[json!(project_id), json!(plan_id)],
+    )?;
+    for row in proposals {
+        execute(
+            &tx,
+            "INSERT OR IGNORE INTO NativeWorkMemory(id,workId,chapterIndex,sourceProposalId,payloadJson) VALUES(?,?,?,?,?)",
+            &[
+                json!(id()),
+                json!(work_id),
+                row["workChapterIndex"].clone(),
+                row["id"].clone(),
+                json!(row.to_string()),
+            ],
+        )?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    let work = detail(db, &work_id)?;
+    Ok(json!({"work": work}))
+}
 fn capture_memory(db: &Connection, work_id: &str) -> Result<()> {
     let rows = query(db, "SELECT p.*,c.\"index\" AS workChapterIndex FROM NativeWork w JOIN NativeWorkChapter c ON c.workId=w.id JOIN NativeWorkflow f ON f.id=w.workflowId JOIN DraftChapter d ON d.projectId=w.sourceProjectId AND d.planId=json_extract(f.configJson,'$.planId') AND d.\"index\"=c.\"index\" AND d.content=c.content JOIN MemoryProposal p ON p.draftId=d.id JOIN AnalysisRun r ON r.id=p.runId WHERE w.id=? AND p.state!='rejected' AND r.taskType='draft-memory' AND json_extract(r.inputRangeJson,'$.payload.workflowId')=w.workflowId", &[json!(work_id)])?;
     for row in rows {
@@ -90,6 +184,17 @@ pub fn backfill(db: &Connection) -> Result<()> {
 pub fn route(db: &mut Connection, root: &Path, method: &str, parts: &[&str], body: &Value) -> Option<Result<Value>> {
     Some(match (method, parts) {
         ("GET", ["api", "works"]) => list(db),
+        ("POST", ["api", "works", "from-plan"]) => (|| {
+            let project_id = body["projectId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("缺少项目编号。")?;
+            let plan_id = body["planId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("缺少续写方向编号。")?;
+            archive_plan(db, project_id, plan_id)
+        })(),
         ("GET", ["api", "works", work]) => detail(db, work).map(|work| json!({"work":work})),
         ("POST", ["api", "works", work, "merge"]) => if body["confirmed"] != true { Err("请先确认将正文和记忆并入原作。".into()) } else { crate::work_merge::merge(db, root, work) },
         ("POST", ["api", "works", work, "fork-project"]) => if body["confirmed"] != true { Err("请先确认将分支合并为独立新项目。".into()) } else { crate::work_merge::fork_to_project(db, root, work, body["name"].as_str()) },

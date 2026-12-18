@@ -647,7 +647,15 @@ pub(crate) fn fork_to_project(
         )?
         .into_iter()
         .next()
-        .and_then(|row| row["planId"].as_str().map(str::to_string));
+        .and_then(|row| row["planId"].as_str().map(str::to_string))
+        .or_else(|| {
+            work["workflowId"]
+                .as_str()
+                .and_then(|wf| wf.strip_prefix("manual:"))
+                .and_then(|rest| rest.split(':').next())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
 
         if let Some(plan_id) = workflow_plan_id.as_deref() {
             let branch_memories = query(
