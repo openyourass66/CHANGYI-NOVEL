@@ -208,10 +208,19 @@ fn request_inner(
         json!({"role":"user","content":prompt}),
     ];
     let official_deepseek = is_official_deepseek(&profile.base_url);
+    let deepseek_like = official_deepseek || is_deepseek_model(&profile.model);
     let (initial_tokens, retry_tokens) = match task {
         "outline" => outline_output_limits(profile, official_deepseek, max_tokens),
-        "draft" => (max_tokens, max_tokens.max(8192)),
-        _ => (max_tokens, max_tokens),
+        "draft" => (
+            max_tokens,
+            if deepseek_like {
+                max_tokens.max(16_384)
+            } else {
+                max_tokens.max(8192)
+            },
+        ),
+        _ if deepseek_like => (max_tokens.max(8192), max_tokens.max(16_384)),
+        _ => (max_tokens, max_tokens.max(8192)),
     };
     let mut disable_thinking = false;
     let mut thinking_fallback_used = false;
@@ -283,13 +292,13 @@ fn request_inner(
         let data: Value = serde_json::from_str(&text).map_err(|_| "模型响应不是有效 JSON。")?;
         let (content, finish_reason) = response_content(&profile.provider, &data);
         let truncated = is_truncated_reason(finish_reason);
-        if truncated && attempt == 0 && matches!(task, "draft" | "outline") {
+        if truncated && attempt == 0 {
             effective_max_tokens = retry_tokens;
-            disable_thinking = official_deepseek || is_deepseek_model(&profile.model);
-            let instruction = if task == "outline" {
-                "保留原要求的本篇范围、指定章数和原著对照关系。精简每章概要和关键节拍，去掉解释与重复描述。直接返回完整的章纲 JSON，不写正文。"
-            } else {
-                "请精简思考，将本章正文严格控制在 1800–3000 字（不含空白），直接输出完整且合法的 JSON 对象 {\"title\":string,\"content\":string}，不要输出任何额外说明。"
+            disable_thinking = deepseek_like;
+            let instruction = match task {
+                "outline" => "保留原要求的本篇范围、指定章数和原著对照关系。精简每章概要和关键节拍，去掉解释与重复描述。直接返回完整的章纲 JSON，不写正文。",
+                "draft" => "请精简思考，将本章正文严格控制在 1800–3000 字（不含空白），直接输出完整且合法的 JSON 对象 {\"title\":string,\"content\":string}，不要输出任何额外说明。",
+                _ => "请精简思考与表述，只保留关键结论并控制条目精简，直接输出完整且合法的 JSON 对象，不要输出额外解释。",
             };
             messages[1]["content"] = json!(format!(
                 "{prompt}\n\n【重试要求】上一次输出达到长度上限。{instruction}"
@@ -308,7 +317,7 @@ fn request_inner(
                 "模型响应缺少内容。"
             };
             if attempt == 0
-                && (official_deepseek || is_deepseek_model(&profile.model))
+                && deepseek_like
                 && !["content_filter", "aborted"].contains(&finish_reason)
             {
                 last_error = empty_err.into();
@@ -585,5 +594,50 @@ mod tests {
         let outline_err = truncation_error("outline", false);
         assert!(outline_err.contains("未保存不完整的章纲"));
         assert!(!outline_err.contains("每批章节数"));
+    }
+
+    #[test]
+    fn analysis_task_truncation_raises_budget_and_retries_for_deepseek() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let req1 = read_http_body(&mut s1);
+            assert_eq!(req1["max_tokens"], 8192);
+            assert!(req1.get("thinking").is_none());
+            write_json(
+                &mut s1,
+                &json!({
+                    "choices": [{
+                        "message": {"content": "{\"items\":[{\"category\":\"character\""},
+                        "finish_reason": "length"
+                    }]
+                }),
+            );
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let req2 = read_http_body(&mut s2);
+            assert_eq!(req2["max_tokens"], 16384);
+            assert_eq!(req2["thinking"], json!({"type": "disabled"}));
+            assert!(req2["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("请精简思考与表述"));
+            write_json(
+                &mut s2,
+                &json!({
+                    "choices": [{
+                        "message": {"content": "{\"items\":[]}"},
+                        "finish_reason": "stop"
+                    }]
+                }),
+            );
+        });
+
+        let mut profile = mock_profile("openai-compatible", address);
+        profile.model = "deepseek-v4.1-flash".into();
+        let (output, _) = request_json(&profile, "system", "prompt", 4096, "draft-memory").unwrap();
+        assert_eq!(output, json!({"items": []}));
+        server.join().unwrap();
     }
 }
