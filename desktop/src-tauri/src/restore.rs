@@ -318,6 +318,7 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                     ),
                     ("status", string(row, "status", "draft", 20)),
                     ("version", number(row, "version", 1)),
+                    ("continuationScope", if row["continuationScope"] == "project_end" { json!("project_end") } else { Value::Null }),
                     ("startChapterId", start_chapter_id),
                     ("startChapterNumber", start_chapter_number),
                     ("creationRequirement", json!(creation_req)),

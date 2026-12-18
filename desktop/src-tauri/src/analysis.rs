@@ -2368,7 +2368,7 @@ fn run_direction(
     let tx = db.transaction().map_err(|e| e.to_string())?;
     for (direction, summary, related) in &clean {
         let plan_id = id();
-        execute(&tx,"INSERT INTO ContinuationPlan(id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,branchMode,createdAt,updatedAt) VALUES(?,?,?,?,'[]',?,'draft',1,?,?,?,?,?,?)",
+        execute(&tx,"INSERT INTO ContinuationPlan(continuationScope,id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,branchMode,createdAt,updatedAt) VALUES('project_end',?,?,?,?,'[]',?,'draft',1,?,?,?,?,?,?)",
             &[json!(plan_id),json!(project_id),json!(direction),json!(summary),json!(related),
                 json!(snap.start_chapter_id),json!(snap.start_chapter_number),json!(snap.requirement),json!(snap.branch_mode),json!(now()),json!(now())])?;
         if let Some(start_num) = snap.start_chapter_number.filter(|n| *n > 0) {
@@ -2460,7 +2460,7 @@ fn run_outline(
         .filter(|n| *n > 0)
         .map(|n| n as usize);
     let mut resolved_ref_end: Option<i64> = plan["refEndChapterNumber"].as_i64().filter(|n| *n > 0);
-    if start_ordinal < total_chapters.len() {
+    if plan["continuationScope"] != "project_end" && start_ordinal < total_chapters.len() {
         let min_after = start_ordinal + 1;
         let max_after = total_chapters.len();
         if let (Some(rs), Some(re)) = (req_ref_start, req_ref_end) {

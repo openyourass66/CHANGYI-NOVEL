@@ -82,6 +82,7 @@ fn extract_source_chapters(citations_json: &str, extra_chapter: Option<&str>) ->
 }
 
 fn migrate_creation_scope(db: &Connection) -> Result<()> {
+    ensure_column(db, "ContinuationPlan", "continuationScope", "TEXT")?;
     ensure_column(db, "ContinuationPlan", "startChapterId", "TEXT")?;
     ensure_column(db, "ContinuationPlan", "startChapterNumber", "INTEGER")?;
     ensure_column(

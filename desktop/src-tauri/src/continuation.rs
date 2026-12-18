@@ -166,53 +166,20 @@ fn effective_chapter_number(chapters: &[Value], pos: usize) -> Option<i64> {
 
 pub(crate) fn creation_snapshot(db: &Connection, project_id: &str) -> Result<CreationSnapshot> {
     let chapters = project_chapters(db, project_id)?;
-    let saved = query(
+    let settings = query(
         db,
-        "SELECT startChapterId,requirement,branchMode FROM NativeCreationSettings WHERE projectId=?",
+        "SELECT requirement FROM NativeCreationSettings WHERE projectId=?",
         &[json!(project_id)],
-    )?
-    .into_iter()
-    .next();
-    let requirement = saved
-        .as_ref()
+    )?;
+    let requirement = settings.first()
         .and_then(|row| row["requirement"].as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let branch_mode = normalize_branch_mode(
-        saved
-            .as_ref()
-            .and_then(|row| row["branchMode"].as_str()),
-    )
-    .to_string();
-    let configured_id = saved
-        .as_ref()
-        .and_then(|row| row["startChapterId"].as_str())
-        .filter(|s| !s.is_empty());
-    if let Some(cid) = configured_id {
-        if let Some(pos) = chapters.iter().position(|row| row["id"].as_str() == Some(cid)) {
-            return Ok(CreationSnapshot {
-                start_chapter_id: Some(cid.to_string()),
-                start_chapter_number: effective_chapter_number(&chapters, pos),
-                requirement,
-                branch_mode,
-            });
-        }
-        return Err("当前设置的创作起点章节已失效，请重新选择创作起点。".into());
-    }
-    if let Some(pos) = chapters.len().checked_sub(1) {
-        return Ok(CreationSnapshot {
-            start_chapter_id: chapters[pos]["id"].as_str().map(str::to_string),
-            start_chapter_number: effective_chapter_number(&chapters, pos),
-            requirement,
-            branch_mode,
-        });
-    }
+        .unwrap_or("").trim().to_owned();
+    let last = chapters.len().checked_sub(1);
     Ok(CreationSnapshot {
-        start_chapter_id: None,
-        start_chapter_number: None,
+        start_chapter_id: chapters.last().and_then(|c| c["id"].as_str()).map(str::to_owned),
+        start_chapter_number: last.and_then(|pos| effective_chapter_number(&chapters, pos)),
         requirement,
-        branch_mode,
+        branch_mode: "free".into(),
     })
 }
 
@@ -361,7 +328,7 @@ fn plan_view(mut row: Value, draft_count: i64, first: i64, chapters: &[Value]) -
         .filter(|n| *n > 0)
         .map(|n| json!(n))
         .unwrap_or(Value::Null);
-    row["isBranch"] = json!(is_branch_start(chapters, start_id.as_deref(), start_num));
+    row["isBranch"] = json!(row["continuationScope"] != "project_end" && is_branch_start(chapters, start_id.as_deref(), start_num));
     for field in ["outlineJson", "relatedThreadsJson"] {
         row.as_object_mut().unwrap().remove(field);
     }
@@ -444,46 +411,15 @@ fn create_plan(db: &mut Connection, project_id: &str, body: &Value) -> Result<Va
     } else {
         "[]".into()
     };
-    let branch_override = parse_branch_mode_input(body)?;
-    let snapshot = if let Some(cid) = body["startChapterId"].as_str().filter(|s| !s.trim().is_empty()) {
-        let chapter = one(
-            db,
-            "SELECT id,normalizedIndex FROM Chapter WHERE id=? AND projectId=?",
-            &[json!(cid.trim()), json!(project_id)],
-        )
-        .map_err(|_| "所选创作起点章节不存在或不属于当前项目。".to_string())?;
-        let base_snap = creation_snapshot(db, project_id)?;
-        let requirement = if body.get("creationRequirement").is_some() {
-            text(body, "creationRequirement", 10000)?
-        } else {
-            base_snap.requirement
-        };
-        CreationSnapshot {
-            start_chapter_id: Some(chapter["id"].as_str().unwrap_or("").to_string()),
-            start_chapter_number: chapter["normalizedIndex"].as_i64(),
-            requirement,
-            branch_mode: branch_override
-                .map(str::to_string)
-                .unwrap_or(base_snap.branch_mode),
-        }
-    } else {
-        let mut snap = creation_snapshot(db, project_id)?;
-        if body.get("creationRequirement").is_some() && !body["creationRequirement"].is_null() {
-            snap.requirement = text(body, "creationRequirement", 10000)?;
-        }
-        if let Some(mode) = branch_override {
-            snap.branch_mode = mode.to_string();
-        }
-        snap
-    };
     let selected = body["select"] == true;
     let plan_id = id();
     let tx = db.transaction().map_err(|e| e.to_string())?;
+    let snapshot = creation_snapshot(&tx, project_id)?;
     if selected {
         execute(&tx,"UPDATE ContinuationPlan SET status='draft',updatedAt=? WHERE projectId=? AND status='active'",
         &[json!(now()),json!(project_id)])?;
     }
-    execute(&tx,"INSERT INTO ContinuationPlan(id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,branchMode,createdAt,updatedAt) VALUES(?,?,?,?,'[]',?,?,1,?,?,?,?,?,?)",
+    execute(&tx,"INSERT INTO ContinuationPlan(continuationScope,id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,branchMode,createdAt,updatedAt) VALUES('project_end',?,?,?,?,'[]',?,?,1,?,?,?,?,?,?)",
         &[json!(plan_id),json!(project_id),json!(direction),json!(summary),json!(related),
             json!(if selected{"active"}else{"draft"}),json!(snapshot.start_chapter_id),json!(snapshot.start_chapter_number),json!(snapshot.requirement),json!(snapshot.branch_mode),json!(now()),json!(now())])?;
     if let Some(start_number) = snapshot.start_chapter_number.filter(|n| *n > 0) {
@@ -604,11 +540,19 @@ pub fn update_plan(
     {
         return Err("该方向已有章纲或草稿，请另存为新方向。".into());
     }
-    let outline = if let Some(raw) = body.get("outline") {
+    let mut outline = if let Some(raw) = body.get("outline") {
         normalize_outline(raw)?
     } else {
         normalize_outline(&current["outline"])?
     };
+    if current["continuationScope"] == "project_end" {
+        for item in outline.as_array_mut().into_iter().flatten() {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("sourceRelation");
+                fields.remove("originalChapterRef");
+            }
+        }
+    }
     let related = if let Some(raw) = body.get("relatedThreads") {
         let value = if let Some(text) = raw.as_str() {
             serde_json::from_str::<Value>(text).unwrap_or(json!([]))
@@ -637,7 +581,9 @@ pub fn update_plan(
     } else {
         current["status"].as_str().unwrap_or("draft")
     };
-    let ref_end = if let Some(raw) = body.get("refEndChapterNumber") {
+    let ref_end = if current["continuationScope"] == "project_end" {
+        None
+    } else if let Some(raw) = body.get("refEndChapterNumber") {
         if raw.is_null() {
             None
         } else {

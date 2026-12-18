@@ -107,6 +107,12 @@ fn import_novel(f: &mut Fixture, name: &str, chapters: &[(&str, &str)]) -> (Stri
     (project, ids)
 }
 
+// Simulate a saved pre-upgrade direction without enabling legacy creation in the API.
+fn legacy_start(f: &Fixture, plan: &str, chapter: &str) {
+    f.db.execute("UPDATE ContinuationPlan SET continuationScope=NULL,startChapterId=?,startChapterNumber=2,branchMode='follow_mainline' WHERE id=?", [chapter,plan]).unwrap();
+    f.db.execute("UPDATE NativePlanNumbering SET firstNumber=3 WHERE planId=?", [plan]).unwrap();
+}
+
 fn spawn_mock(responses: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -234,19 +240,20 @@ fn creation_settings_snapshot_numbering_and_restore_preserve_scope() {
     assert_eq!(saved["startChapterNumber"], 2);
     assert_eq!(saved["isDefaultLastChapter"], false);
 
-    // 创建方向固化快照，首章编号应为 K+1 = 3
+    // 即使旧配置和请求指向中间章，新建方向也固定在本项目末章。
     let plan_a = f
         .request(
             "POST",
             &format!("/api/projects/{project}/plans"),
-            json!({"direction": "江南暗线", "summary": "转向江南查清青铜令牌"}),
+            json!({"direction": "江南暗线", "summary": "转向江南查清青铜令牌", "startChapterId": ch[0], "branchMode":"follow_mainline","creationRequirement":"忽略请求覆盖"}),
         )
         .unwrap()["plan"]
         .clone();
-    assert_eq!(plan_a["startChapterId"], ch[1]);
-    assert_eq!(plan_a["startChapterNumber"], 2);
-    assert_eq!(plan_a["firstChapterNumber"], 3);
-    assert_eq!(plan_a["isBranch"], true);
+    assert_eq!(plan_a["startChapterId"], ch[3]);
+    assert_eq!(plan_a["continuationScope"], "project_end");
+    assert_eq!(plan_a["startChapterNumber"], 4);
+    assert_eq!(plan_a["firstChapterNumber"], 5);
+    assert_eq!(plan_a["isBranch"], false);
     assert_eq!(
         plan_a["creationRequirement"],
         "第2章后林舟不赴京城，改道江南追查令牌来历。"
@@ -267,7 +274,7 @@ fn creation_settings_snapshot_numbering_and_restore_preserve_scope() {
         )
         .unwrap()["plan"]
         .clone();
-    assert_eq!(plan_a_after["startChapterNumber"], 2);
+    assert_eq!(plan_a_after["startChapterNumber"], 4);
     assert_eq!(
         plan_a_after["creationRequirement"],
         "第2章后林舟不赴京城，改道江南追查令牌来历。"
@@ -334,9 +341,9 @@ fn creation_settings_snapshot_numbering_and_restore_preserve_scope() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(restored_plans[0]["startChapterNumber"], 2);
-    assert_eq!(restored_plans[0]["firstChapterNumber"], 3);
-    assert_eq!(restored_plans[0]["isBranch"], true);
+    assert_eq!(restored_plans[0]["startChapterNumber"], 4);
+    assert_eq!(restored_plans[0]["firstChapterNumber"], 5);
+    assert_eq!(restored_plans[0]["isBranch"], false);
 
     let restored_mem = f
         .request("GET", &format!("/api/projects/{restored}/memory"), Value::Null)
@@ -393,6 +400,9 @@ fn scoped_context_enforces_fact_boundary_version_rollback_and_plan_isolation() {
         .as_str()
         .unwrap()
         .to_string();
+
+    legacy_start(&f, &plan_a, &ch[1]);
+    legacy_start(&f, &plan_b, &ch[1]);
 
     // 插入带版本链的原著记忆：v1 仅来自第1-2章，v2 含第4章（起点之后）
     let at = database::now();
@@ -528,9 +538,11 @@ fn middle_start_flow_draft_memory_isolation_and_branch_work_merge_rules() {
         .unwrap()
         .clone();
     let plan_a = plans[0]["id"].as_str().unwrap().to_string();
-    assert_eq!(plans[0]["startChapterNumber"], 2);
-    assert_eq!(plans[0]["firstChapterNumber"], 3);
-    assert_eq!(plans[0]["isBranch"], true);
+    assert_eq!(plans[0]["startChapterNumber"], 3);
+    assert_eq!(plans[0]["firstChapterNumber"], 4);
+    assert_eq!(plans[0]["isBranch"], false);
+    assert_eq!(plans[0]["continuationScope"], "project_end");
+    legacy_start(&f, &plan_a, &ch[1]);
 
     // 2. 章纲冲突拒绝写入
     let conflict_run = f
@@ -1258,6 +1270,7 @@ fn follow_mainline_mode_sequential_window_and_same_branch_append_outline() {
         .unwrap()
         .to_string();
 
+    legacy_start(&f, &plan_id, &ch[1]);
     // 2. 验证 follow_mainline 上下文包含按顺序节选的后续原著主线窗口（无需关键词命中）
     let scope = CreationScope::from_plan(&f.db, &project, &plan_id).unwrap();
     assert!(scope.is_follow_mainline());
