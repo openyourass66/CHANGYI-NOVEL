@@ -185,6 +185,9 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
     let result = (|| -> Result<Value> {
         let tx = db.transaction().map_err(|e| e.to_string())?;
         execute(&tx,"INSERT INTO NovelProject(id,name,language,genre,createdAt,updatedAt) VALUES(?,?,?,?,?,?)",&[json!(project_id),json!(name),string(&input["project"],"language","zh",20),optional(&input["project"],"genre"),json!(now()),json!(now())])?;
+        if let Some(origin) = input["project"].get("fork").filter(|v| !v.is_null()) {
+            crate::project_fork::restore_origin(&tx, &project_id, origin)?;
+        }
         let content = array(input, "chapters")
             .iter()
             .map(|c| c["content"].as_str().unwrap_or(""))
@@ -395,6 +398,8 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
             }
         }
         for row in array(input, "characterKnowledge") {
+            let sources = serde_json::from_str(row["sourceJson"].as_str().unwrap_or("[]")).unwrap_or(json!([]));
+            let mapped_sources = references(&sources, &chapters, &empty, &empty, false, &mut dropped);
             insert(
                 &tx,
                 "CharacterKnowledge",
@@ -405,6 +410,7 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                         string(row, "characterName", "（未知）", 120),
                     ),
                     ("infoItem", string(row, "infoItem", "", usize::MAX)),
+                    ("sourceJson", mapped_sources),
                     ("relation", string(row, "relation", "known", 20)),
                 ],
             )?;

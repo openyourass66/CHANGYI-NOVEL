@@ -97,6 +97,15 @@ CREATE TABLE IF NOT EXISTS NativeWorkNumbering (
  workId TEXT PRIMARY KEY REFERENCES NativeWork(id) ON DELETE CASCADE,
  firstNumber INTEGER NOT NULL CHECK(firstNumber>0)
 );
+CREATE TABLE IF NOT EXISTS NativeProjectFork (
+ projectId TEXT PRIMARY KEY REFERENCES NovelProject(id) ON DELETE CASCADE,
+ sourceProjectId TEXT NOT NULL,
+ snapshotJson TEXT NOT NULL,
+ requestId TEXT,
+ requestHash TEXT,
+ statsJson TEXT,
+ UNIQUE(sourceProjectId, requestId)
+);
 CREATE TABLE IF NOT EXISTS NativeCreationSettings (
  projectId TEXT PRIMARY KEY REFERENCES NovelProject(id) ON DELETE CASCADE,
  startChapterId TEXT REFERENCES Chapter(id) ON DELETE SET NULL,

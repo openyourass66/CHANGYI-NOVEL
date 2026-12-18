@@ -14,6 +14,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "cases/project_fork.rs"]
+mod project_fork;
+
 struct Fixture {
     dir: TempDir,
     db: rusqlite::Connection,

@@ -108,6 +108,9 @@ pub fn dispatch(db: &mut Connection, root: &Path, req: &ApiRequest) -> Result<Va
             execute(db, "INSERT INTO NovelProject(id,name,language,genre,createdAt,updatedAt) VALUES(?,?,?,?,?,?)", &[json!(project_id), json!(name), json!(language), if genre.is_empty() { Value::Null } else { json!(genre) }, json!(now()), json!(now())])?;
             Ok(json!({"project": project(db, &project_id)?}))
         }
+        ("POST", ["api", "projects", project_id, "fork"]) => {
+            crate::project_fork::create(db, root, project_id, body)
+        }
         ("GET", ["api", "projects", project_id]) => {
             Ok(json!({"project": project(db, project_id)?}))
         }
@@ -211,7 +214,7 @@ pub fn dispatch(db: &mut Connection, root: &Path, req: &ApiRequest) -> Result<Va
     }
 }
 
-fn text<'a>(body: &'a Value, key: &str, min: usize, max: usize) -> Result<&'a str> {
+pub(crate) fn text<'a>(body: &'a Value, key: &str, min: usize, max: usize) -> Result<&'a str> {
     let text = body[key]
         .as_str()
         .ok_or_else(|| format!("缺少字段：{key}"))?
@@ -227,7 +230,11 @@ pub fn list_projects(db: &Connection) -> Result<Vec<Value>> {
 }
 
 fn project(db: &Connection, id: &str) -> Result<Value> {
-    one(db, "SELECT * FROM NovelProject WHERE id=?", &[json!(id)])
+    let mut p = one(db, "SELECT * FROM NovelProject WHERE id=?", &[json!(id)])?;
+    if let Some(origin) = crate::project_fork::origin(db, id)? {
+        p["fork"] = origin;
+    }
+    Ok(p)
 }
 fn chapter(db: &Connection, id: &str) -> Result<Value> {
     one(db, "SELECT * FROM Chapter WHERE id=?", &[json!(id)])

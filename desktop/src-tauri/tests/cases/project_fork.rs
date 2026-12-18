@@ -1,0 +1,182 @@
+use super::{import_novel, Fixture};
+use changyi_desktop::database;
+use serde_json::{json, Value};
+use std::fs;
+
+fn export(f: &mut Fixture, project: &str) -> Value {
+    let res = f
+        .request(
+            "GET",
+            &format!("/api/projects/{project}/export?format=json"),
+            Value::Null,
+        )
+        .unwrap();
+    serde_json::from_str(res["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn isolated_prefix_retries_evidence_and_restore() {
+    let mut f = Fixture::new();
+    let mut chapters = vec![("第一章", "🌙前情"); 30];
+    chapters.push(("末章", "FUTURE_ONLY"));
+    let (source, ids) = import_novel(&mut f, "原著", &chapters);
+    let endpoint = format!("/api/projects/{source}/fork");
+    let mut body = json!({"name":"支线","requestId":"first","startChapterId":ids[29],"expectedOrdinal":29,"requirement":"向北走"});
+    assert!(f.request("POST", &endpoint, body.clone()).is_err());
+    body["expectedOrdinal"] = json!(30);
+    let citations =
+        json!([{"chapterId":ids[29],"excerpt":"前情","startOffset":2,"endOffset":4}]).to_string();
+    for (id, current, prev, refs, content) in [
+        ("old", false, None, citations.clone(), "前情"),
+        (
+            "mixed",
+            true,
+            Some("old"),
+            json!([{"chapterId":ids[30]}]).to_string(),
+            "FUTURE_ONLY",
+        ),
+        ("bad", true, None, "invalid".to_string(), "FUTURE_ONLY"),
+        (
+            "offset",
+            true,
+            None,
+            json!([{"chapterId":ids[29],"excerpt":"前情","startOffset":1,"endOffset":3}])
+                .to_string(),
+            "FUTURE_ONLY",
+        ),
+        (
+            "invalid",
+            true,
+            None,
+            json!([{"chapterId":ids[0],"excerpt":"FUTURE_ONLY"}]).to_string(),
+            "FUTURE_ONLY",
+        ),
+    ] {
+        f.db.execute("INSERT INTO MemoryEntry(id,projectId,category,content,sourceChaptersJson,sourceCitationsJson,isUserEdited,isCurrent,supersedesId,updatedAt) VALUES(?,?,'event',?,?,?,1,?,?,1)",rusqlite::params![id,source,content,json!([ids[29]]).to_string(),refs,current,prev]).unwrap();
+    }
+    f.db.execute("INSERT INTO CharacterKnowledge(id,projectId,characterName,infoItem,relation,sourceJson) VALUES('kn',?,'甲','前情','known',?)", [&source,&citations]).unwrap();
+    let result = f.request("POST", &endpoint, body.clone()).unwrap();
+    assert_eq!(result, f.request("POST", &endpoint, body.clone()).unwrap());
+    assert_eq!(result["stats"]["memorySkipped"], 3);
+    let project = result["project"]["id"].as_str().unwrap();
+    assert_ne!(project, source);
+    body["name"] = json!("另一支");
+    assert!(f.request("POST", &endpoint, body.clone()).is_err());
+    body["requestId"] = json!("second");
+    assert_ne!(
+        f.request("POST", &endpoint, body.clone()).unwrap()["project"]["id"],
+        project
+    );
+    assert!(f
+        .request("POST", &format!("/api/projects/{project}/fork"), body)
+        .is_err());
+    let doc = database::one(
+        &f.db,
+        "SELECT * FROM SourceDocument WHERE projectId=?",
+        &[json!(project)],
+    )
+    .unwrap();
+    let raw = fs::read_to_string(f.dir.path().join(doc["storedPath"].as_str().unwrap())).unwrap();
+    assert!(!raw.contains("FUTURE_ONLY"));
+    let utf16 = raw.encode_utf16().collect::<Vec<_>>();
+    f.request("DELETE", &format!("/api/projects/{source}"), Value::Null)
+        .unwrap();
+    let backup = export(&mut f, project);
+    assert!(!backup.to_string().contains("FUTURE_ONLY"));
+    assert_eq!(backup["chapters"].as_array().unwrap().len(), 30);
+    for (index, c) in backup["chapters"].as_array().unwrap().iter().enumerate() {
+        assert_ne!(c["id"], ids[index]);
+        assert_eq!(c["normalizedIndex"], index + 1);
+        let range =
+            c["startOffset"].as_u64().unwrap() as usize..c["endOffset"].as_u64().unwrap() as usize;
+        assert_eq!(String::from_utf16(&utf16[range]).unwrap(), "🌙前情");
+    }
+    let mut other = Fixture::new();
+    let restored = other
+        .request("POST", "/api/projects/restore", backup.clone())
+        .unwrap();
+    let after = export(&mut other, restored["project"]["id"].as_str().unwrap());
+    assert_ne!(backup["chapters"][29]["id"], after["chapters"][29]["id"]);
+    for data in [&backup, &after] {
+        assert_eq!(data["project"]["fork"]["ordinal"], 30);
+        assert_eq!(data["creationSettings"]["requirement"], "向北走");
+        assert_eq!(data["memoryEntries"].as_array().unwrap().len(), 1);
+        let m = &data["memoryEntries"][0];
+        assert!(m["supersedesId"].is_null());
+        assert_eq!(m["isUserEdited"], true);
+        assert_eq!(m["citations"][0]["startOffset"], 2);
+        assert_eq!(m["citations"][0]["chapterId"], data["chapters"][29]["id"]);
+        let refs: Value = serde_json::from_str(
+            data["characterKnowledge"][0]["sourceJson"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(refs[0]["chapterId"], data["chapters"][29]["id"]);
+    }
+    let restored_id = restored["project"]["id"].as_str().unwrap();
+    let planned = other
+        .request(
+            "POST",
+            &format!("/api/projects/{restored_id}/plans"),
+            json!({"direction":"北上探路","summary":"沿河前往北方"}),
+        )
+        .unwrap();
+    assert_eq!(planned["plan"]["firstChapterNumber"], 31);
+    assert_eq!(planned["plan"]["creationRequirement"], "向北走");
+}
+
+#[test]
+fn failed_and_interrupted_creations_leave_no_project() {
+    let mut f = Fixture::new();
+    let (source, ids) = import_novel(&mut f, "原著", &[("一", "甲"), ("二", "乙")]);
+    let endpoint = format!("/api/projects/{source}/fork");
+    let mut body =
+        json!({"name":"支线","requestId":"retry","startChapterId":ids[1],"expectedOrdinal":2});
+    assert!(f.request("POST", &endpoint, body.clone()).is_err());
+    body["startChapterId"] = json!(ids[0]);
+    body["expectedOrdinal"] = json!(1);
+    f.db.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON NativeProjectFork BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    assert!(f
+        .request("POST", &endpoint, body.clone())
+        .unwrap_err()
+        .contains("stop"));
+    assert_eq!(
+        fs::read_dir(f.dir.path().join("projects")).unwrap().count(),
+        1
+    );
+    f.db.execute_batch("DROP TRIGGER fail").unwrap();
+    // A regular file in place of the project directory forces publication to fail.
+    let blocked = tempfile::tempdir().unwrap();
+    fs::write(blocked.path().join("projects"), "occupied").unwrap();
+    let failed = super::api::request(
+        &mut f.db,
+        blocked.path(),
+        super::ApiRequest {
+            method: "POST".into(),
+            path: endpoint.clone(),
+            body: body.clone(),
+        },
+    );
+    assert_ne!(failed.status, 200);
+    assert_eq!(fs::read_dir(blocked.path()).unwrap().count(), 1);
+    assert_eq!(super::api::list_projects(&f.db).unwrap().len(), 1);
+    let success = f.request("POST", &endpoint, body).unwrap();
+    let project = success["project"]["id"].as_str().unwrap();
+    let orphan = database::id();
+    for id in [project, &orphan] {
+        fs::create_dir(f.dir.path().join(format!(".fork-{id}"))).unwrap();
+    }
+    let path = |id: &str| {
+        f.dir
+            .path()
+            .join(format!("projects/{id}/sources/branch-{id}.txt"))
+    };
+    fs::create_dir_all(path(&orphan).parent().unwrap()).unwrap();
+    fs::write(path(&orphan), "unfinished").unwrap();
+    for _ in 0..2 {
+        database::open(f.dir.path()).unwrap();
+    }
+    assert!(!path(&orphan).exists());
+    assert!(path(project).exists());
+}
