@@ -316,7 +316,7 @@ fn task_note(task: &str) -> &str {
         }
         "direction" => "依据已确认记忆与最近原文，提出 3 个候选续写方向，供作者择一。",
         "outline" => "依据选定方向与已确认记忆，生成接下来若干章的章纲。",
-        "draft" => "依据已选定的方向和章纲逐章生成草稿，结合本方向此前正文的相关片段作为前情；正文须为 1800–3500 字，不含空白。",
+        "draft" => "依据已选定的方向和章纲逐章生成草稿，结合本方向此前正文的相关片段作为前情；正文须不少于 1800 字，不含空白。",
         "continuity-check" => "逐章核对草稿与记忆、原文及同方向其他续写章节是否自洽；相关片段将发送给模型，节选之外的内容不在检查范围内；重新检查会替换上一轮问题。",
         "continuity-fix" => "根据连续性检查指出的严重与警告级矛盾定向修订对应章节草稿，并在修订保存后自动复检该章。",
         "draft-memory" => {
@@ -2752,7 +2752,7 @@ fn run_draft(
     } else {
         "你是一名小说续写者，负责按既定章纲写出这一章的正文。严格承接已确认的故事事实，与前情保持连贯；只写本章，不提前写后章，不写总结或作者按；title 只填写纯章名，不含章号；content 不要重复章节标题或章号；遵循方向说明中的目标、节奏和禁用情节。"
     };
-    let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n【本章章纲（第 {} 章）】\n标题：{}\n{}走向：{}\n关键节拍：\n{}\n承接线索：{}\n{}\n请写出本章正文，只返回 JSON：{{\"title\":string,\"content\":string}}。content 为 1800–3500 字（不含空白）的自然段正文，不含元信息或 Markdown 标记。",
+    let prompt=format!("{}\n\n【已选定的续写方向】\n{}\n【方向说明与作者要求】\n{}\n【本章章纲（第 {} 章）】\n标题：{}\n{}走向：{}\n关键节拍：\n{}\n承接线索：{}\n{}\n请写出本章正文，只返回 JSON：{{\"title\":string,\"content\":string}}。content 为不少于 1800 字（不含空白）的自然段正文，不含元信息或 Markdown 标记。",
         ctx_text,plan["direction"].as_str().unwrap_or(""),plan["summary"].as_str().unwrap_or(""),
         crate::chapter_titles::plan_first(db, &plan_id)? + index - 1,crate::chapter_titles::display_title(&item["title"]),source_relation_line,item["summary"].as_str().unwrap_or(""),beats,related,previous_text);
     let (output, usage) =

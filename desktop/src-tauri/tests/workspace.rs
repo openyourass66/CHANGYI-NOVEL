@@ -2246,7 +2246,7 @@ fn draft_length_repairs_once_and_rejects_failed_repair_without_overwriting() {
         wait_run(&mut f, &run, if repaired { "done" } else { "failed" });
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(requests[1].contains("1800–3500"));
+        assert!(requests[1].contains("不少于 1800 字"));
         let drafts = f
             .request(
                 "GET",

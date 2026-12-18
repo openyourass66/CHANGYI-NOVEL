@@ -57,12 +57,11 @@ fn choice(row: &Value, name: &str, values: &[&str], required: bool) -> Result<()
     Ok(())
 }
 pub const DRAFT_MIN_CHARS: usize = 1800;
-pub const DRAFT_MAX_CHARS: usize = 3500;
 
 pub fn validate_draft(content: &str) -> Result<()> {
     let count = content.chars().filter(|ch| !ch.is_whitespace()).count();
-    if !(DRAFT_MIN_CHARS..=DRAFT_MAX_CHARS).contains(&count) {
-        return Err(format!("正文为 {count} 字，须为 {DRAFT_MIN_CHARS}–{DRAFT_MAX_CHARS} 字（不含空白）；请重新输出完整正文"));
+    if count < DRAFT_MIN_CHARS {
+        return Err(format!("正文为 {count} 字，须不少于 {DRAFT_MIN_CHARS} 字（不含空白）；请重新输出完整正文"));
     }
     Ok(())
 }
@@ -266,15 +265,13 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn generated_drafts_enforce_length_without_whitespace_padding() {
-        for count in [1799, 3501] {
-            assert!(validate(
-                "draft",
-                &serde_json::json!({"title":"边界","content":"字".repeat(count)})
-            )
-            .is_err());
-        }
-        for count in [1800, 3500] {
+    fn generated_drafts_enforce_min_length_without_whitespace_padding_or_upper_limit() {
+        assert!(validate(
+            "draft",
+            &serde_json::json!({"title":"边界","content":"字".repeat(1799)})
+        )
+        .is_err());
+        for count in [1800, 3500, 4216, 6000] {
             assert!(validate(
                 "draft",
                 &serde_json::json!({"title":"边界","content":"字".repeat(count)})
