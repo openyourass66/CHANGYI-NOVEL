@@ -228,7 +228,38 @@ fn migrate_creation_scope(db: &Connection) -> Result<()> {
         )?;
         tx.commit().map_err(|e| e.to_string())?;
     }
-    Ok(())
+    migrate_ending_snapshots(db)
+}
+
+// Only classify an old snapshot when its chapter was demonstrably last at
+// creation. Leave missing IDs, mixed timestamp formats and reference plans alone.
+fn migrate_ending_snapshots(db: &Connection) -> Result<()> {
+    if one(db, "SELECT count(*) AS count FROM NativeCreationScopeMigration WHERE id=2", &[])?["count"] != 0 {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    for (table, project, time, condition) in [
+        ("ContinuationPlan", "projectId", "createdAt", "snapshot.refEndChapterNumber IS NULL"),
+        ("NativeWork", "sourceProjectId", "generatedAt",
+         "NOT EXISTS (SELECT 1 FROM NativeWorkMerge m WHERE m.workId=snapshot.id AND m.projectId IS NOT snapshot.sourceProjectId)"),
+    ] {
+        execute(&tx, &format!(
+            "UPDATE {table} AS snapshot SET continuationScope='project_end'
+             WHERE snapshot.continuationScope IS NULL AND {condition}
+               AND typeof(snapshot.{time})='integer'
+               AND EXISTS (
+                 SELECT 1 FROM Chapter start
+                 WHERE start.id=snapshot.startChapterId AND start.projectId=snapshot.{project}
+                   AND typeof(start.createdAt)='integer' AND start.createdAt<=snapshot.{time}
+                   AND NOT EXISTS (
+                     SELECT 1 FROM Chapter later WHERE later.projectId=start.projectId
+                       AND later.sortOrder>start.sortOrder
+                       AND (typeof(later.createdAt)!='integer' OR later.createdAt<=snapshot.{time})
+                   )
+               )"), &[])?;
+    }
+    execute(&tx, "INSERT OR IGNORE INTO NativeCreationScopeMigration(id) VALUES(2)", &[])?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 pub fn open_worker(directory: &Path) -> Result<Connection> {

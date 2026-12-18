@@ -221,7 +221,8 @@ fn archived_branch_work_merges_once_and_rejects_stale_numbering() {
         f.request("POST", &first, body.clone()).unwrap()["alreadyMerged"],
         true
     );
-    let scope = changyi_desktop::context::CreationScope::from_plan(&f.db, project, &plan_ids[1]).unwrap();
+    let scope =
+        changyi_desktop::context::CreationScope::from_plan(&f.db, project, &plan_ids[1]).unwrap();
     let ctx = changyi_desktop::context::build_scoped(&f.db, project, 3, "西行", &scope).unwrap();
     assert!(!ctx.is_middle_start);
     assert_eq!(ctx.chapter_count, 1);
@@ -253,4 +254,42 @@ fn archived_branch_work_merges_once_and_rejects_stale_numbering() {
         .unwrap()
         .iter()
         .all(|p| p["isBranch"] == false));
+}
+
+#[test]
+fn upgrade_distinguishes_later_appends_from_historical_branches() {
+    let mut f = Fixture::new();
+    let (project, ids) = import_novel(&mut f, "旧书", &[("一", "甲"), ("二", "乙"), ("三", "丙")]);
+    f.db.execute_batch(
+        "DELETE FROM NativeCreationScopeMigration WHERE id=2;
+        UPDATE Chapter SET createdAt=sortOrder*100;",
+    )
+    .unwrap();
+    for (key, time, reference) in [
+        ("ending", 250, None),
+        ("middle", 350, None),
+        ("reference", 250, Some(3)),
+    ] {
+        f.db.execute("INSERT INTO ContinuationPlan(id,projectId,direction,startChapterId,startChapterNumber,refEndChapterNumber,createdAt,updatedAt)
+            VALUES(?,?,'旧方向',?,2,?,?,?)",rusqlite::params![key,project,ids[1],reference,time,time]).unwrap();
+        f.db.execute("INSERT INTO NativeWork(id,workflowId,title,sourceProjectId,sourceProjectName,direction,generatedAt,startChapterId,startChapterNumber)
+            VALUES(?,?,'旧作',?,'旧书','旧方向',?,?,2)",rusqlite::params![key,key,project,time,ids[1]]).unwrap();
+    }
+    for _ in 0..2 {
+        f.db = database::open(f.dir.path()).unwrap();
+    }
+    let plans = f
+        .request(
+            "GET",
+            &format!("/api/projects/{project}/plans"),
+            Value::Null,
+        )
+        .unwrap();
+    for plan in plans["plans"].as_array().unwrap() {
+        assert_eq!(plan["isBranch"], plan["id"] != "ending");
+    }
+    let works = f.request("GET", "/api/works", Value::Null).unwrap();
+    for work in works["works"].as_array().unwrap() {
+        assert_eq!(work["isBranch"], work["id"] == "middle");
+    }
 }
