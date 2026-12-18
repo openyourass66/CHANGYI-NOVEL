@@ -293,3 +293,83 @@ fn upgrade_distinguishes_later_appends_from_historical_branches() {
         assert_eq!(work["isBranch"], work["id"] == "middle");
     }
 }
+
+#[test]
+fn mock_direction_and_outline_use_only_fork_content_and_saved_requirements() {
+    let mut f = Fixture::new();
+    let mut chapters = vec![("前情", "沿岸有座旧灯塔。"); 30];
+    chapters.extend(vec![("LATER_TITLE", "LATER_CONTENT"); 70]);
+    let (source, ids) = import_novel(&mut f, "PARENT_ONLY", &chapters);
+    let branch=f.request("POST",&format!("/api/projects/{source}/fork"),json!({
+        "startChapterId":ids[29],"expectedOrdinal":30,"name":"海港","requestId":"novel","requirement":"INITIAL_INTENT"
+    })).unwrap();
+    let id = branch["project"]["id"].as_str().unwrap();
+    let original = f
+        .request(
+            "POST",
+            &format!("/api/projects/{source}/plans"),
+            json!({"direction":"归乡","summary":"重返故里"}),
+        )
+        .unwrap();
+    assert_eq!(original["plan"]["firstChapterNumber"], 101);
+    let root = format!("/api/projects/{id}");
+    let (url, requests) = super::spawn_mock(vec![
+        json!({"candidates":[{"direction":"灯塔","summary":"查明灯塔的来历","relatedThreads":[]}]}),
+        json!({"chapters":[{"title":"潮声","summary":"灯塔亮起","beats":[],"relatedThreads":[]}],"conflicts":[]}),
+    ]);
+    let profile=f.request("POST","/api/model-profiles",json!({"name":"模拟","provider":"openai-compatible","model":"mock","baseUrl":url,"isLocal":true})).unwrap();
+    let run = |f: &mut Fixture, task: &str, payload: Value| {
+        let started = f
+            .request(
+                "POST",
+                &format!("{root}/analysis"),
+                json!({"profileId":profile["profile"]["id"],"taskType":task,"payload":payload}),
+            )
+            .unwrap();
+        let result = super::wait_run(f, started["runId"].as_str().unwrap());
+        assert_eq!(result["status"], "done", "{result}");
+    };
+    run(&mut f, "direction", json!({}));
+    let plans = f
+        .request("GET", &format!("{root}/plans"), Value::Null)
+        .unwrap();
+    let plan = &plans["plans"][0];
+    assert_eq!(plan["firstChapterNumber"], 31);
+    f.request(
+        "PATCH",
+        &format!("{root}/creation"),
+        json!({"requirement":"UPDATED_INTENT"}),
+    )
+    .unwrap();
+    run(
+        &mut f,
+        "outline",
+        json!({"planId":plan["id"],"outlineCount":1,"refStartChapter":31,"refEndChapter":100}),
+    );
+    let other = f
+        .request(
+            "POST",
+            &format!("{root}/plans"),
+            json!({"direction":"回港","summary":"返航"}),
+        )
+        .unwrap();
+    assert_eq!(other["plan"]["creationRequirement"], "UPDATED_INTENT");
+    let prompts = requests.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    for prompt in prompts.iter() {
+        assert!(prompt.contains("INITIAL_INTENT"));
+        assert!(prompt.contains("沿岸有座旧灯塔"));
+        for forbidden in [
+            "PARENT_ONLY",
+            "LATER_TITLE",
+            "LATER_CONTENT",
+            "UPDATED_INTENT",
+            source.as_str(),
+        ] {
+            assert!(
+                !prompt.contains(forbidden),
+                "unexpected source data: {forbidden}"
+            );
+        }
+    }
+}
