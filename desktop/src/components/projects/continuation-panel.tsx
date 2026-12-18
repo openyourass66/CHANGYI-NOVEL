@@ -1,12 +1,10 @@
 "use client";
 
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { notify } from "@/components/operation-prompt";
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
-  ChevronUp,
   Compass,
   FileText,
   Loader2,
@@ -49,11 +47,9 @@ import {
   SOURCE_RELATION_LABEL,
   SOURCE_RELATION_TONE,
   formatPlanStartLabel,
-  resolveChapterInput,
   summarizeRequirement,
 } from "@/lib/continuation-view";
 import type {
-  BranchMode,
   ContinuityIssueView,
   ContinuationPlanView,
   CreationSettingsView,
@@ -95,314 +91,6 @@ const PRODUCED_LABEL: Record<string, string> = {
 };
 
 type Editing = { planId: string; items: OutlineItem[] };
-
-const CreationSettingsCard = memo(function CreationSettingsCard({
-  projectId,
-  chapters,
-  initialCreation,
-  hasMemory,
-  runActive,
-  defaultExpanded = true,
-}: {
-  projectId: string;
-  chapters: ChapterSummary[];
-  initialCreation: CreationSettingsView | null;
-  hasMemory: boolean;
-  runActive: boolean;
-  defaultExpanded?: boolean;
-}) {
-  const [expanded, setExpanded] = useState(
-    () => defaultExpanded || Boolean(initialCreation?.startChapterMissing),
-  );
-  const totalChapters = chapters.length;
-  const lastChapter = chapters[totalChapters - 1] ?? null;
-  const lastChapterId = lastChapter?.id ?? "";
-  const initialIndex = useMemo(() => {
-    if (!initialCreation?.startChapterId) return totalChapters - 1;
-    const found = chapters.findIndex((c) => c.id === initialCreation.startChapterId);
-    return found >= 0 ? found : totalChapters - 1;
-  }, [chapters, initialCreation?.startChapterId, totalChapters]);
-  const initialChapter = initialIndex >= 0 ? chapters[initialIndex] : lastChapter;
-  const [chapterInput, setChapterInput] = useState(
-    () => (initialIndex >= 0 ? String(initialIndex + 1) : ""),
-  );
-  const [requirement, setRequirement] = useState(
-    () => initialCreation?.requirement ?? "",
-  );
-  const [branchMode, setBranchMode] = useState<BranchMode>(
-    () => initialCreation?.branchMode ?? "follow_mainline",
-  );
-  const [savingCreation, setSavingCreation] = useState(false);
-  const [savedCreation, setSavedCreation] = useState({
-    startChapterId: initialChapter?.id ?? lastChapterId,
-    requirement: initialCreation?.requirement ?? "",
-    branchMode: (initialCreation?.branchMode ?? "follow_mainline") as BranchMode,
-  });
-
-  const {
-    chapter: matchedChapter,
-    ordinal: matchedOrdinal,
-    matches: chapterMatches,
-    error: chapterError,
-  } = useMemo(
-    () => resolveChapterInput(chapters, chapterInput),
-    [chapters, chapterInput],
-  );
-
-  const effectiveStartId = matchedChapter?.id ?? "";
-  const creationDirty =
-    effectiveStartId !== savedCreation.startChapterId ||
-    requirement !== savedCreation.requirement ||
-    branchMode !== savedCreation.branchMode;
-
-  async function saveCreationSettings() {
-    if (!matchedChapter) {
-      notify.error(chapterError ?? "请输入有效的创作起点序号或章名。");
-      return;
-    }
-    if (requirement.length > 10000) {
-      notify.error("创作要求最多 10,000 字。");
-      return;
-    }
-    setSavingCreation(true);
-    try {
-      const res = await fetch(`/api/projects/${projectId}/creation`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          startChapterId:
-            matchedChapter.id === lastChapterId ? null : matchedChapter.id,
-          requirement,
-          branchMode,
-        }),
-      });
-      const data = (await res.json()) as { creation?: CreationSettingsView; error?: string };
-      if (!res.ok || !data.creation) throw new Error(data.error ?? "保存创作配置失败");
-      const nextStart = data.creation.startChapterId ?? lastChapterId;
-      const nextIdx = chapters.findIndex((c) => c.id === nextStart);
-      const nextReq = data.creation.requirement ?? "";
-      const nextMode: BranchMode = data.creation.branchMode === "free" ? "free" : "follow_mainline";
-      setChapterInput(nextIdx >= 0 ? String(nextIdx + 1) : String(totalChapters));
-      setRequirement(nextReq);
-      setBranchMode(nextMode);
-      setSavedCreation({ startChapterId: nextStart, requirement: nextReq, branchMode: nextMode });
-      notify.success("已保存创作起点、分支模式与创作要求（将应用于之后新建的方向）");
-    } catch (error) {
-      notify.error(error instanceof Error ? error.message : "保存创作配置失败");
-    } finally {
-      setSavingCreation(false);
-    }
-  }
-
-  if (!expanded && !creationDirty) {
-    return (
-      <Card aria-label="创作起点与要求配置">
-        <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3.5">
-          <div className="min-w-0 flex-1 space-y-0.5">
-            <div className="flex flex-wrap items-center gap-2 text-sm">
-              <span className="font-medium">创作配置</span>
-              <span className="text-muted-foreground">
-                起点：{matchedChapter && matchedOrdinal !== null
-                  ? `第 ${matchedOrdinal} 章 · ${matchedChapter.rawTitle}${matchedChapter.id === lastChapterId ? "（末章）" : ""}`
-                  : `末章（共 ${totalChapters} 章）`}
-              </span>
-              {matchedChapter && matchedChapter.id !== lastChapterId && (
-                <Badge variant="outline" className="text-xs font-normal">
-                  {BRANCH_MODE_LABEL[branchMode]}
-                </Badge>
-              )}
-            </div>
-            {requirement.trim() && (
-              <p className="truncate text-xs text-muted-foreground">
-                要求：{summarizeRequirement(requirement, 90)}
-              </p>
-            )}
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setExpanded(true)}
-          >
-            展开修改
-            <ChevronDown className="size-4" aria-hidden />
-          </Button>
-        </CardContent>
-      </Card>
-    );
-  }
-
-  return (
-    <Card aria-label="创作起点与要求配置">
-      <CardContent className="space-y-4 py-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <h2 className="text-sm font-medium">创作起点与创作要求</h2>
-            <p className="text-xs text-muted-foreground">
-              {branchMode === "follow_mainline"
-                ? "起点及之前的原著剧情为不可推翻的硬事实；起点之后将尽量参照原著主线骨架与时间线推进，允许按创作要求局部微调或在间隙穿插原创。修改只影响之后新建的方向。"
-                : "起点及之前的原著剧情为不可推翻的硬事实；起点之后原著仅供参考，可按创作要求自由改写或另起炉灶。修改只影响之后新建的方向。"}
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            {!creationDirty && (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() => setExpanded(false)}
-              >
-                收起
-                <ChevronUp className="size-4" aria-hidden />
-              </Button>
-            )}
-            <Button
-              size="sm"
-              variant={creationDirty ? "default" : "outline"}
-              disabled={
-                savingCreation ||
-                runActive ||
-                !matchedChapter ||
-                requirement.length > 10000
-              }
-              onClick={() => void saveCreationSettings()}
-            >
-              {savingCreation ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />}
-              {creationDirty ? "保存配置" : "已保存"}
-            </Button>
-          </div>
-        </div>
-        {initialCreation?.startChapterMissing && (
-          <p role="alert" className="text-xs text-warning">
-            此前设置的创作起点章节已不存在，已回退到当前末章，请确认并重新保存。
-          </p>
-        )}
-        <div className="grid gap-4 md:grid-cols-[minmax(0,320px)_minmax(0,1fr)]">
-          <div className="min-w-0 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="cn-start-chapter">创作起点（全书序号或章名）</Label>
-              <span className="shrink-0 text-xs text-muted-foreground">
-                共 {totalChapters} 章
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <Input
-                id="cn-start-chapter"
-                type="text"
-                value={chapterInput}
-                disabled={runActive || savingCreation}
-                onChange={(e) => setChapterInput(e.target.value)}
-                placeholder={`1–${totalChapters} 或输入卷名/章名`}
-                className="min-w-0 flex-1"
-              />
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="shrink-0"
-                disabled={
-                  runActive ||
-                  savingCreation ||
-                  !lastChapter ||
-                  matchedChapter?.id === lastChapterId
-                }
-                onClick={() => setChapterInput(String(totalChapters))}
-              >
-                末章
-              </Button>
-            </div>
-            {matchedChapter && matchedOrdinal !== null ? (
-              <p
-                className="truncate text-xs text-muted-foreground"
-                title={`${matchedChapter.volumeTitle ? `${matchedChapter.volumeTitle} · ` : ""}${matchedChapter.rawTitle}`}
-              >
-                对应章节：全书第 {matchedOrdinal} 章 ·{" "}
-                {matchedChapter.volumeTitle ? `${matchedChapter.volumeTitle} · ` : ""}
-                <span className="font-medium text-foreground">
-                  {matchedChapter.rawTitle}
-                </span>
-                {matchedChapter.id === lastChapterId ? "（默认末章）" : ""}
-              </p>
-            ) : (
-              <p role="alert" className="text-xs text-destructive">
-                {chapterError}
-              </p>
-            )}
-            {chapterMatches.length > 1 && (
-              <div className="flex flex-wrap gap-1 pt-0.5">
-                {chapterMatches.map((item) => (
-                  <button
-                    key={item.chapter.id}
-                    type="button"
-                    onClick={() => setChapterInput(String(item.ordinal))}
-                    className="max-w-full truncate rounded border bg-muted/40 px-1.5 py-0.5 text-xs hover:bg-muted"
-                  >
-                    #{item.ordinal}{" "}
-                    {item.chapter.volumeTitle ? `${item.chapter.volumeTitle}·` : ""}
-                    {item.chapter.rawTitle}
-                  </button>
-                ))}
-              </div>
-            )}
-            <p className="text-xs text-muted-foreground">
-              多卷小说请按全书顺序（1–{totalChapters}）或直接搜卷名/章名定位。
-            </p>
-            <div className="space-y-1.5 pt-2">
-              <Label>分支模式（中间起点生效）</Label>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={branchMode === "follow_mainline" ? "default" : "outline"}
-                  disabled={runActive || savingCreation}
-                  onClick={() => setBranchMode("follow_mainline")}
-                >
-                  参照原著主线
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={branchMode === "free" ? "default" : "outline"}
-                  disabled={runActive || savingCreation}
-                  onClick={() => setBranchMode("free")}
-                >
-                  自由分支
-                </Button>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {branchMode === "follow_mainline"
-                  ? "按原著主线骨架推进，允许局部微调与间隙原创。"
-                  : "起点后原著仅作参考，允许大幅改写或另起炉灶。"}
-              </p>
-            </div>
-          </div>
-          <div className="min-w-0 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="cn-requirement">创作要求（可选）</Label>
-              <span className="shrink-0 text-xs text-muted-foreground">
-                {requirement.length} / 10000
-              </span>
-            </div>
-            <Textarea
-              id="cn-requirement"
-              className="w-full min-w-0"
-              rows={3}
-              value={requirement}
-              disabled={runActive || savingCreation}
-              onChange={(e) => setRequirement(e.target.value)}
-              placeholder="描述希望增加、修改或保留的剧情（例如：从第 20 章改写，主角不赴京而转向江南追查旧案；保留配角苏青的伏笔）。"
-            />
-          </div>
-        </div>
-        {!hasMemory && (
-          <p className="text-xs text-muted-foreground">
-            提示：当前尚未生成故事记忆，可直接凭起点前原文开始创作；先到「理解分析」抽取记忆有助于提升长篇一致性。
-          </p>
-        )}
-      </CardContent>
-    </Card>
-  );
-});
 
 function EndingSettings({ projectId, initial, disabled }: { projectId: string; initial: string; disabled: boolean }) {
   const [saved, setSaved] = useState(initial);
@@ -488,10 +176,16 @@ export function ContinuationPanel({
   const [refEndInput, setRefEndInput] = useState("");
   const [taskRuns, setTaskRuns] = useState(initialTaskRuns);
 
+  const lastNumber = useMemo(() => {
+    const ordered = chapters.every((c, i) => c.normalizedIndex > (chapters[i - 1]?.normalizedIndex ?? 0));
+    return ordered ? chapters.at(-1)?.normalizedIndex ?? 0 : chapters.length;
+  }, [chapters]);
   const [plans, setPlans] = useState(initialPlans);
+  const [showHistory, setShowHistory] = useState(false);
+  const historyCount = plans.filter(plan => plan.isBranch).length;
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(
     () =>
-      initialPlans.find((p) => p.status === "active")?.id ?? initialPlans[0]?.id ?? null,
+      initialPlans.find((p) => p.status === "active")?.id ?? initialPlans.find(p => !p.isBranch)?.id ?? null,
   );
   const [editing, setEditing] = useState<Editing | null>(null);
   const [actingPlan, setActingPlan] = useState<string | null>(null);
@@ -913,19 +607,12 @@ export function ContinuationPanel({
         </p>
       </header>
 
-      {/* 创作起点与创作要求（独立 memo 卡片，避免输入时重渲染整页） */}
-      {origin ? (
+      {chapters.length > 0 && <>
+        <h2 className="text-sm font-medium">
+          {origin ? "分支续写" : "结局续写"} · 当前末章第 {lastNumber} 章 · 从第 {lastNumber + 1} 章开始
+        </h2>
         <EndingSettings projectId={projectId} initial={initialCreation?.requirement ?? ""} disabled={runActive || automationActive} />
-      ) : chapters.length > 0 && (
-        <CreationSettingsCard
-          projectId={projectId}
-          chapters={chapters}
-          initialCreation={initialCreation}
-          hasMemory={hasMemory}
-          runActive={runActive}
-          defaultExpanded={plans.length === 0}
-        />
-      )}
+      </>}
 
       {/* 步骤轨 + 当前步骤配置 */}
       <Card>
@@ -991,7 +678,7 @@ export function ContinuationPanel({
                       <SelectValue placeholder="尚无方向" />
                     </SelectTrigger>
                     <SelectContent>
-                      {plans.map((p) => (
+                      {plans.filter(p => !p.isBranch || showHistory || p.id === selectedPlanId).map((p) => (
                         <SelectItem key={p.id} value={p.id}>
                           {PLAN_STATUS_LABEL[p.status]} · {p.direction.slice(0, 24)}
                         </SelectItem>
@@ -1117,7 +804,7 @@ export function ContinuationPanel({
                     value={arcInstruction}
                     disabled={runActive}
                     onChange={(e) => setArcInstruction(e.target.value)}
-                    placeholder="填写下一篇的阶段目标（例如：第二篇《少年旧梦》，承接重逢后回到原著下一卷主线并穿插通信过渡）。"
+                    placeholder="填写下一篇的阶段目标，例如重逢后两人决定同行。"
                   />
                 </div>
               )}
@@ -1194,6 +881,11 @@ export function ContinuationPanel({
             </div>
           </div>
 
+          {historyCount > 0 && (
+            <Button variant="outline" aria-expanded={showHistory} onClick={() => setShowHistory(!showHistory)}>
+              {showHistory ? "收起历史分支" : "历史分支"}（{historyCount}）
+            </Button>
+          )}
           {plans.length === 0 ? (
             <div className="rounded-lg border border-dashed p-10 text-center">
               <p className="text-sm text-muted-foreground">
@@ -1205,7 +897,7 @@ export function ContinuationPanel({
             </div>
           ) : (
             <ul role="list" className="space-y-3">
-              {plans.map((plan) => {
+              {plans.filter(plan => !plan.isBranch || showHistory).map((plan) => {
                 return (
                   <li key={plan.id} className="rounded-lg border bg-card">
                     <div className="space-y-2 p-4">

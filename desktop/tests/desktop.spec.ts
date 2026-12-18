@@ -56,6 +56,7 @@ test("从全书章号创建独立分支并查看原项目", async ({ page }) => 
   await page.getByRole("button", { name: "导入并解析" }).click();
   await page.getByRole("button", { name: "知道了", exact: true }).click();
   await page.getByRole("link", { name: "续写创作", exact: true }).click();
+  await expect(page.getByText(/结局续写 · 当前末章第 3 章 · 从第 4 章开始/)).toBeVisible();
   await page.getByRole("button", { name: "创建分支项目" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("全书章号").fill("3");
@@ -68,6 +69,7 @@ test("从全书章号创建独立分支并查看原项目", async ({ page }) => 
   await dialog.getByRole("button", { name: "创建并进入项目" }).click();
   await expect(page.getByRole("heading", { name: "北行支线" })).toBeVisible();
   await expect(page.getByText(/来自《北行原著》第 2 章/)).toBeVisible();
+  await expect(page.getByText(/分支续写 · 当前末章第 2 章 · 从第 3 章开始/)).toBeVisible();
   await expect(page.getByLabel("创作要求（可选）")).toHaveValue("继续向北");
   await expect(page.getByRole("button", { name: "创建分支项目" })).toHaveCount(0);
   await page.getByRole("link", { name: "查看原项目" }).click();
