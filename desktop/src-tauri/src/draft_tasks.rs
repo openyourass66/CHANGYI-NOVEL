@@ -20,6 +20,16 @@ fn strings(value: &Value, field: &str, limit: usize) -> Vec<String> {
         .collect()
 }
 
+pub struct PreparedDraftTask {
+    draft_id: String,
+    draft: Value,
+    focus: String,
+    history: context::DraftContext,
+    refs: HashMap<String, Value>,
+    output: Value,
+    usage: Value,
+}
+
 pub fn run(
     db: &mut Connection,
     profile: &model::Profile,
@@ -28,6 +38,18 @@ pub fn run(
     unit_id: &str,
     check: bool,
 ) -> Result<(usize, Value)> {
+    let prepared = prepare_and_request(db, profile, run_id, project_id, unit_id, check)?;
+    apply_result(db, run_id, project_id, prepared, check)
+}
+
+pub fn prepare_and_request(
+    db: &Connection,
+    profile: &model::Profile,
+    run_id: &str,
+    project_id: &str,
+    unit_id: &str,
+    check: bool,
+) -> Result<PreparedDraftTask> {
     let prefix = if check { "check-" } else { "memo-" };
     let draft_id = unit_id.strip_prefix(prefix).ok_or("草稿任务编号无效。")?;
     let draft = one(
@@ -41,28 +63,47 @@ pub fn run(
         "{}\n{}\n{}\n{}",
         scope.requirement, draft["title"], draft["outlineItemJson"], draft["content"]
     );
-    let ctx = context::build_scoped(db, project_id, if check { 3 } else { 1 }, &focus, &scope)?;
-    let history = context::draft_history(
+    let task = if check {
+        "continuity-check"
+    } else {
+        "draft-memory"
+    };
+    let budget = context::ContextBudget::for_task(task);
+    let ctx = context::build_scoped_with_budget(
+        db,
+        project_id,
+        context::ContextBudget::recent_chapter_count(task),
+        &focus,
+        &scope,
+        budget,
+    )?;
+    let history = context::draft_history_with_budget(
         db,
         project_id,
         plan_id,
         draft["index"].as_i64().ok_or("草稿章序无效。")?,
         check,
         &focus,
+        context::ContextBudget::draft_history_budget(task),
     )?;
     let mut refs = HashMap::new();
     let mut lines = Vec::new();
     for row in &ctx.memories {
         let reference = format!("M{}", lines.len() + 1);
+        let compact_content = row["content"]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         lines.push(format!(
-            "[{reference}] {}｜{}（{}）：{}",
+            "[{reference}] {}｜{}（{}）：{compact_content}",
             row["category"].as_str().unwrap_or(""),
             row["title"]
                 .as_str()
                 .or_else(|| row["key"].as_str())
                 .unwrap_or("（无标题）"),
             row["status"].as_str().unwrap_or(""),
-            row["content"].as_str().unwrap_or("")
         ));
         refs.insert(reference, row["id"].clone());
     }
@@ -91,12 +132,37 @@ pub fn run(
         system,
         &prompt,
         4096,
-        if check {
-            "continuity-check"
-        } else {
-            "draft-memory"
-        },
+        task,
     )?;
+    Ok(PreparedDraftTask {
+        draft_id: draft_id.to_string(),
+        draft,
+        focus,
+        history,
+        refs,
+        output,
+        usage,
+    })
+}
+
+pub fn apply_result(
+    db: &mut Connection,
+    run_id: &str,
+    project_id: &str,
+    prepared: PreparedDraftTask,
+    check: bool,
+) -> Result<(usize, Value)> {
+    let PreparedDraftTask {
+        draft_id,
+        draft,
+        focus,
+        history,
+        refs,
+        output,
+        usage,
+    } = prepared;
+    let draft_id = draft_id.as_str();
+    let plan_id = draft["planId"].as_str().ok_or("草稿方向无效。")?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
     if one(
         &tx,
@@ -420,19 +486,6 @@ pub fn fix(
     }
     let plan_id = draft["planId"].as_str().ok_or("草稿方向无效。")?;
     let scope = context::CreationScope::from_plan(db, project_id, plan_id)?;
-    let focus = format!(
-        "{}\n{}\n{}\n{}",
-        scope.requirement, draft["title"], draft["outlineItemJson"], draft["content"]
-    );
-    let ctx = context::build_scoped(db, project_id, 3, &focus, &scope)?;
-    let history = context::draft_history(
-        db,
-        project_id,
-        plan_id,
-        draft["index"].as_i64().ok_or("草稿章序无效。")?,
-        true,
-        &focus,
-    )?;
 
     let mut issue_lines = Vec::new();
     for (idx, issue) in issues.iter().enumerate() {
@@ -471,6 +524,29 @@ pub fn fix(
         }
         issue_lines.push(block);
     }
+
+    let issue_focus = issue_lines.join("\n");
+    let focus = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        issue_focus, scope.requirement, draft["title"], draft["outlineItemJson"], draft["content"]
+    );
+    let ctx = context::build_scoped_with_budget(
+        db,
+        project_id,
+        context::ContextBudget::recent_chapter_count("continuity-fix"),
+        &focus,
+        &scope,
+        context::ContextBudget::continuity_fix(),
+    )?;
+    let history = context::draft_history_with_budget(
+        db,
+        project_id,
+        plan_id,
+        draft["index"].as_i64().ok_or("草稿章序无效。")?,
+        true,
+        &focus,
+        context::ContextBudget::draft_history_budget("continuity-fix"),
+    )?;
 
     let extra_instruction = payload["instruction"]
         .as_str()
@@ -546,7 +622,9 @@ pub fn fix(
     )?;
     tx.commit().map_err(|e| e.to_string())?;
 
-    // 修订保存后立即对该章做一次连续性复检，刷新问题列表与检查状态。
-    let _ = run(db, profile, run_id, project_id, &format!("check-{draft_id}"), true)?;
+    // 默认在修订保存后立即复检该章；批量修订时可通过 autoRecheck=false 关闭自动复检，修完后再统一并发复检。
+    if payload["autoRecheck"].as_bool().unwrap_or(true) {
+        let _ = run(db, profile, run_id, project_id, &format!("check-{draft_id}"), true)?;
+    }
     Ok((1, fix_usage))
 }

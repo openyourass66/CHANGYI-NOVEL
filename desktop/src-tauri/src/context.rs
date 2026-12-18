@@ -77,6 +77,123 @@ impl CreationScope {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ContextBudget {
+    pub fact_memories: usize,
+    pub creation_memories: usize,
+    pub ref_memories_window: usize,
+    pub ref_memories_total: usize,
+    pub ref_memories_free: usize,
+    pub recent_chapters: usize,
+    pub earlier_excerpts_total: usize,
+    pub earlier_excerpts_per: usize,
+    pub after_seq_total: usize,
+    pub after_seq_per: usize,
+    pub after_free_total: usize,
+    pub include_memories_in_text: bool,
+}
+
+impl ContextBudget {
+    /// 写作/大纲/方向/全书统合：保留较完整上下文（约 2–2.5 万字以内）。
+    pub const fn standard() -> Self {
+        Self {
+            fact_memories: 10000,
+            creation_memories: 3500,
+            ref_memories_window: 4000,
+            ref_memories_total: 5000,
+            ref_memories_free: 2400,
+            recent_chapters: 6500,
+            earlier_excerpts_total: 2400,
+            earlier_excerpts_per: 1200,
+            after_seq_total: 4200,
+            after_seq_per: 750,
+            after_free_total: 1800,
+            include_memories_in_text: true,
+        }
+    }
+
+    /// 连续性检查：记忆仅通过 [M1] 列表发送一次，不重复塞入 ctx.text。
+    pub const fn continuity_check() -> Self {
+        Self {
+            fact_memories: 6000,
+            creation_memories: 2500,
+            ref_memories_window: 1800,
+            ref_memories_total: 2400,
+            ref_memories_free: 1200,
+            recent_chapters: 3600,
+            earlier_excerpts_total: 1600,
+            earlier_excerpts_per: 800,
+            after_seq_total: 1800,
+            after_seq_per: 450,
+            after_free_total: 1000,
+            include_memories_in_text: false,
+        }
+    }
+
+    /// 连续性修订：已有明确问题清单和证据依据，收紧背景预算。
+    pub const fn continuity_fix() -> Self {
+        Self {
+            fact_memories: 4500,
+            creation_memories: 2000,
+            ref_memories_window: 1500,
+            ref_memories_total: 2000,
+            ref_memories_free: 1000,
+            recent_chapters: 3000,
+            earlier_excerpts_total: 1200,
+            earlier_excerpts_per: 600,
+            after_seq_total: 1500,
+            after_seq_per: 500,
+            after_free_total: 800,
+            include_memories_in_text: true,
+        }
+    }
+
+    /// 草稿记忆提取：只核对已有记忆避免重复，无需后续原著对照。
+    pub const fn draft_memory() -> Self {
+        Self {
+            fact_memories: 5000,
+            creation_memories: 2500,
+            ref_memories_window: 0,
+            ref_memories_total: 0,
+            ref_memories_free: 0,
+            recent_chapters: 1500,
+            earlier_excerpts_total: 0,
+            earlier_excerpts_per: 0,
+            after_seq_total: 0,
+            after_seq_per: 0,
+            after_free_total: 0,
+            include_memories_in_text: false,
+        }
+    }
+
+    pub fn for_task(task: &str) -> Self {
+        match task {
+            "continuity-check" => Self::continuity_check(),
+            "continuity-fix" => Self::continuity_fix(),
+            "draft-memory" => Self::draft_memory(),
+            _ => Self::standard(),
+        }
+    }
+
+    pub fn draft_history_budget(task: &str) -> usize {
+        match task {
+            "draft" => 10000,
+            "continuity-check" => 6000,
+            "continuity-fix" => 5000,
+            "draft-memory" => 3000,
+            _ => 8000,
+        }
+    }
+
+    pub fn recent_chapter_count(task: &str) -> usize {
+        match task {
+            "book-synthesis" | "draft-memory" => 1,
+            "draft" => 3,
+            _ => 2,
+        }
+    }
+}
+
 pub struct Context {
     pub text: String,
     pub total_chars: usize,
@@ -248,6 +365,24 @@ pub fn build_scoped(
     focus: &str,
     scope: &CreationScope,
 ) -> Result<Context> {
+    build_scoped_with_budget(
+        db,
+        project_id,
+        last_n,
+        focus,
+        scope,
+        ContextBudget::standard(),
+    )
+}
+
+pub fn build_scoped_with_budget(
+    db: &Connection,
+    project_id: &str,
+    last_n: usize,
+    focus: &str,
+    scope: &CreationScope,
+    budget: ContextBudget,
+) -> Result<Context> {
     let project = one(
         db,
         "SELECT name FROM NovelProject WHERE id=?",
@@ -365,15 +500,16 @@ pub fn build_scoped(
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let fact_memories = select_memories(
-        &fact_pool,
-        &combined_focus,
-        if is_middle_start { 10000 } else { 12000 },
-    );
-    let creation_memories = if creation_pool.is_empty() {
+    let fact_budget = if is_middle_start {
+        budget.fact_memories.saturating_mul(5) / 6
+    } else {
+        budget.fact_memories
+    };
+    let fact_memories = select_memories(&fact_pool, &combined_focus, fact_budget);
+    let creation_memories = if creation_pool.is_empty() || budget.creation_memories == 0 {
         Vec::new()
     } else {
-        select_memories(&creation_pool, &combined_focus, 4000)
+        select_memories(&creation_pool, &combined_focus, budget.creation_memories)
     };
     let follow_mainline = is_middle_start && scope.is_follow_mainline();
     let mainline_window: Option<(usize, usize)> = if is_middle_start {
@@ -395,7 +531,7 @@ pub fn build_scoped(
         None
     };
 
-    let reference_memories = if follow_mainline {
+    let reference_memories = if follow_mainline && budget.ref_memories_total > 0 {
         if let Some((win_start, win_end)) = mainline_window {
             let mut in_window: Vec<(usize, Value)> = Vec::new();
             let mut outside_window: Vec<Value> = Vec::new();
@@ -416,12 +552,12 @@ pub fn build_scoped(
             let mut chosen = Vec::new();
             let mut used = 0usize;
             for (_, mut row) in in_window {
-                if used >= 5000 {
+                if used >= budget.ref_memories_window {
                     break;
                 }
                 let content = row["content"].as_str().unwrap_or("");
                 let len = content.encode_utf16().count();
-                let remaining = 5000usize.saturating_sub(used);
+                let remaining = budget.ref_memories_window.saturating_sub(used);
                 if len > remaining {
                     if remaining < 120 {
                         break;
@@ -431,7 +567,7 @@ pub fn build_scoped(
                 used += row["content"].as_str().unwrap_or("").encode_utf16().count();
                 chosen.push(row);
             }
-            let extra_budget = 6500usize.saturating_sub(used);
+            let extra_budget = budget.ref_memories_total.saturating_sub(used);
             if extra_budget >= 400 && !outside_window.is_empty() {
                 chosen.extend(select_relevant_memories(
                     &outside_window,
@@ -441,10 +577,10 @@ pub fn build_scoped(
             }
             chosen
         } else {
-            select_relevant_memories(&reference_pool, &query_focus, 4000)
+            select_relevant_memories(&reference_pool, &query_focus, budget.ref_memories_window)
         }
-    } else if is_middle_start {
-        select_relevant_memories(&reference_pool, &query_focus, 3000)
+    } else if is_middle_start && budget.ref_memories_free > 0 {
+        select_relevant_memories(&reference_pool, &query_focus, budget.ref_memories_free)
     } else {
         Vec::new()
     };
@@ -534,48 +670,52 @@ pub fn build_scoped(
 
     let (fact_text, fact_included) = format_memories(&fact_memories);
     let (creation_text, creation_included) = format_memories(&creation_memories);
-    let fact_heading = if is_middle_start {
-        "【原著事实记忆（起点及之前，不可推翻）】"
-    } else {
-        "【故事记忆】"
-    };
-    blocks.push(if fact_text.is_empty() {
-        format!("{fact_heading}\n（暂无已确认的记忆条目）")
-    } else {
-        format!("{fact_heading}\n{fact_text}")
-    });
-    if !creation_text.is_empty() {
-        blocks.push(format!("【本分支创作记忆（当前方向已发生）】\n{creation_text}"));
+    if budget.include_memories_in_text {
+        let fact_heading = if is_middle_start {
+            "【原著事实记忆（起点及之前，不可推翻）】"
+        } else {
+            "【故事记忆】"
+        };
+        blocks.push(if fact_text.is_empty() {
+            format!("{fact_heading}\n（暂无已确认的记忆条目）")
+        } else {
+            format!("{fact_heading}\n{fact_text}")
+        });
+        if !creation_text.is_empty() {
+            blocks.push(format!("【本分支创作记忆（当前方向已发生）】\n{creation_text}"));
+        }
     }
 
     let mut recent_blocks = Vec::new();
     let mut recent_used = 0usize;
-    for row in before_chapters.iter().rev().take(last_n) {
-        let header = format!("### {}\n", crate::chapter_titles::original_title(row));
-        let content = row["content"].as_str().unwrap_or("");
-        let whole = format!("{header}{content}");
-        let remaining = 8000usize.saturating_sub(recent_used);
-        if whole.encode_utf16().count() + 2 <= remaining {
-            recent_used += whole.encode_utf16().count() + 2;
-            recent_blocks.push(whole);
-            continue;
-        }
-        let tail_budget = remaining.saturating_sub(header.encode_utf16().count() + 20);
-        if tail_budget >= 600 {
-            let mut length = 0usize;
-            let mut start = content.len();
-            for (offset, ch) in content.char_indices().rev() {
-                if length + ch.len_utf16() > tail_budget {
-                    break;
-                }
-                length += ch.len_utf16();
-                start = offset;
+    if budget.recent_chapters > 0 {
+        for row in before_chapters.iter().rev().take(last_n) {
+            let header = format!("### {}\n", crate::chapter_titles::original_title(row));
+            let content = row["content"].as_str().unwrap_or("");
+            let whole = format!("{header}{content}");
+            let remaining = budget.recent_chapters.saturating_sub(recent_used);
+            if whole.encode_utf16().count() + 2 <= remaining {
+                recent_used += whole.encode_utf16().count() + 2;
+                recent_blocks.push(whole);
+                continue;
             }
-            recent_blocks.push(format!("{header}（前文略）{}", &content[start..]));
-        } else if recent_blocks.is_empty() {
-            recent_blocks.push(whole);
+            let tail_budget = remaining.saturating_sub(header.encode_utf16().count() + 20);
+            if tail_budget >= 600 {
+                let mut length = 0usize;
+                let mut start = content.len();
+                for (offset, ch) in content.char_indices().rev() {
+                    if length + ch.len_utf16() > tail_budget {
+                        break;
+                    }
+                    length += ch.len_utf16();
+                    start = offset;
+                }
+                recent_blocks.push(format!("{header}（前文略）{}", &content[start..]));
+            } else if recent_blocks.is_empty() {
+                recent_blocks.push(whole);
+            }
+            break;
         }
-        break;
     }
     recent_blocks.reverse();
     let recent = recent_blocks.join("\n\n");
@@ -588,9 +728,15 @@ pub fn build_scoped(
         blocks.push(format!("{heading}\n{recent}"));
     }
 
-    if before_chapters.len() > last_n {
+    if before_chapters.len() > last_n && budget.earlier_excerpts_total > 0 {
         let earlier = &before_chapters[..before_chapters.len() - last_n];
-        let earlier_excerpts = select_chapter_excerpts(earlier, &query_focus, 2, 1500, 3000);
+        let earlier_excerpts = select_chapter_excerpts(
+            earlier,
+            &query_focus,
+            2,
+            budget.earlier_excerpts_per,
+            budget.earlier_excerpts_total,
+        );
         if !earlier_excerpts.is_empty() {
             blocks.push(format!(
                 "【起点前相关原著片段（硬事实）】\n{}",
@@ -599,7 +745,12 @@ pub fn build_scoped(
         }
     }
 
-    if is_middle_start {
+    if is_middle_start
+        && (budget.ref_memories_total > 0
+            || budget.ref_memories_free > 0
+            || budget.after_seq_total > 0
+            || budget.after_free_total > 0)
+    {
         let mut ref_parts = Vec::new();
         let (ref_mem_text, _) = format_memories(&reference_memories);
         if !ref_mem_text.is_empty() {
@@ -609,25 +760,27 @@ pub fn build_scoped(
             if let Some((win_start, win_end)) = mainline_window {
                 let mut seq_blocks = Vec::new();
                 let mut seq_used = 0usize;
-                for i in win_start..=win_end.min(chapters.len().saturating_sub(1)) {
-                    if seq_blocks.len() >= 6 || seq_used >= 5400 {
-                        break;
+                if budget.after_seq_total > 0 && budget.after_seq_per > 0 {
+                    for i in win_start..=win_end.min(chapters.len().saturating_sub(1)) {
+                        if seq_blocks.len() >= 6 || seq_used >= budget.after_seq_total {
+                            break;
+                        }
+                        let row = &chapters[i];
+                        let title = crate::chapter_titles::original_title(row);
+                        let content = row["content"].as_str().unwrap_or("").trim();
+                        if content.is_empty() {
+                            continue;
+                        }
+                        let remaining = budget.after_seq_total.saturating_sub(seq_used);
+                        let per_budget = remaining.min(budget.after_seq_per);
+                        if per_budget < 120 {
+                            break;
+                        }
+                        let body = excerpt(content, &query_focus, per_budget);
+                        let block = format!("### 第 {} 章 · {title}\n{body}", i + 1);
+                        seq_used += block.encode_utf16().count() + 2;
+                        seq_blocks.push(block);
                     }
-                    let row = &chapters[i];
-                    let title = crate::chapter_titles::original_title(row);
-                    let content = row["content"].as_str().unwrap_or("").trim();
-                    if content.is_empty() {
-                        continue;
-                    }
-                    let remaining = 5400usize.saturating_sub(seq_used);
-                    let per_budget = remaining.min(900);
-                    if per_budget < 120 {
-                        break;
-                    }
-                    let body = excerpt(content, &query_focus, per_budget);
-                    let block = format!("### 第 {} 章 · {title}\n{body}", i + 1);
-                    seq_used += block.encode_utf16().count() + 2;
-                    seq_blocks.push(block);
                 }
                 if !seq_blocks.is_empty() {
                     ref_parts.push(format!(
@@ -646,8 +799,14 @@ pub fn build_scoped(
                     ));
                 }
             }
-        } else {
-            let after_excerpts = select_chapter_excerpts(after_chapters, &query_focus, 2, 1200, 2400);
+        } else if budget.after_free_total > 0 {
+            let after_excerpts = select_chapter_excerpts(
+                after_chapters,
+                &query_focus,
+                2,
+                budget.after_free_total / 2,
+                budget.after_free_total,
+            );
             if !after_excerpts.is_empty() {
                 ref_parts.push(after_excerpts.join("\n\n"));
             }
@@ -898,23 +1057,77 @@ pub fn draft_history(
     check: bool,
     focus: &str,
 ) -> Result<DraftContext> {
+    draft_history_with_budget(db, project, plan, index, check, focus, 16000)
+}
+
+pub fn draft_history_with_budget(
+    db: &Connection,
+    project: &str,
+    plan: &str,
+    index: i64,
+    check: bool,
+    focus: &str,
+    total_budget: usize,
+) -> Result<DraftContext> {
     let drafts = query(db, "SELECT id,\"index\",title,content,version FROM DraftChapter WHERE projectId=? AND planId=? AND \"index\"!=? AND (? OR \"index\"<?) ORDER BY \"index\"",
         &[json!(project),json!(plan),json!(index),json!(check),json!(index)])?;
+    if drafts.is_empty() || total_budget == 0 {
+        return Ok(DraftContext {
+            text: String::new(),
+            drafts,
+        });
+    }
     let first_number = crate::chapter_titles::plan_first(db, plan)?;
-    let shared_budget = if !check && drafts.len() > 1 {
-        12000 / (drafts.len() - 1)
+    // 当同方向章数较多且总预算较紧时，优先保留相邻章与相关性最高的章节，避免每章只剩一两百字碎片。
+    let max_chapters = (total_budget / 450).max(2);
+    let selected_indices: Vec<usize> = if drafts.len() <= max_chapters {
+        (0..drafts.len()).collect()
     } else {
-        16000 / drafts.len().max(1)
+        let query = terms(focus);
+        let mut chosen = HashSet::new();
+        for (i, row) in drafts.iter().enumerate() {
+            let row_idx = row["index"].as_i64().unwrap_or(0);
+            if (row_idx - index).abs() <= 1 {
+                chosen.insert(i);
+            }
+        }
+        let mut scored: Vec<(usize, usize)> = drafts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !chosen.contains(i))
+            .map(|(i, row)| {
+                let score = relevance(row["title"].as_str().unwrap_or(""), &query) * 6
+                    + relevance(row["content"].as_str().unwrap_or(""), &query);
+                (i, score)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        for (i, _) in scored {
+            if chosen.len() >= max_chapters {
+                break;
+            }
+            chosen.insert(i);
+        }
+        let mut list: Vec<usize> = chosen.into_iter().collect();
+        list.sort_unstable();
+        list
     };
-    let blocks = drafts
+    let immediate_budget = (total_budget / 3).clamp(1500, 4000);
+    let shared_budget = if !check && selected_indices.len() > 1 {
+        total_budget.saturating_sub(immediate_budget) / (selected_indices.len() - 1)
+    } else {
+        total_budget / selected_indices.len().max(1)
+    };
+    let last_draft_pos = drafts.len().saturating_sub(1);
+    let blocks = selected_indices
         .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let immediate = !check && i + 1 == drafts.len();
-            let budget = if immediate && drafts.len() > 1 {
-                4000
+        .map(|&i| {
+            let row = &drafts[i];
+            let immediate = !check && i == last_draft_pos;
+            let budget = if immediate && selected_indices.len() > 1 {
+                immediate_budget
             } else {
-                shared_budget.min(6000)
+                shared_budget.min(4000)
             };
             format!(
                 "[D{}] 第 {} 章《{}》\n{}",

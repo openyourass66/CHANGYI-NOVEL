@@ -197,6 +197,7 @@ export function ContinuationPanel({
   const [arcInstruction, setArcInstruction] = useState("");
   const [refStartInput, setRefStartInput] = useState("");
   const [refEndInput, setRefEndInput] = useState("");
+  const [autoRecheckAfterFix, setAutoRecheckAfterFix] = useState(true);
   const [taskRuns, setTaskRuns] = useState(initialTaskRuns);
 
   const lastNumber = useMemo(() => {
@@ -484,7 +485,7 @@ export function ContinuationPanel({
     await startRun({
       taskType: "continuity-fix",
       profileId,
-      payload: { planId: targetPlanId },
+      payload: { planId: targetPlanId, autoRecheck: autoRecheckAfterFix },
     });
   }
 
@@ -496,6 +497,7 @@ export function ContinuationPanel({
       payload: {
         planId: targetPlanId,
         draftId,
+        autoRecheck: autoRecheckAfterFix,
         ...(issueId ? { issueIds: [issueId] } : {}),
       },
     });
@@ -1307,6 +1309,8 @@ export function ContinuationPanel({
         onRefresh={() => setReloadKey((value) => value + 1)}
         onFixAll={isContinuityTask ? () => void fixContinuityAll() : undefined}
         onFixIssue={isContinuityTask ? (draftId, issueId) => void fixContinuityDraft(draftId, issueId) : undefined}
+        autoRecheckAfterFix={autoRecheckAfterFix}
+        onAutoRecheckChange={isContinuityTask ? setAutoRecheckAfterFix : undefined}
         onEditDraft={isContinuityTask ? (draftId, draftIssues) => { setEditingDraftIssues(draftIssues); setEditingDraftId(draftId); } : undefined}
       />}
 

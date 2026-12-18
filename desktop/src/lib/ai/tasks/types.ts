@@ -29,6 +29,10 @@ export type RunPayload = {
   refEndChapter?: number;
   /** 针对性理解的检索目标（人物、事件或创作要求）。 */
   query?: string;
+  /** 定向修订连续性问题时指定的问题 ID 列表。 */
+  issueIds?: string[];
+  /** 修订连续性问题保存后是否自动复检该章（默认 true）。 */
+  autoRecheck?: boolean;
 };
 
 /** 一个处理单元。逐章任务的单元即章节；整项目任务的单元由任务自定义。 */

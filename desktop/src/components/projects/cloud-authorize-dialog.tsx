@@ -65,10 +65,23 @@ export function CloudAuthorizeDialog({
                       {" · "}
                     </span>
                   )}
-                {preview.unitCount} {preview.unitLabel} · {preview.totalChars} 字
-                <span className="text-muted-foreground">
-                  （预计提示约 {preview.estimatedPromptChars} 字）
-                </span>
+                {preview.unitCount} {preview.unitLabel}
+                {(preview.requestCount ?? preview.unitCount) > 1 ? (
+                  <>
+                    {" · "}共 {preview.requestCount ?? preview.unitCount} 次请求
+                    <span className="text-muted-foreground">
+                      （单次平均约 {preview.avgPromptChars ?? Math.round(preview.estimatedPromptChars / Math.max(1, preview.requestCount ?? preview.unitCount))} 字，累计约 {preview.estimatedPromptChars} 字）
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    {" · "}
+                    {preview.totalChars} 字
+                    <span className="text-muted-foreground">
+                      （预计提示约 {preview.estimatedPromptChars} 字）
+                    </span>
+                  </>
+                )}
               </dd>
             </dl>
             {preview.matchedChapters && preview.matchedChapters.length > 0 && (

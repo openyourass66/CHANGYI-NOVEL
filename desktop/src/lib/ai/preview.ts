@@ -11,6 +11,8 @@ export type RunPreview = {
   matchedChapters?: string[];
   unitLabel: string;
   totalChars: number;
+  requestCount?: number;
+  avgPromptChars?: number;
   estimatedPromptChars: number;
   sampleText: string;
   note: string;

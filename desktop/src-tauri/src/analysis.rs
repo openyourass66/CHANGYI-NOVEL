@@ -217,8 +217,34 @@ fn chapter_units(
         return Err("所选章节都已分析过；可在设置中关闭「跳过已分析章节」后重新分析。".into());
     }
     let chapters = eligible.len();
-    let units = eligible
-        .chunks(batch_size.max(1))
+    // 按章节数与单批总字数（18000 字）双重封顶自适应分批，避免长章扎堆导致输入过大或输出截断。
+    const MAX_BATCH_CHARS: usize = 18_000;
+    let max_per_batch = batch_size.max(1);
+    let mut batches: Vec<Vec<Value>> = Vec::new();
+    let mut current_batch: Vec<Value> = Vec::new();
+    let mut current_chars = 0usize;
+    for row in eligible {
+        let row_chars = row["content"]
+            .as_str()
+            .unwrap_or("")
+            .encode_utf16()
+            .count();
+        if !current_batch.is_empty()
+            && (current_batch.len() >= max_per_batch
+                || current_chars.saturating_add(row_chars) > MAX_BATCH_CHARS)
+        {
+            batches.push(current_batch);
+            current_batch = Vec::new();
+            current_chars = 0;
+        }
+        current_chars = current_chars.saturating_add(row_chars);
+        current_batch.push(row);
+    }
+    if !current_batch.is_empty() {
+        batches.push(current_batch);
+    }
+    let units = batches
+        .into_iter()
         .enumerate()
         .map(|(batch_index, chunk)| {
             let label = if chunk.len() == 1 {
@@ -680,6 +706,11 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
                 format!("【已选定的续写方向】\n{direction}"),
             )
         } else if matches!(task, "draft" | "continuity-check" | "continuity-fix" | "draft-memory") {
+            let budget = context::ContextBudget::for_task(task);
+            let recent_n = context::ContextBudget::recent_chapter_count(task);
+            let history_budget = context::ContextBudget::draft_history_budget(task);
+            let auto_recheck =
+                task == "continuity-fix" && body["payload"]["autoRecheck"].as_bool().unwrap_or(true);
             let mut total = 0;
             for unit in &units {
                 let plan_id = if let Some(plan) = unit["planId"].as_str() {
@@ -687,39 +718,96 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
                 } else {
                     resolve_plan_id(db, project_id, &body["payload"])?
                 };
-                let plan = one(db, "SELECT direction,summary,outlineJson FROM ContinuationPlan WHERE id=? AND projectId=?", &[json!(plan_id),json!(project_id)])?;
-                let focus = format!("{}\n{}\n{}", plan, unit["outlineItemJson"], unit["content"]);
-                let context = context::build_for(
+                let scope = context::CreationScope::from_plan(db, project_id, &plan_id)?;
+                let plan = one(
                     db,
-                    project_id,
-                    if task == "draft-memory" { 1 } else { 3 },
-                    &focus,
+                    "SELECT direction,summary FROM ContinuationPlan WHERE id=? AND projectId=?",
+                    &[json!(plan_id), json!(project_id)],
                 )?;
-                let history = context::draft_history(
+                let focus = format!(
+                    "{}\n{}\n{}\n{}",
+                    scope.requirement,
+                    unit["rawTitle"],
+                    unit["outlineItemJson"],
+                    unit["content"]
+                );
+                let context = context::build_scoped_with_budget(
+                    db, project_id, recent_n, &focus, &scope, budget,
+                )?;
+                let history = context::draft_history_with_budget(
                     db,
                     project_id,
                     &plan_id,
                     unit["index"].as_i64().unwrap_or(1),
                     matches!(task, "continuity-check" | "continuity-fix"),
                     &focus,
+                    history_budget,
                 )?;
-                total += context.total_chars
-                    + history.text.encode_utf16().count()
-                    + unit["content"]
+                let content_chars = unit["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .encode_utf16()
+                    .count();
+                let outline_chars = unit["outlineItemJson"]
+                    .as_str()
+                    .unwrap_or("")
+                    .encode_utf16()
+                    .count();
+                let history_chars = history.text.encode_utf16().count();
+                total += context.total_chars + history_chars + content_chars + outline_chars;
+                if task == "draft" {
+                    total += plan["direction"]
                         .as_str()
                         .unwrap_or("")
                         .encode_utf16()
                         .count()
-                    + plan.to_string().encode_utf16().count();
-                if task != "draft" {
+                        + plan["summary"]
+                            .as_str()
+                            .unwrap_or("")
+                            .encode_utf16()
+                            .count();
+                    // 批量写作时后章会接收本轮新生成的前章正文。
+                    total += history_budget.saturating_sub(history_chars) / 2;
+                } else if matches!(task, "continuity-check" | "draft-memory") {
+                    // 仅按实际发送的 [M1] 精简格式估算，避免重复统计数据库原始 JSON。
                     total += context
                         .memories
                         .iter()
-                        .map(|row| row.to_string().encode_utf16().count())
+                        .map(|row| {
+                            row["title"].as_str().unwrap_or("").encode_utf16().count()
+                                + row["content"].as_str().unwrap_or("").encode_utf16().count()
+                                + 24
+                        })
                         .sum::<usize>();
-                } else {
-                    // 批量写作时后章会接收本轮新生成的前章正文。
-                    total += 16000usize.saturating_sub(history.text.encode_utf16().count());
+                } else if task == "continuity-fix" {
+                    // 估算待修正问题清单与证据片段开销。
+                    total += 600;
+                    if auto_recheck {
+                        // 自动复检会再发一次 continuity-check 请求。
+                        let check_budget = context::ContextBudget::continuity_check();
+                        let check_ctx = context::build_scoped_with_budget(
+                            db,
+                            project_id,
+                            context::ContextBudget::recent_chapter_count("continuity-check"),
+                            &focus,
+                            &scope,
+                            check_budget,
+                        )?;
+                        let check_mem_chars: usize = check_ctx
+                            .memories
+                            .iter()
+                            .map(|row| {
+                                row["title"].as_str().unwrap_or("").encode_utf16().count()
+                                    + row["content"].as_str().unwrap_or("").encode_utf16().count()
+                                    + 24
+                            })
+                            .sum();
+                        total += check_ctx.total_chars
+                            + check_mem_chars
+                            + history_chars
+                            + content_chars
+                            + outline_chars;
+                    }
                 }
             }
             (
@@ -766,12 +854,16 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
         _ => &profile.provider,
     };
     let automation = crate::automation::settings(db, project_id)?;
+    let auto_recheck =
+        task == "continuity-fix" && body["payload"]["autoRecheck"].as_bool().unwrap_or(true);
     let note = if task == "chapter-extract" && automation["autoSynthesis"] == true {
         if automation["autoAccept"] == true {
             "本次授权包含逐章分析和随后自动执行的全书统合；所选章节原文、已有记忆、最近原文及本次产生的分析记忆将发送给此模型。整个流程完成后提醒一次。"
         } else {
             "本次授权包含逐章分析；若有待审阅记忆会先暂停，等待你审阅并采纳后再继续全书统合。所选章节原文、已有记忆、最近原文及本次产生的分析记忆将发送给此模型。"
         }
+    } else if task == "continuity-fix" && !auto_recheck {
+        "根据连续性检查指出的严重与警告级矛盾定向修订对应章节草稿（已关闭自动复检，修订完成后可统一点击「检查连续性」并发复检）。"
     } else {
         task_note(task)
     };
@@ -783,13 +875,27 @@ fn preview(db: &Connection, root: &Path, project_id: &str, body: &Value) -> Resu
     } else {
         Vec::new()
     };
+    let request_count = if auto_recheck {
+        units.len() * 2
+    } else {
+        units.len().max(1)
+    };
+    let per_request_overhead = if matches!(task, "chapter-extract" | "range-understanding") {
+        1000
+    } else {
+        700
+    };
+    let estimated_prompt_chars = total + request_count * per_request_overhead;
+    let avg_prompt_chars = estimated_prompt_chars / request_count.max(1);
     Ok(
         json!({"preview":{"taskType":task,"taskLabel":task_label(task),"provider":profile.provider,
         "providerLabel":provider_label,"model":profile.model,"isLocal":profile.is_local,
         "unitCount":units.len(),"unitLabel":unit_label(task),"totalChars":total,
         "chapterCount":prepared.chapters,"skippedCount":prepared.skipped,
         "matchedChapters":matched_chapters,
-        "estimatedPromptChars":total+units.len()*if matches!(task,"chapter-extract"|"range-understanding"){1200}else{900},
+        "requestCount":request_count,
+        "avgPromptChars":avg_prompt_chars,
+        "estimatedPromptChars":estimated_prompt_chars,
         "sampleText":sample,"note":note}}),
     )
 }
@@ -1114,6 +1220,10 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
         .is_some_and(|value| {
             value.starts_with("chapter-extract@2") || value.starts_with("range-understanding@1")
         });
+    let parallel_draft_mode = matches!(
+        run["taskType"].as_str().unwrap_or(""),
+        "continuity-check" | "draft-memory"
+    ) && units.len() > 1;
     if batch_mode {
         let project_id = run["projectId"].as_str().ok_or("任务项目无效。")?;
         if process_chapter_batches(
@@ -1124,6 +1234,23 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
             project_id,
             &stored["payload"],
             &units,
+            &mut progress,
+            &mut usage,
+        )? {
+            return Ok(());
+        }
+    } else if parallel_draft_mode {
+        let project_id = run["projectId"].as_str().ok_or("任务项目无效。")?;
+        let check = run["taskType"] == "continuity-check";
+        if process_parallel_draft_tasks(
+            db,
+            root,
+            run_id,
+            &profile,
+            project_id,
+            &stored["payload"],
+            &units,
+            check,
             &mut progress,
             &mut usage,
         )? {
@@ -1320,6 +1447,162 @@ fn chapter_batch_prompt(chapters: &[Value]) -> (String, String, u32) {
     prompt.push_str("\n请严格按以下结构输出 JSON，不要输出其他文字：\n{\"chapters\":[{\"summary\":string,\"excerpt\":string,\"characters\":[{\"name\":string,\"state\":string,\"knowledge\":[{\"infoItem\":string,\"relation\":\"known\"|\"misbelieved\"|\"unknown\"}]}],\"settings\":[{\"name\":string,\"detail\":string}],\"threads\":[{\"title\":string,\"detail\":string,\"state\":\"open\"|\"advanced\"|\"resolved\"|\"uncertain\"}],\"glossary\":[{\"term\":string,\"definition\":string}]}]}\n要求：\n1. chapters 数组必须与上面章节顺序一一对应、长度相等；不要输出 index 或其他字段。\n2. summary 概括本章对后续续写有用的关键进展，不超过 400 字；excerpt 必须从本章原文逐字连续复制（不得改写、省略或调整标点、换行），不超过 150 字，用作本章笔记出处；可以直接摘取 10–30 字的原句。\n3. characters 最多 4 个（state 不超过 120 字，knowledge 最多 3 条，infoItem 不超过 60 字）；settings、threads 各最多 2 条，每项 detail 不超过 100 字；glossary 最多 1 条，definition 不超过 80 字；没有就留空数组。\n4. 每条内容简洁具体，不超过 120 字；只写本章新增或发生变化的有效信息，不写流水账和无关描写；普通过场人物、临时物品、一次性招式不要记录。\n5. 除每章的 summary 和 excerpt 外，其他条目不要再附带 excerpt。");
     let max_tokens = (1800 * chapters.len() as u32 + 900).min(8192).max(2304);
     (system, prompt, max_tokens)
+}
+
+fn process_parallel_draft_tasks(
+    db: &mut Connection,
+    root: &Path,
+    run_id: &str,
+    profile: &model::Profile,
+    project_id: &str,
+    payload: &Value,
+    units: &[Value],
+    check: bool,
+    progress: &mut Value,
+    usage: &mut Value,
+) -> Result<bool> {
+    let settings = crate::automation::analysis_settings(db)?;
+    let configured = payload["concurrency"]
+        .as_u64()
+        .unwrap_or_else(|| settings["concurrency"].as_u64().unwrap_or(2))
+        .clamp(1, 4) as usize;
+    // 本地模型通常单卡推理，默认串行避免显存争抢；云端模型按并发设置并行。
+    let concurrency = if profile.is_local { 1 } else { configured };
+    let auto_accept = payload["autoAccept"] == true;
+    loop {
+        let state = one(
+            db,
+            "SELECT status FROM AnalysisRun WHERE id=?",
+            &[json!(run_id)],
+        )?;
+        if state["status"] == "canceled" {
+            return Ok(true);
+        }
+        let done = progress["doneIds"].as_array().cloned().unwrap_or_default();
+        let pending = units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| {
+                !unit["id"]
+                    .as_str()
+                    .is_some_and(|unit_id| done.iter().any(|value| value == unit_id))
+            })
+            .take(concurrency)
+            .map(|(index, unit)| (index, unit.clone()))
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            break;
+        }
+        progress["activeIds"] = json!(pending
+            .iter()
+            .map(|(_, unit)| unit["id"].clone())
+            .collect::<Vec<_>>());
+        progress["currentUnitId"] = pending
+            .first()
+            .map(|(_, unit)| unit["id"].clone())
+            .unwrap_or(Value::Null);
+        progress["currentLabel"] = pending
+            .first()
+            .map(|(_, unit)| unit["label"].clone())
+            .unwrap_or(Value::Null);
+        progress["batchIndex"] =
+            json!(pending.first().map(|(index, _)| index / 4 + 1).unwrap_or(0));
+        save_progress(db, run_id, progress)?;
+
+        let mut outcomes: Vec<Option<Result<crate::draft_tasks::PreparedDraftTask>>> =
+            pending.iter().map(|_| None).collect();
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (slot, (_, unit)) in pending.iter().enumerate() {
+                let unit_id = unit["id"].as_str().unwrap_or("").to_string();
+                let handle = scope.spawn(move || -> Result<crate::draft_tasks::PreparedDraftTask> {
+                    let worker_db = crate::database::open_worker(root)?;
+                    crate::draft_tasks::prepare_and_request(
+                        &worker_db,
+                        profile,
+                        run_id,
+                        project_id,
+                        &unit_id,
+                        check,
+                    )
+                });
+                handles.push((slot, handle));
+            }
+            for (slot, handle) in handles {
+                outcomes[slot] = Some(
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("任务线程异常终止。".into())),
+                );
+            }
+        });
+
+        let state = one(
+            db,
+            "SELECT status FROM AnalysisRun WHERE id=?",
+            &[json!(run_id)],
+        )?;
+        if state["status"] == "canceled" {
+            *usage = crate::token_usage::run_usage(db, run_id)?;
+            execute(
+                db,
+                "UPDATE AnalysisRun SET usageJson=?,updatedAt=? WHERE id=?",
+                &[json!(usage.to_string()), json!(now()), json!(run_id)],
+            )?;
+            return Ok(true);
+        }
+        let mut accepted = false;
+        for ((_, unit), outcome) in pending.into_iter().zip(outcomes) {
+            let unit_id = unit["id"].as_str().unwrap_or("").to_string();
+            let label = unit["label"].as_str().unwrap_or("").to_string();
+            let result = match outcome.unwrap_or_else(|| Err("任务线程未返回结果。".into())) {
+                Ok(prepared) => {
+                    crate::draft_tasks::apply_result(db, run_id, project_id, prepared, check)
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok((produced, _)) => {
+                    progress["produced"] =
+                        json!(progress["produced"].as_u64().unwrap_or(0) + produced as u64);
+                    accepted = true;
+                }
+                Err(error) => {
+                    progress["errors"]
+                        .as_array_mut()
+                        .ok_or("任务进度损坏。")?
+                        .push(json!(format!("《{label}》：{error}")));
+                    progress["failedIds"]
+                        .as_array_mut()
+                        .ok_or("任务进度损坏。")?
+                        .push(json!(unit_id.clone()));
+                }
+            }
+            progress["doneIds"]
+                .as_array_mut()
+                .ok_or("任务进度损坏。")?
+                .push(json!(unit_id));
+            progress["unitsDone"] = json!(progress["doneIds"].as_array().map_or(0, Vec::len));
+        }
+        if auto_accept && accepted {
+            crate::automation::accept_run(db, run_id)?;
+        }
+        progress["activeIds"] = json!([]);
+        progress["currentUnitId"] = Value::Null;
+        progress["currentLabel"] = Value::Null;
+        *usage = crate::token_usage::run_usage(db, run_id)?;
+        execute(
+            db,
+            "UPDATE AnalysisRun SET progressJson=?,usageJson=?,updatedAt=? WHERE id=?",
+            &[
+                json!(progress.to_string()),
+                json!(usage.to_string()),
+                json!(now()),
+                json!(run_id),
+            ],
+        )?;
+    }
+    Ok(false)
 }
 
 fn process_chapter_batches(
@@ -2714,7 +2997,15 @@ fn run_draft(
         Some(extra) => format!("{}\n\n{extra}", ctx.text),
         None => ctx.text.clone(),
     };
-    let history = context::draft_history(db, project_id, &plan_id, index, false, &focus)?;
+    let history = context::draft_history_with_budget(
+        db,
+        project_id,
+        &plan_id,
+        index,
+        false,
+        &focus,
+        context::ContextBudget::draft_history_budget("draft"),
+    )?;
     let beats = max_strings(&item, "beats", 20)
         .into_iter()
         .map(|s| format!("- {s}"))

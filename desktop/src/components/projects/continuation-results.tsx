@@ -12,7 +12,7 @@ import type { ProposalView } from "@/lib/ai/types";
 
 const PROPOSAL_STATES = { pending: "待处理", accepted: "已采纳", rejected: "已忽略", conflicted: "需处理冲突" } as const;
 
-export function ContinuationResults({ projectId, planId, drafts, kind, reloadKey, loadingDrafts, draftsError, disabled, onRefresh, onFixAll, onFixIssue, onEditDraft }: {
+export function ContinuationResults({ projectId, planId, drafts, kind, reloadKey, loadingDrafts, draftsError, disabled, onRefresh, onFixAll, onFixIssue, autoRecheckAfterFix = true, onAutoRecheckChange, onEditDraft }: {
   projectId: string;
   planId: string | null;
   drafts: DraftChapterView[];
@@ -24,6 +24,8 @@ export function ContinuationResults({ projectId, planId, drafts, kind, reloadKey
   onRefresh: () => void;
   onFixAll?: () => void;
   onFixIssue?: (draftId: string, issueId: string) => void;
+  autoRecheckAfterFix?: boolean;
+  onAutoRecheckChange?: (value: boolean) => void;
   onEditDraft?: (draftId: string, draftIssues: ContinuityIssueView[]) => void;
 }) {
   const [issues, setIssues] = useState<ContinuityIssueView[]>([]);
@@ -117,10 +119,24 @@ export function ContinuationResults({ projectId, planId, drafts, kind, reloadKey
         <h2 className="font-medium">{kind === "continuity" ? "连续性检查与修订结果" : "本次草稿的记忆变化"}</h2>
         <div className="flex flex-wrap items-center gap-2">
           {kind === "continuity" && fixableIssues.length > 0 && onFixAll && (
-            <Button size="sm" disabled={disabled || waiting || Boolean(acting)} onClick={onFixAll}>
-              <Sparkles className="size-4" />
-              AI 修订全部问题章节（{fixableIssues.length} 处）
-            </Button>
+            <>
+              {onAutoRecheckChange && (
+                <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={autoRecheckAfterFix}
+                    onChange={(event) => onAutoRecheckChange(event.target.checked)}
+                    disabled={disabled || waiting || Boolean(acting)}
+                    className="size-3.5 accent-primary"
+                  />
+                  修订后自动复检
+                </label>
+              )}
+              <Button size="sm" disabled={disabled || waiting || Boolean(acting)} onClick={onFixAll}>
+                <Sparkles className="size-4" />
+                AI 修订全部问题章节（{fixableIssues.length} 处）
+              </Button>
+            </>
           )}
           {kind === "memory" && pendingProposals.length > 0 && (
             <Button size="sm" disabled={disabled || waiting || Boolean(acting)} onClick={() => void acceptAllScoped()}>

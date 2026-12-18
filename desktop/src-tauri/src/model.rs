@@ -182,6 +182,8 @@ fn truncation_error(task: &str, empty_content: bool) -> &'static str {
     match (task, empty_content) {
         ("draft", true) => "模型输出达到长度上限，未返回本章正文。请重试，或在模型配置中切换输出上限更高的模型（若使用推理模型，请关闭思考模式后重试）。",
         ("draft", false) => "模型输出达到长度上限，本章草稿被截断。请重试，或在模型配置中切换输出上限更高的模型（若使用推理模型，请关闭思考模式后重试）。",
+        ("continuity-fix", true) => "模型输出达到长度上限，未返回修订后的正文。请重试，或切换输出上限更高的模型。",
+        ("continuity-fix", false) => "模型输出达到长度上限，修订后的正文被截断，已保留原草稿。请重试，或切换输出上限更高的模型。",
         ("outline", _) => "章纲输出达到模型长度上限，未保存不完整的章纲。请缩短每章概要，或使用输出上限更高的模型。",
         ("chapter-extract-v2", true) => "模型输出达到长度上限，未返回正文。请减小每批章节数或缩小任务范围。",
         ("chapter-extract-v2", false) => "模型输出达到长度上限，任务被截断。请减小每批章节数或缩小任务范围。",
@@ -211,7 +213,7 @@ fn request_inner(
     let deepseek_like = official_deepseek || is_deepseek_model(&profile.model);
     let (initial_tokens, retry_tokens) = match task {
         "outline" => outline_output_limits(profile, official_deepseek, max_tokens),
-        "draft" => (
+        "draft" | "continuity-fix" => (
             max_tokens,
             if deepseek_like {
                 max_tokens.max(16_384)
@@ -222,7 +224,18 @@ fn request_inner(
         _ if deepseek_like => (max_tokens.max(8192), max_tokens.max(16_384)),
         _ => (max_tokens, max_tokens.max(8192)),
     };
-    let mut disable_thinking = false;
+    // 仅对官方 DeepSeek 非纯推理模型在结构化抽取/检查任务上首轮关闭思考，避免未知字段导致第三方网关 400。
+    let is_pure_reasoner = profile.model.to_ascii_lowercase().contains("reasoner");
+    let mut disable_thinking = official_deepseek
+        && !is_pure_reasoner
+        && matches!(
+            task,
+            "chapter-extract"
+                | "chapter-extract-v2"
+                | "targeted-understanding"
+                | "continuity-check"
+                | "draft-memory"
+        );
     let mut thinking_fallback_used = false;
     let mut effective_max_tokens = initial_tokens;
     let mut last_error = String::new();
@@ -275,7 +288,6 @@ fn request_inner(
         let text = text_result.map_err(|e| format!("读取模型响应失败：{e}"))?;
         if !status.is_success() {
             if disable_thinking
-                && !official_deepseek
                 && !thinking_fallback_used
                 && matches!(status.as_u16(), 400 | 422)
             {
@@ -298,6 +310,7 @@ fn request_inner(
             let instruction = match task {
                 "outline" => "保留原要求的本篇范围、指定章数和原著对照关系。精简每章概要和关键节拍，去掉解释与重复描述。直接返回完整的章纲 JSON，不写正文。",
                 "draft" => "请精简思考，将本章正文严格控制在 1800–3000 字（不含空白），直接输出完整且合法的 JSON 对象 {\"title\":string,\"content\":string}，不要输出任何额外说明。",
+                "continuity-fix" => "请精简思考，直接基于原草稿定向修订矛盾并保持完整篇幅，输出完整且合法的 JSON 对象 {\"title\":string,\"content\":string}，不要输出任何额外说明。",
                 _ => "请精简思考与表述，只保留关键结论并控制条目精简，直接输出完整且合法的 JSON 对象，不要输出额外解释。",
             };
             messages[1]["content"] = json!(format!(
