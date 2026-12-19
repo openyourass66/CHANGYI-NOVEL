@@ -437,7 +437,22 @@ fn save_creation_settings(db: &mut Connection, project_id: &str, body: &Value) -
         branch_mode,
         workflow,
     )?;
-    let response = get_creation_settings(&tx, project_id)?;
+    let mut response = get_creation_settings(&tx, project_id)?;
+    if let Some(edit) = body.get("plan") {
+        let plan_id = edit["id"].as_str().ok_or("请选择要修改的方向。")?;
+        let version = edit["version"].as_i64().ok_or("缺少方向版本。")?;
+        let summary = edit.get("summary").ok_or("缺少方向蓝图。")?;
+        response["plan"] = update_plan_in_transaction(
+            &tx,
+            project_id,
+            plan_id,
+            &json!({
+                "expectedVersion": version,
+                "summary": summary,
+                "creationRequirement": requirement,
+            }),
+        )?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(response)
 }
@@ -1006,6 +1021,31 @@ mod tests {
         )
         .unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn creation_and_plan_edits_commit_or_roll_back_together() {
+        let (_dir, mut db) = test_project();
+        let current = create_plan(&mut db, "project", &json!({"summary": "旧蓝图"})).unwrap();
+        let edit = json!({
+            "id": current["id"], "version": current["version"], "summary": "新蓝图"
+        });
+        let saved = save_creation_settings(
+            &mut db,
+            "project",
+            &json!({"requirement": "保持视角", "plan": edit}),
+        )
+        .unwrap();
+        assert_eq!(saved["plan"]["summary"], "新蓝图");
+        assert_eq!(saved["plan"]["creationRequirement"], "保持视角");
+        let stale = json!({"requirement": "过期修改", "maxChaptersPerRun": 9, "plan": edit});
+        assert!(save_creation_settings(&mut db, "project", &stale).is_err());
+        let actual = get_creation_settings(&db, "project").unwrap();
+        assert_eq!(actual["creation"], saved["creation"]);
+        assert_eq!(
+            plan(&db, "project", current["id"].as_str().unwrap()).unwrap(),
+            saved["plan"]
+        );
     }
 
     #[test]

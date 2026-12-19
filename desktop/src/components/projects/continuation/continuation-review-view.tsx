@@ -1,15 +1,31 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "@/compat/link";
-import { Check, RefreshCw, ShieldCheck, Sparkles } from "lucide-react";
+import {
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { notify } from "@/components/operation-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { ISSUE_SEVERITY, ISSUE_STATUS, MEMORY_CATEGORY, type IssueStatus } from "@/lib/domain";
 import type { ContinuityIssueView, DraftChapterView } from "@/lib/continuation-view";
 import type { MemoryEntryView } from "@/lib/memory-view";
 import type { ProposalView } from "@/lib/ai/types";
+import { cn } from "@/lib/utils";
 
 export function ContinuationReviewView({
   projectId,
@@ -43,12 +59,31 @@ export function ContinuationReviewView({
   onRefresh: () => void;
 }) {
   const [acting, setActing] = useState<string | null>(null);
+  const openIssues = useMemo(
+    () => issues.filter((i) => i.status === "open" || i.status === "accepted"),
+    [issues],
+  );
+  const errorIssues = useMemo(
+    () => openIssues.filter((i) => i.severity === "error"),
+    [openIssues],
+  );
+  const [selectedFilter, setFilter] = useState<"errors" | "all" | null>(null);
+  const filter = selectedFilter ?? (errorIssues.length > 0 || openIssues.length > 8 ? "errors" : "all");
+  const [showLimit, setShowLimit] = useState(12);
 
-  const openIssues = issues.filter((i) => i.status === "open" || i.status === "accepted");
-  const errorIssues = openIssues.filter((i) => i.severity === "error");
+  const visibleIssues = useMemo(() => {
+    const base =
+      filter === "errors"
+        ? issues.filter((i) => i.severity === "error" && i.status !== "ignored")
+        : issues;
+    return base;
+  }, [filter, issues]);
+
   const arcSummaries = branchMemories.filter((m) => m.category === "summary");
-  const otherBranchMemories = branchMemories.filter((m) => m.category !== "summary");
-  const pendingProposals = proposals.filter((p) => p.state === "pending" || p.state === "conflicted");
+  const otherBranchCount = branchMemories.length - arcSummaries.length;
+  const pendingProposals = proposals.filter(
+    (p) => p.state === "pending" || p.state === "conflicted",
+  );
 
   function draftLabel(draftId: string | null) {
     const d = drafts.find((item) => item.id === draftId);
@@ -102,7 +137,7 @@ export function ContinuationReviewView({
         const data = (await res.json()) as { error?: string };
         throw new Error(data.error ?? "批量采纳失败");
       }
-      notify.success("已采纳本方向全部无冲突记忆提案");
+      notify.success("已采纳全部无冲突记忆提案");
       onRefresh();
     } catch (e) {
       notify.error(e instanceof Error ? e.message : "批量采纳失败");
@@ -113,176 +148,230 @@ export function ContinuationReviewView({
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      {/* Left: Continuity Issues */}
-      <div className="space-y-4 rounded-xl border bg-card p-4 sm:p-5 lg:col-span-7">
+      {/* Left: Focused Continuity Review */}
+      <div className="space-y-3 rounded-xl border bg-card p-4 lg:col-span-7">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold">批量轻量硬伤审查</h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              只标明确事实/设定/人物认知冲突，默认仅自动修严重硬伤（error），轻微提示由你按需决定。
-            </p>
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold">硬伤审查</h2>
+            <div className="flex rounded-md border bg-muted/40 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setFilter("errors")}
+                className={cn(
+                  "rounded px-2 py-0.5 transition-colors",
+                  filter === "errors"
+                    ? "bg-background font-medium text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                严重矛盾 {errorIssues.length}
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilter("all")}
+                className={cn(
+                  "rounded px-2 py-0.5 transition-colors",
+                  filter === "all"
+                    ? "bg-background font-medium text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                全部提示 {openIssues.length}
+              </button>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {openIssues.length > 0 && (
+
+          <div className="flex items-center gap-1.5">
+            {errorIssues.length > 0 && (
               <Button size="sm" disabled={disabled || Boolean(acting)} onClick={onFixAll}>
                 <Sparkles className="size-3.5" />
-                AI 修订全部（{errorIssues.length > 0 ? `${errorIssues.length} 处严重` : `${openIssues.length} 处`}）
+                AI 修订严重矛盾（{errorIssues.length}）
               </Button>
             )}
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={disabled || drafts.length === 0}
-              onClick={onRunCheck}
-            >
-              <RefreshCw className="size-3.5" />
-              重新体检
-            </Button>
-            {drafts.length >= 2 && (
+            {drafts.length >= 2 ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" size="sm" disabled={disabled}>
+                    <RefreshCw className="size-3.5" />
+                    重新体检
+                    <ChevronDown className="size-3 opacity-60" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={onRunCheck}>
+                    <RefreshCw className="size-4" />
+                    批量轻量复检
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={onRunFullArcCheck}>
+                    <ShieldCheck className="size-4" />
+                    全篇通查（因果与伏笔）
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
               <Button
                 variant="outline"
                 size="sm"
-                disabled={disabled}
-                onClick={onRunFullArcCheck}
+                disabled={disabled || drafts.length === 0}
+                onClick={onRunCheck}
               >
-                <ShieldCheck className="size-3.5" />
-                全篇通查
+                <RefreshCw className="size-3.5" />
+                重新体检
               </Button>
             )}
           </div>
         </div>
 
-        {issues.length === 0 ? (
-          <div className="rounded-lg border border-dashed py-10 text-center text-xs text-muted-foreground">
-            {drafts.length === 0
-              ? "生成草稿后，系统会在此展示连续性硬伤审查结果。"
-              : "当前方向暂未发现待处理的连续性矛盾。"}
+        {visibleIssues.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed py-10 text-center">
+            <CheckCircle2 className="size-6 text-success" />
+            <p className="text-sm font-medium">
+              {drafts.length === 0
+                ? "生成草稿后将在此展示审查结果"
+                : filter === "errors"
+                  ? "未发现严重事实矛盾"
+                  : "暂无待处理问题"}
+            </p>
+            {filter === "errors" && openIssues.length > 0 && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-xs text-muted-foreground"
+                onClick={() => setFilter("all")}
+              >
+                另有 {openIssues.length} 条轻微提示，点击按需查看
+              </Button>
+            )}
           </div>
         ) : (
-          <div className="space-y-3">
-            {issues.map((issue) => {
+          <div className="space-y-2.5">
+            {visibleIssues.slice(0, showLimit).map((issue) => {
               const isResolved = issue.status === "resolved" || issue.status === "ignored";
               const isError = issue.severity === "error";
               return (
                 <article
                   key={issue.id}
-                  className={
-                    isResolved
-                      ? "space-y-2.5 rounded-lg border bg-background/50 p-4 opacity-55"
-                      : isError
-                        ? "space-y-2.5 rounded-lg border border-destructive/40 bg-background p-4"
-                        : "space-y-2.5 rounded-lg border bg-background p-4"
-                  }
+                  className={cn(
+                    "space-y-2 rounded-lg border bg-background p-3.5",
+                    isResolved && "opacity-55",
+                    !isResolved && isError && "border-destructive/40",
+                  )}
                 >
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="text-sm font-semibold">{draftLabel(issue.draftId)}</span>
-                    <Badge
-                      variant="outline"
-                      className={
-                        isError
-                          ? "border-destructive/40 bg-destructive/10 text-destructive"
-                          : "border-warning/40 bg-warning/10 text-warning"
-                      }
-                    >
-                      {ISSUE_SEVERITY[issue.severity] ?? issue.severity} · {issue.category}
-                    </Badge>
-                    <Badge variant="secondary">
-                      {ISSUE_STATUS[issue.status] ?? issue.status}
-                    </Badge>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="font-semibold">{draftLabel(issue.draftId)}</span>
+                      <Badge
+                        variant="outline"
+                        className={
+                          isError
+                            ? "border-destructive/40 bg-destructive/10 text-destructive"
+                            : "border-warning/40 bg-warning/10 text-warning"
+                        }
+                      >
+                        {ISSUE_SEVERITY[issue.severity] ?? issue.severity} · {issue.category}
+                      </Badge>
+                      {isResolved && (
+                        <Badge variant="secondary">
+                          {ISSUE_STATUS[issue.status] ?? issue.status}
+                        </Badge>
+                      )}
+                    </div>
+                    {!isResolved && (
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          title="标为已解决"
+                          aria-label="标为已解决"
+                          disabled={Boolean(acting)}
+                          onClick={() => void updateIssueStatus(issue.id, "resolved")}
+                        >
+                          <Check className="size-3.5 text-muted-foreground" />
+                        </Button>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          title="忽略"
+                          aria-label="忽略"
+                          disabled={Boolean(acting)}
+                          onClick={() => void updateIssueStatus(issue.id, "ignored")}
+                        >
+                          <X className="size-3.5 text-muted-foreground" />
+                        </Button>
+                      </div>
+                    )}
                   </div>
 
-                  <p className="text-sm leading-relaxed">{issue.description}</p>
+                  <p className="text-xs leading-relaxed text-foreground sm:text-sm">
+                    {issue.description}
+                  </p>
 
                   {issue.evidence.length > 0 && (
-                    <div className="space-y-1 border-l-2 border-border pl-3 text-xs text-muted-foreground">
-                      {issue.evidence.slice(0, 3).map((ev, i) => (
-                        <div key={i}>
+                    <div className="space-y-1 border-l-2 border-border pl-2.5 text-xs text-muted-foreground">
+                      {issue.evidence.slice(0, 2).map((ev, i) => (
+                        <div key={i} className="truncate">
                           {ev.kind === "memory" && ev.entryId ? (
-                            <span>
-                              <strong className="text-foreground">记忆依据：</strong>
-                              <Link
-                                href={`/projects/${projectId}/memory?entry=${encodeURIComponent(ev.entryId)}`}
-                                className="text-primary underline-offset-2 hover:underline"
-                              >
-                                {ev.excerpt || "查看关联记忆条目"}
-                              </Link>
-                            </span>
+                            <Link
+                              href={`/projects/${projectId}/memory?entry=${encodeURIComponent(ev.entryId)}`}
+                              className="text-primary underline-offset-2 hover:underline"
+                            >
+                              {ev.excerpt || "查看关联记忆条目"}
+                            </Link>
                           ) : (
-                            <span>
-                              <strong className="text-foreground">
-                                {ev.kind === "draft" ? "草稿原句：" : "原文依据："}
-                              </strong>
-                              {ev.excerpt}
-                            </span>
+                            <span>{ev.excerpt}</span>
                           )}
                         </div>
                       ))}
                     </div>
                   )}
 
-                  {!isResolved && (
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      {issue.draftId && (
-                        <Button
-                          size="sm"
-                          variant={isError ? "default" : "secondary"}
-                          className="h-7 px-2.5 text-xs"
-                          disabled={disabled || Boolean(acting)}
-                          onClick={() => onFixIssue(issue.draftId!, issue.id)}
-                        >
-                          AI 修订本章
-                        </Button>
-                      )}
-                      {issue.draftId && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-7 px-2.5 text-xs"
-                          onClick={() => onJumpToDraft(issue.draftId!)}
-                        >
-                          去正文手改
-                        </Button>
-                      )}
+                  {!isResolved && issue.draftId && (
+                    <div className="flex items-center gap-2 pt-0.5">
                       <Button
                         size="sm"
-                        variant="outline"
+                        variant={isError ? "default" : "secondary"}
                         className="h-7 px-2.5 text-xs"
-                        disabled={Boolean(acting)}
-                        onClick={() => void updateIssueStatus(issue.id, "resolved")}
+                        disabled={disabled || Boolean(acting)}
+                        onClick={() => onFixIssue(issue.draftId!, issue.id)}
                       >
-                        标为已解决
+                        AI 修订本章
                       </Button>
                       <Button
                         size="sm"
                         variant="ghost"
                         className="h-7 px-2.5 text-xs text-muted-foreground"
-                        disabled={Boolean(acting)}
-                        onClick={() => void updateIssueStatus(issue.id, "ignored")}
+                        onClick={() => onJumpToDraft(issue.draftId!)}
                       >
-                        忽略
+                        去正文手改
                       </Button>
                     </div>
                   )}
                 </article>
               );
             })}
+
+            {visibleIssues.length > showLimit && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="w-full text-xs"
+                onClick={() => setShowLimit((n) => n + 20)}
+              >
+                展开更多（还有 {visibleIssues.length - showLimit} 条）
+              </Button>
+            )}
           </div>
         )}
       </div>
 
-      {/* Right: Rolling Arc Summaries & Branch Memory Increments */}
-      <div className="space-y-4 rounded-xl border bg-card p-4 sm:p-5 lg:col-span-5">
+      {/* Right: Concise Rolling Arc Summary & Pending Proposals Only */}
+      <div className="space-y-4 rounded-xl border bg-card p-4 lg:col-span-5">
         <div className="flex items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold">滚动卷摘要与本轮记忆沉淀</h2>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              每轮仅 1 次批量总结，写到上百章也不遗忘、不膨胀。
-            </p>
-          </div>
+          <h2 className="text-sm font-semibold">卷摘要与记忆沉淀</h2>
           <Button
-            variant="secondary"
+            variant="outline"
             size="sm"
-            className="shrink-0 text-xs"
+            className="h-7 px-2.5 text-xs"
             disabled={disabled || drafts.length === 0}
             onClick={onRunDistillMemory}
           >
@@ -292,16 +381,13 @@ export function ContinuationReviewView({
 
         {/* Rolling Arc Summaries */}
         <div className="space-y-2">
-          <div className="text-xs font-semibold text-muted-foreground">
-            本方向卷摘要（{arcSummaries.length}）
-          </div>
           {arcSummaries.length === 0 ? (
             <div className="rounded-lg border border-dashed p-3.5 text-xs text-muted-foreground">
-              每轮续写收尾后，系统会自动浓缩生成 ~250 字的卷摘要并固定于此。
+              每轮续写结束后会自动生成约 250 字的卷摘要，用于长篇上下文记忆。
             </div>
           ) : (
-            arcSummaries.map((item) => (
-              <div key={item.id} className="space-y-1.5 rounded-lg border bg-background p-3.5">
+            arcSummaries.slice(0, 3).map((item) => (
+              <div key={item.id} className="space-y-1 rounded-lg border bg-background p-3">
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-semibold">{item.title}</span>
                   <span className="text-muted-foreground">
@@ -314,11 +400,11 @@ export function ContinuationReviewView({
           )}
         </div>
 
-        {/* Pending Memory Proposals */}
+        {/* Pending Memory Proposals (Only shown when there are pending items!) */}
         {pendingProposals.length > 0 && (
           <div className="space-y-2 border-t pt-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-muted-foreground">
+              <span className="text-xs font-semibold">
                 待审阅记忆变化（{pendingProposals.length}）
               </span>
               <Button
@@ -332,7 +418,7 @@ export function ContinuationReviewView({
                 全部采纳
               </Button>
             </div>
-            <div className="max-h-60 space-y-2 overflow-y-auto">
+            <div className="max-h-64 space-y-2 overflow-y-auto">
               {pendingProposals.map((p) => (
                 <div key={p.id} className="space-y-1.5 rounded-lg border bg-background p-3 text-xs">
                   <div className="flex items-center justify-between gap-2">
@@ -370,36 +456,18 @@ export function ContinuationReviewView({
           </div>
         )}
 
-        {/* Latest Branch Memory Increments */}
-        <div className="space-y-2 border-t pt-3">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold text-muted-foreground">
-              本分支已沉淀记忆（{otherBranchMemories.length}）
-            </span>
-            <Link
-              href={`/projects/${projectId}/memory`}
-              className="text-primary underline-offset-2 hover:underline"
-            >
-              打开故事记忆 →
-            </Link>
-          </div>
-          {otherBranchMemories.length === 0 ? (
-            <p className="text-xs text-muted-foreground">暂无本分支新增的人物/时间线/悬念记录。</p>
-          ) : (
-            <div className="max-h-64 space-y-2 overflow-y-auto">
-              {otherBranchMemories.slice(0, 8).map((m) => (
-                <div key={m.id} className="space-y-1 rounded-lg border bg-background p-3 text-xs">
-                  <div className="flex items-center gap-1.5">
-                    <span className="rounded bg-secondary px-1.5 py-0.5 text-[11px]">
-                      {MEMORY_CATEGORY[m.category as keyof typeof MEMORY_CATEGORY] ?? m.category}
-                    </span>
-                    <span className="font-medium">{m.title}</span>
-                  </div>
-                  <p className="line-clamp-2 text-muted-foreground">{m.content}</p>
-                </div>
-              ))}
-            </div>
-          )}
+        {/* Single Clean Link to Story Memory instead of repeating 109 cards */}
+        <div className="flex items-center justify-between rounded-lg border bg-muted/30 px-3.5 py-2.5 text-xs">
+          <span className="text-muted-foreground">
+            本分支已沉淀 <strong className="text-foreground">{otherBranchCount}</strong> 条核心记忆
+          </span>
+          <Link
+            href={`/projects/${projectId}/memory`}
+            className="inline-flex items-center gap-1 font-medium text-primary underline-offset-2 hover:underline"
+          >
+            在故事记忆中管理
+            <ArrowRight className="size-3.5" />
+          </Link>
         </div>
       </div>
     </div>

@@ -5,14 +5,20 @@ import {
   AlertTriangle,
   Download,
   FileText,
+  MoreHorizontal,
   Pencil,
   Play,
   RotateCcw,
   Sparkles,
 } from "lucide-react";
 import { notify } from "@/components/operation-prompt";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
 import type {
   ContinuityIssueView,
@@ -30,7 +36,6 @@ export function ContinuationDraftsView({
   loading,
   error,
   disabled,
-  coreMemoryFirst,
   focusDraftId,
   onClearFocusDraft,
   onRegenerateDraft,
@@ -48,7 +53,6 @@ export function ContinuationDraftsView({
   loading: boolean;
   error: string | null;
   disabled: boolean;
-  coreMemoryFirst: boolean;
   focusDraftId: string | null;
   onClearFocusDraft: () => void;
   onRegenerateDraft: (draft: DraftChapterView) => void;
@@ -82,10 +86,18 @@ export function ContinuationDraftsView({
     [drafts, selectedId],
   );
 
-  const openIssuesByDraft = useMemo(() => {
+  // 只对严重矛盾（error）打红点提示，避免轻微 warning 铺满整列目录
+  const errorIssuesByDraft = useMemo(() => {
     const map = new Map<string, ContinuityIssueView[]>();
     for (const issue of issues) {
-      if (!issue.draftId || issue.status === "resolved" || issue.status === "ignored") continue;
+      if (
+        !issue.draftId ||
+        issue.severity !== "error" ||
+        issue.status === "resolved" ||
+        issue.status === "ignored"
+      ) {
+        continue;
+      }
       const list = map.get(issue.draftId) ?? [];
       list.push(issue);
       map.set(issue.draftId, list);
@@ -104,8 +116,7 @@ export function ContinuationDraftsView({
     [plan.outline, writtenIndices],
   );
 
-  const activeIssues = activeDraft ? openIssuesByDraft.get(activeDraft.id) ?? [] : [];
-  const activeErrorCount = activeIssues.filter((i) => i.severity === "error").length;
+  const activeErrors = activeDraft ? errorIssuesByDraft.get(activeDraft.id) ?? [] : [];
 
   function enterEdit(draft: DraftChapterView) {
     setEditTitle(draft.title ?? "");
@@ -171,8 +182,8 @@ export function ContinuationDraftsView({
           <h2 className="text-base font-medium">当前方向还没有正文草稿</h2>
           <p className="max-w-md text-xs text-muted-foreground">
             {plan.outline.length > 0
-              ? `本方向已有 ${plan.outline.length} 章章纲，点击「生成缺失草稿」或「开始自动续写」即可开始出稿。`
-              : "点击「开始自动续写」，系统将自动按每轮 4–6 章排章纲、写正文、批量审查并沉淀记忆。"}
+              ? `已有 ${plan.outline.length} 章章纲，可直接补写正文或启动自动续写。`
+              : "点击「开始自动续写」，系统将自动排章纲、写正文并沉淀记忆。"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -193,75 +204,67 @@ export function ContinuationDraftsView({
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-      {/* Left Chapter Directory */}
-      <aside className="flex flex-col justify-between space-y-3 rounded-xl border bg-card p-3 lg:col-span-3">
-        <div className="space-y-2">
-          <div className="flex items-center justify-between border-b px-1 pb-2 text-xs">
-            <span className="font-semibold text-muted-foreground">
-              本方向章节（{drafts.length}/{Math.max(drafts.length, plan.outline.length)}）
-            </span>
-            <span className="font-mono text-muted-foreground tabular-nums">
-              {totalWords.toLocaleString()} 字
-            </span>
-          </div>
-
-          <div className="max-h-[54vh] space-y-1 overflow-y-auto pr-0.5">
-            {drafts.map((draft) => {
-              const words = draft.content.replace(/\s+/g, "").length;
-              const dIssues = openIssuesByDraft.get(draft.id) ?? [];
-              const hasErr = dIssues.some((i) => i.severity === "error");
-              const isSelected = activeDraft?.id === draft.id;
-              return (
-                <button
-                  key={draft.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedId(draft.id);
-                    setEditing(false);
-                  }}
-                  className={cn(
-                    "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
-                    isSelected
-                      ? "bg-accent font-semibold text-accent-foreground"
-                      : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                  )}
-                >
-                  <span className="truncate">
-                    第 {draft.chapterNumber ?? draft.index} 章 · {draft.title || "（无标题）"}
-                  </span>
-                  {dIssues.length > 0 ? (
-                    <span
-                      className={cn(
-                        "size-2 shrink-0 rounded-full",
-                        hasErr ? "bg-destructive" : "bg-warning",
-                      )}
-                      title={`有 ${dIssues.length} 处待处理审查问题`}
-                    />
-                  ) : (
-                    <span className="shrink-0 font-mono text-[11px] opacity-70 tabular-nums">
-                      {words}字
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-
-            {pendingOutline.map((item) => (
-              <div
-                key={`pending-${item.index}`}
-                className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs text-muted-foreground/60"
-              >
-                <span className="truncate">
-                  第 {item.chapterNumber ?? item.index} 章 · {item.title}
-                </span>
-                <span className="shrink-0 text-[11px]">待写</span>
-              </div>
-            ))}
-          </div>
+      {/* Left Clean Chapter List */}
+      <aside className="flex flex-col rounded-xl border bg-card p-3 lg:col-span-3">
+        <div className="mb-2 flex items-center justify-between border-b px-1 pb-2 text-xs text-muted-foreground">
+          <span className="font-medium">
+            章节目录（{drafts.length}）
+          </span>
+          <span className="font-mono tabular-nums">{totalWords.toLocaleString()} 字</span>
         </div>
 
-        <div className="space-y-2 border-t pt-2.5">
-          {pendingOutline.length > 0 && (
+        <div className="max-h-[64vh] space-y-0.5 overflow-y-auto pr-0.5">
+          {drafts.map((draft) => {
+            const words = draft.content.replace(/\s+/g, "").length;
+            const hasErr = (errorIssuesByDraft.get(draft.id)?.length ?? 0) > 0;
+            const isSelected = activeDraft?.id === draft.id;
+            return (
+              <button
+                key={draft.id}
+                type="button"
+                onClick={() => {
+                  setSelectedId(draft.id);
+                  setEditing(false);
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors",
+                  isSelected
+                    ? "bg-accent font-semibold text-accent-foreground"
+                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                )}
+              >
+                <span className="truncate">
+                  第 {draft.chapterNumber ?? draft.index} 章 · {draft.title || "（无标题）"}
+                </span>
+                {hasErr ? (
+                  <span
+                    className="size-2 shrink-0 rounded-full bg-destructive"
+                    title="有严重事实矛盾"
+                  />
+                ) : (
+                  <span className="shrink-0 font-mono text-[11px] opacity-60 tabular-nums">
+                    {words}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+
+          {pendingOutline.map((item) => (
+            <div
+              key={`pending-${item.index}`}
+              className="flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-muted-foreground/55"
+            >
+              <span className="truncate">
+                第 {item.chapterNumber ?? item.index} 章 · {item.title}
+              </span>
+              <span className="shrink-0 text-[11px]">待写</span>
+            </div>
+          ))}
+        </div>
+
+        {pendingOutline.length > 0 && (
+          <div className="mt-2 border-t pt-2">
             <Button
               variant="outline"
               size="sm"
@@ -270,51 +273,31 @@ export function ContinuationDraftsView({
               onClick={onGenerateMissingDrafts}
             >
               <Sparkles className="size-3.5" />
-              补写剩余 {pendingOutline.length} 章正文
+              补写剩余 {pendingOutline.length} 章
             </Button>
-          )}
-          {onExportText && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="w-full text-xs text-muted-foreground"
-              onClick={() => void handleExport()}
-            >
-              <Download className="size-3.5" />
-              导出本方向 TXT
-            </Button>
-          )}
-          {coreMemoryFirst && (
-            <div className="rounded-lg bg-secondary/60 p-2.5 text-[11px] leading-relaxed text-muted-foreground">
-              <div className="font-medium text-foreground">恒定上下文窗口已启用</div>
-              <div>每章约 8k–12k 字高纯度输入（红线 + 文风 + 核心记忆 + 卷摘要 + 近 1–2 章），长篇不涨 Token。</div>
-            </div>
-          )}
-        </div>
+          </div>
+        )}
       </aside>
 
-      {/* Right Reading & Editing Surface */}
+      {/* Right Distraction-Free Reading & Editing Surface */}
       {activeDraft && (
         <div className="flex flex-col rounded-xl border bg-card lg:col-span-9">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-3">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-semibold">
                   第 {activeDraft.chapterNumber ?? activeDraft.index} 章 ·{" "}
                   {activeDraft.title || "（无标题）"}
                 </h2>
-                {activeIssues.length > 0 && (
-                  <Badge
-                    variant="outline"
-                    className={
-                      activeErrorCount > 0
-                        ? "border-destructive/40 bg-destructive/10 text-destructive"
-                        : "border-warning/40 bg-warning/10 text-warning"
-                    }
+                {activeErrors.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpToReview(activeDraft.id)}
+                    className="inline-flex items-center gap-1 rounded-full bg-destructive/10 px-2 py-0.5 text-xs text-destructive hover:bg-destructive/15"
                   >
-                    <AlertTriangle className="mr-1 size-3" />
-                    {activeIssues.length} 处审查待核对
-                  </Badge>
+                    <AlertTriangle className="size-3" />
+                    {activeErrors.length} 处严重矛盾
+                  </button>
                 )}
               </div>
               <p className="mt-0.5 text-xs text-muted-foreground">
@@ -323,27 +306,7 @@ export function ContinuationDraftsView({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {activeIssues.length > 0 && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="border-destructive/40 text-xs text-destructive hover:bg-destructive/10"
-                  onClick={() => onJumpToReview(activeDraft.id)}
-                >
-                  查看本章审查问题
-                </Button>
-              )}
-              <Button
-                variant="outline"
-                size="sm"
-                className="text-xs"
-                disabled={disabled || editing}
-                onClick={() => onRegenerateDraft(activeDraft)}
-              >
-                <RotateCcw className="size-3.5" />
-                重新生成本章
-              </Button>
+            <div className="flex items-center gap-1.5">
               <Button
                 variant="secondary"
                 size="sm"
@@ -357,6 +320,28 @@ export function ContinuationDraftsView({
                 <Pencil className="size-3.5" />
                 {editing ? "返回阅读" : "编辑正文"}
               </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon-sm" aria-label="本章更多操作">
+                    <MoreHorizontal className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem
+                    disabled={disabled || editing}
+                    onSelect={() => onRegenerateDraft(activeDraft)}
+                  >
+                    <RotateCcw className="size-4" />
+                    重新生成本章
+                  </DropdownMenuItem>
+                  {onExportText && (
+                    <DropdownMenuItem onSelect={() => void handleExport()}>
+                      <Download className="size-4" />
+                      导出本方向 TXT
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
           </div>
 

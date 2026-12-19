@@ -16,12 +16,14 @@ import type { RunPreview } from "@/lib/ai/preview";
 export function CloudAuthorizeDialog({
   open,
   preview,
+  requestRange,
   authorizing,
   onOpenChange,
   onConfirm,
 }: {
   open: boolean;
   preview: RunPreview | null;
+  requestRange?: { min: number; max: number };
   authorizing: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
@@ -68,9 +70,11 @@ export function CloudAuthorizeDialog({
                 {preview.unitCount} {preview.unitLabel}
                 {(preview.requestCount ?? preview.unitCount) > 1 ? (
                   <>
-                    {" · "}共 {preview.requestCount ?? preview.unitCount} 次请求
+                    {" · "}{requestRange
+                      ? `本次预计共 ${requestRange.min}–${requestRange.max} 次请求`
+                      : `共 ${preview.requestCount ?? preview.unitCount} 次请求`}
                     <span className="text-muted-foreground">
-                      （单次平均约 {preview.avgPromptChars ?? Math.round(preview.estimatedPromptChars / Math.max(1, preview.requestCount ?? preview.unitCount))} 字，累计约 {preview.estimatedPromptChars} 字）
+                      （{requestRange && "按预计上限计算，"}单次平均约 {preview.avgPromptChars ?? Math.round(preview.estimatedPromptChars / Math.max(1, preview.requestCount ?? preview.unitCount))} 字，累计约 {preview.estimatedPromptChars} 字）
                     </span>
                   </>
                 ) : (

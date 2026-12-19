@@ -53,6 +53,7 @@ export function completionSound() {
 }
 function terminal(w: Workflow) { return ["done", "failed", "stalled"].includes(w.status); }
 function message(w: Workflow) {
+  if (w.status === "paused") return "任务已暂停，进度已保留";
   if (w.status === "stalled") return "任务已中断，可继续未完成部分";
   if (w.status === "failed") return w.error || w.run?.error || "任务未能完成，请处理后继续";
   if (w.kind === "continue") {
@@ -136,7 +137,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
       {[...visible, ...single].map((w) => <WorkflowProgressCard key={w.id} workflow={w} message={message(w)}>
           {w.workId && <Button asChild variant="outline" size="sm"><Link to={`/works/${w.workId}`}>开始阅读</Link></Button>}
           {w.kind !== "single" && w.status === "running" && <Button variant="outline" size="sm" onClick={() => void action(w, "cancel")}>停止后续任务</Button>}
-          {w.kind !== "single" && ["failed", "stalled"].includes(w.status) && <><Button size="sm" onClick={() => void action(w, "resume")}>继续未完成部分</Button><Button variant="outline" size="sm" onClick={() => void action(w, "cancel")}>结束此流程</Button></>}
+          {w.kind !== "single" && ["paused", "failed", "stalled"].includes(w.status) && <><Button size="sm" onClick={() => void action(w, "resume")}>继续未完成部分</Button><Button variant="outline" size="sm" onClick={() => void action(w, "cancel")}>结束此流程</Button></>}
           {terminal(w) && <Button variant="ghost" size="sm" onClick={() => { setDismissed((old) => [...old, `${w.id}:${w.status}:${w.updatedAt}`]); setNotices((old) => old.filter((n) => n.id !== w.id)); }}>收起提醒</Button>}
           {terminal(w) && <Button asChild variant="ghost" size="sm"><Link to={`/projects/${w.projectId}/${w.kind === "understand" || ["chapter-extract","range-understanding","targeted-understanding","book-synthesis","style-sample"].includes(w.currentTask ?? "") ? "memory" : "continuation"}`}>查看结果</Link></Button>}
       </WorkflowProgressCard>)}
@@ -394,28 +395,20 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
           coreMemoryFirst: input.coreMemoryFirst ?? true,
         },
       );
-    } catch {
+    } catch (error) {
+      if (!profile.isLocal) throw error;
       estimate = buildLocalEstimate(input);
     }
 
     if (!profile.isLocal) {
-      const basePreview =
-        estimate.preview ??
-        (
-          await api<{ preview: RunPreview }>(
-            `/api/projects/${projectId}/analysis/preview`,
-            "POST",
-            { taskType: "direction", profileId: input.profileId },
-          )
-        ).preview;
+      const basePreview = estimate.preview;
+      if (!basePreview) throw new Error("无法获取自动续写的云端发送范围，请稍后重试。");
       const modeDesc =
         input.lengthMode === "auto_arc"
           ? `按蓝图自然完结本篇（每轮 4–6 章，单次安全上限 ${estimate.maxChaptersPerRun} 章）`
           : `指定续写 ${estimate.targetChapters ?? 5} 章（约 ${estimate.estimatedRounds} 轮滚动）`;
-      const callDesc =
-        input.lengthMode === "auto_arc"
-          ? `预计每轮约 ${estimate.estimatedRequestsMin}–${estimate.estimatedRequestsMax} 次请求`
-          : `预计共 ${estimate.estimatedRequestsMin}–${estimate.estimatedRequestsMax} 次请求（旧版约 ${estimate.legacyRequestsEstimate} 次）`;
+      const callDesc = basePreview.note ??
+        `本次预计共 ${estimate.estimatedRequestsMin}–${estimate.estimatedRequestsMax} 次请求，异常重试另计。`;
       const fixDesc =
         input.autoFixMode === "none"
           ? "仅标注审查问题，不自动重写"
@@ -425,7 +418,7 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
       setPreview({
         ...basePreview,
         taskLabel: "分轮滚动自动续写",
-        note: `${modeDesc}。${callDesc}，单章恒定窗口约 ${(estimate.contextCharsPerChapter / 1000).toFixed(1)}k 字。护栏：${fixDesc}；每轮 1 次批量沉淀卷摘要与核心记忆。随时可暂停并断点续跑。`,
+        note: `${modeDesc}。${callDesc}单章上下文预算约 ${(estimate.contextCharsPerChapter / 1000).toFixed(1)}k 字。${fixDesc}。${input.batchMemory === false ? "逐章提取记忆" : "每轮批量沉淀卷摘要与核心记忆"}。随时可暂停并断点续跑。`,
       });
     } else {
       setPreview(null);
@@ -465,9 +458,8 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
             <div className="flex justify-between gap-2">
               <span className="text-muted-foreground">预计请求次数</span>
               <span className="text-right font-mono font-semibold text-primary">
-                {pending.args.lengthMode === "auto_arc"
-                  ? `约 ${pending.estimate.estimatedRequestsMin}–${pending.estimate.estimatedRequestsMax} 次 / 每轮`
-                  : `约 ${pending.estimate.estimatedRequestsMin}–${pending.estimate.estimatedRequestsMax} 次（旧版约 ${pending.estimate.legacyRequestsEstimate} 次）`}
+                {pending.args.lengthMode === "auto_arc" && !pending.estimate.preview ? "每轮粗估" : "本次预计共"}
+                {` ${pending.estimate.estimatedRequestsMin}–${pending.estimate.estimatedRequestsMax} 次（重试另计）`}
               </span>
             </div>
             <div className="flex justify-between gap-2">
@@ -501,6 +493,7 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
       <CloudAuthorizeDialog
         open
         preview={preview}
+        requestRange={{ min: pending.estimate.estimatedRequestsMin, max: pending.estimate.estimatedRequestsMax }}
         authorizing={busy}
         onOpenChange={(open) => { if (!open && !busy) setPending(null); }}
         onConfirm={confirmStart}

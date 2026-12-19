@@ -26,7 +26,7 @@ export const taskLabels: Record<string, string> = {
 };
 export const continuationStages = ["direction", "outline", "draft", "continuity-check", "continuity-fix", "draft-memory"];
 
-export function workflowProgress(workflow: Workflow) {
+export function workflowProgress(workflow: AutomaticContinuationProgress & { kind: string }) {
   const steps = workflow.steps ?? [];
   const stages = workflow.kind === "continue" ? continuationStages : steps.length ? steps.map((step) => step.taskType) : [workflow.currentTask ?? ""];
   const currentTask = workflow.currentTask;

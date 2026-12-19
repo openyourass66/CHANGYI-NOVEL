@@ -159,7 +159,7 @@ export function ContinuationPanel({
       const updated = automationProgress.plan;
       setPlans((prev) => [updated, ...prev.filter((p) => p.id !== updated.id)]);
     }
-    if (automationProgress.status === "running" && automationProgress.planId) {
+    if (["running", "paused"].includes(automationProgress.status) && automationProgress.planId) {
       setSelectedPlanId(automationProgress.planId);
       setDismissedWorkflowId(null);
     }
@@ -216,13 +216,15 @@ export function ContinuationPanel({
   const runActive = taskActive || automationActive;
 
   useEffect(() => {
-    if (!targetPlanId) {
-      setDrafts([]);
-      setIssues([]);
-      setBranchMemories([]);
-      setProposals([]);
-      return;
-    }
+    setDrafts([]);
+    setIssues([]);
+    setBranchMemories([]);
+    setProposals([]);
+    setFocusDraftId(null);
+  }, [projectId, targetPlanId]);
+
+  useEffect(() => {
+    if (!targetPlanId) return;
     let active = true;
     setDraftsLoading(true);
     setDraftsError(null);
@@ -274,6 +276,13 @@ export function ContinuationPanel({
 
   const openIssueCount = useMemo(
     () => issues.filter((i) => i.status === "open" || i.status === "accepted").length,
+    [issues],
+  );
+  const errorIssueCount = useMemo(
+    () =>
+      issues.filter(
+        (i) => i.severity === "error" && (i.status === "open" || i.status === "accepted"),
+      ).length,
     [issues],
   );
 
@@ -368,7 +377,7 @@ export function ContinuationPanel({
       profileId,
       payload: {
         planId: targetPlanId,
-        severityFilter: guardrails.autoFixMode === "all" ? "all" : "error_only",
+        severityFilter: "error_only",
         autoRecheck: true,
       },
     });
@@ -431,7 +440,7 @@ export function ContinuationPanel({
     }
   }
 
-  async function handleWorkflowAction(verb: "cancel" | "resume") {
+  async function handleWorkflowAction(verb: "pause" | "resume") {
     if (!automationProgress) return;
     setWorkflowBusy(true);
     try {
@@ -444,7 +453,8 @@ export function ContinuationPanel({
   }
 
   const visibleWorkflow =
-    automationProgress && automationProgress.id !== dismissedWorkflowId
+    automationProgress && automationProgress.id !== dismissedWorkflowId &&
+    automationProgress.planId === targetPlanId
       ? automationProgress
       : null;
 
@@ -469,19 +479,13 @@ export function ContinuationPanel({
         }}
         onNewDirection={() => setDirectionEditor({ plan: null })}
         onGenerateDirections={() => void handleGenerateDirections()}
-        profiles={profiles}
-        profileId={profileId}
-        onProfileChange={setProfileId}
-        lengthMode={lengthMode}
-        onLengthModeChange={setLengthMode}
-        targetChapters={targetChapters}
-        onTargetChaptersChange={setTargetChapters}
-        maxChaptersPerRun={guardrails.maxChaptersPerRun}
+        hasProfile={Boolean(profileId)}
         subTab={subTab}
         onSubTabChange={setSubTab}
         draftCount={drafts.length}
         outlineCount={selectedPlan?.outline.length ?? 0}
-        openIssueCount={openIssueCount}
+        errorIssueCount={errorIssueCount}
+        totalOpenIssueCount={openIssueCount}
         savingWork={savingWork}
         savedWorkId={savedWork?.planId === targetPlanId ? savedWork.id : null}
         onSaveWork={() => void handleSaveWork()}
@@ -495,7 +499,7 @@ export function ContinuationPanel({
         workflow={visibleWorkflow}
         activeRun={hookRun}
         busy={busy || workflowBusy}
-        onCancelWorkflow={() => void handleWorkflowAction("cancel")}
+        onPauseWorkflow={() => void handleWorkflowAction("pause")}
         onResumeWorkflow={() => void handleWorkflowAction("resume")}
         onCancelRun={() => void cancel()}
         onResumeRun={() => void resume()}
@@ -598,7 +602,6 @@ export function ContinuationPanel({
           loading={draftsLoading}
           error={draftsError}
           disabled={runActive || busy}
-          coreMemoryFirst={guardrails.coreMemoryFirst}
           focusDraftId={focusDraftId}
           onClearFocusDraft={() => setFocusDraftId(null)}
           onRegenerateDraft={(d) => void handleRegenerateDraft(d)}
@@ -612,6 +615,7 @@ export function ContinuationPanel({
         />
       ) : subTab === "outline" ? (
         <ContinuationOutlineView
+          key={selectedPlan.id}
           projectId={projectId}
           plan={selectedPlan}
           drafts={drafts}
@@ -623,6 +627,7 @@ export function ContinuationPanel({
         />
       ) : (
         <ContinuationReviewView
+          key={selectedPlan.id}
           projectId={projectId}
           planId={selectedPlan.id}
           drafts={drafts}
@@ -644,20 +649,29 @@ export function ContinuationPanel({
       )}
 
       {/* Slide-over Creation Settings Drawer */}
-      <CreationSettingsDrawer
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        projectId={projectId}
-        plan={selectedPlan}
-        creation={creation}
-        disabled={runActive}
-        onSaved={(nextCreation, nextPlan) => {
-          setCreation(nextCreation);
-          if (nextPlan) {
-            setPlans((prev) => prev.map((p) => (p.id === nextPlan.id ? nextPlan : p)));
-          }
-        }}
-      />
+      {settingsOpen && (
+        <CreationSettingsDrawer
+          key={targetPlanId}
+          onClose={() => setSettingsOpen(false)}
+          projectId={projectId}
+          plan={selectedPlan}
+          creation={creation}
+          profiles={profiles}
+          profileId={profileId}
+          onProfileChange={setProfileId}
+          lengthMode={lengthMode}
+          onLengthModeChange={setLengthMode}
+          targetChapters={targetChapters}
+          onTargetChaptersChange={setTargetChapters}
+          disabled={runActive}
+          onSaved={(nextCreation, nextPlan) => {
+            setCreation(nextCreation);
+            if (nextPlan) {
+              setPlans((prev) => prev.map((p) => (p.id === nextPlan.id ? nextPlan : p)));
+            }
+          }}
+        />
+      )}
 
       {/* Direction Editor Dialog */}
       {directionEditor && (

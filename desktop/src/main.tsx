@@ -150,7 +150,8 @@ function Continuation() {
   const automatic = useAutoContinue(data.project.id, data.profiles);
   const workflows = useWorkflows();
   const active = workflows.some((w) => w.projectId === data.project.id && w.status === "running");
-  const progress = workflows.find((w) => w.projectId === data.project.id && w.kind === "continue" && w.status !== "canceled");
+  const continuations = workflows.filter((w) => w.projectId === data.project.id && w.kind === "continue" && w.status !== "canceled");
+  const progress = continuations.find((w) => w.status === "running") ?? continuations[0];
   const tasks: import("@/lib/ai/tasks/registry").TaskSummary[]=[
     {type:"direction",label:"生成续写方向",scope:"project",unitLabel:"项",
       description:"依据创作起点、创作要求、记忆与原文，提出 3 个差异明显的创作方向供你择一。",requirement:data.chapters.length > 0 ? null : "memory"},

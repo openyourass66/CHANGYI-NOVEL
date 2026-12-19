@@ -3,7 +3,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "@/compat/link";
 import { notify } from "@/components/operation-prompt";
-import { ArrowRight, Check, Download, Feather, Loader2, MapPin, Pencil, Plus, RotateCcw, Search, ShieldAlert, Sparkles, Trash2, TriangleAlert, X } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, Download, Feather, Loader2, MapPin, MoreHorizontal, Pencil, Plus, RotateCcw, Search, ShieldAlert, Sparkles, Trash2, TriangleAlert, X } from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -459,39 +465,53 @@ export function MemoryWorkbench({
               void load(category, query);
             }}
           />
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={styleRunning || styleBusy || chapters.length === 0}
-            onClick={() => void handleSampleStyle()}
-          >
-            {styleRunning || styleBusy ? (
-              <Loader2 className="size-4 animate-spin" aria-hidden />
-            ) : (
-              <Feather className="size-4" aria-hidden />
-            )}
-            抽样生成文风指南（1 次请求）
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setExtractDrawerOpen(true)}
-          >
-            <Sparkles className="size-4" aria-hidden />
-            AI 提取原著记忆
-          </Button>
-          <Button variant="outline" size="sm" asChild>
-            <a href={`/api/projects/${projectId}/memory/export`}>
-              <Download className="size-4" aria-hidden />
-              导出
-            </a>
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" size="sm" disabled={styleRunning || styleBusy}>
+                {styleRunning || styleBusy ? (
+                  <Loader2 className="size-4 animate-spin" aria-hidden />
+                ) : (
+                  <Sparkles className="size-4" aria-hidden />
+                )}
+                AI 提取记忆
+                <ChevronDown className="size-3.5 opacity-60" aria-hidden />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                disabled={chapters.length === 0}
+                onSelect={() => void handleSampleStyle()}
+              >
+                <Feather className="size-4" />
+                抽样生成文风指南（1 次请求）
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setExtractDrawerOpen(true)}>
+                <Sparkles className="size-4" />
+                AI 提取原著记忆（全书/区间/针对性）
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Button variant="secondary" size="sm" asChild>
             <Link href={`/projects/${projectId}/continuation`}>
-              前往续写创作
+              去续写
               <ArrowRight className="size-4" aria-hidden />
             </Link>
           </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" aria-label="更多记忆操作">
+                <MoreHorizontal className="size-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem asChild>
+                <a href={`/api/projects/${projectId}/memory/export`}>
+                  <Download className="size-4" />
+                  导出全部记忆
+                </a>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </header>
 

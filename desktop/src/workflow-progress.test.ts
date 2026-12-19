@@ -19,6 +19,15 @@ describe("automatic workflow progress", () => {
   it("never combines a previous stage's counters with the next stage", () => {
     expect(workflowProgress(snapshot({ currentTask: "continuity-check", step: 1 }))).toMatchObject({ percent: 50, done: 0, total: 0, indeterminate: true });
   });
+  it("shows the current round's stage when the backend appends more steps", () => {
+    const first = snapshot().steps!;
+    const second = snapshot({
+      round: 2, step: first.length + 1, steps: [...first, { taskType: "outline" }, ...first],
+    });
+    expect(workflowProgress(second)).toMatchObject({
+      currentIndex: 2, completed: 2, percent: 41, saving: false,
+    });
+  });
   it("reserves completion until the work is archived", () => {
     const saving = snapshot({ currentTask: "draft-memory", step: 4, run: { taskType: "draft-memory", progress: { unitsDone: 2, unitsTotal: 2 } } as RunStatusView });
     expect(workflowProgress(saving)).toMatchObject({ percent: 99, saving: true });

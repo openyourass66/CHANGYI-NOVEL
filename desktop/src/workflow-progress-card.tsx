@@ -6,6 +6,9 @@ export function WorkflowProgressCard({ workflow, message, children }: { workflow
   const progress = workflowProgress(workflow);
   const running = workflow.status === "running" || workflow.status === "pending";
   const completed = workflow.status === "done";
+  const task = taskLabels[progress.currentTask ?? ""];
+  const status = workflow.status === "paused" ? "已暂停" : workflow.status === "stalled" ? "已中断" : "需要处理";
+  const title = progress.saving ? "正在保存到作品库" : running ? task ?? "准备中" : completed ? "任务完成" : `${task ?? "任务"} · ${status}`;
   const Icon = running ? Loader2 : completed ? CircleCheck : AlertTriangle;
   const name = workflow.kind === "continue" ? "自动续写" : workflow.kind === "understand" ? "理解全书" : taskLabels[workflow.currentTask ?? ""] ?? "任务";
   if (workflow.kind === "single") return <section aria-label={`${workflow.projectName} · ${name}通知`} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card px-4 py-3 text-sm">
@@ -18,7 +21,7 @@ export function WorkflowProgressCard({ workflow, message, children }: { workflow
         <span className="workflow-progress-icon flex size-11 shrink-0 items-center justify-center rounded-xl"><Icon aria-hidden className={`size-6 ${running ? "animate-spin motion-reduce:animate-none" : ""}`} /></span>
         <div className="min-w-0 space-y-1">
           <p className="text-sm font-medium text-muted-foreground">{workflow.projectName} · {name}</p>
-          <p className="text-lg font-semibold" data-current-task={progress.currentTask}>{progress.saving ? "正在保存到作品库" : running ? taskLabels[progress.currentTask ?? ""] ?? "准备中" : completed ? "任务完成" : `${taskLabels[progress.currentTask ?? ""] ?? "任务"} · ${workflow.status === "stalled" ? "已中断" : "需要处理"}`}</p>
+          <p className="text-lg font-semibold" data-current-task={progress.currentTask}>{title}</p>
           <p className="text-sm text-muted-foreground">{progress.saving ? `${progress.stages.length} / ${progress.stages.length} 步已完成，正在保存` : running ? `第 ${progress.currentIndex + 1} / ${progress.stages.length} 步${progress.total > 0 ? ` · 本步已完成 ${progress.done} / ${progress.total} 项` : " · 正在准备"}` : message}</p>
         </div>
       </div>

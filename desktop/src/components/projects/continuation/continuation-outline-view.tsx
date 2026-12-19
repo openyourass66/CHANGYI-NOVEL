@@ -111,21 +111,15 @@ export function ContinuationOutlineView({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-semibold">
-              本方向章纲（共 {plan.outline.length} 章）
+            <h2 className="text-sm font-semibold">
+              章纲规划（{plan.outline.length} 章）
             </h2>
             {plan.arcStatus === "concluding" && (
               <Badge variant="outline" className="border-success/40 text-success">
                 本篇已规划收束
               </Badge>
             )}
-            {plan.arcStatus === "continuing" && (
-              <Badge variant="secondary">篇章推进中</Badge>
-            )}
           </div>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            自动续写时会按「长篇方向蓝图」每轮 4–6 章自动向下排纲；也可随时在此插话追加或行内编辑。
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -139,7 +133,7 @@ export function ContinuationOutlineView({
                 onClick={() => setShowAppendNote((v) => !v)}
               >
                 <Sparkles className="size-3.5" />
-                {plan.outline.length > 0 ? "+ 追加下一轮（可选插话）" : "AI 生成章纲"}
+                {plan.outline.length > 0 ? "追加下一轮" : "AI 生成章纲"}
               </Button>
               <Button
                 variant="secondary"

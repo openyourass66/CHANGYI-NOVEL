@@ -47,6 +47,20 @@ async function createProject(page: import("@playwright/test").Page, name: string
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
 }
 
+async function chooseDirectionAction(page: import("@playwright/test").Page, name: string) {
+  await page.getByRole("button", { name: "更多方向操作" }).click();
+  await page.getByRole("menuitem", { name }).click();
+}
+
+async function setFixedLength(page: import("@playwright/test").Page, count: number) {
+  await page.getByRole("button", { name: "打开创作设置" }).click();
+  await page.getByLabel("选择篇幅模式").click();
+  await page.getByRole("option", { name: "指定章数…", exact: true }).click();
+  await page.getByLabel("指定续写章数").fill(String(count));
+  await page.getByRole("button", { name: "保存设置", exact: true }).click();
+  await page.getByRole("button", { name: "知道了", exact: true }).click();
+}
+
 test("从全书章号创建独立分支并查看原项目", async ({ page }) => {
   await createProject(page, "北行原著");
   await page.locator('input[type="file"]').setInputFiles({
@@ -68,12 +82,12 @@ test("从全书章号创建独立分支并查看原项目", async ({ page }) => 
   await dialog.getByLabel("创作要求（可选）").fill("继续向北");
   await dialog.getByRole("button", { name: "创建并进入项目" }).click();
   await expect(page.getByRole("heading", { name: "北行支线" })).toBeVisible();
-  await expect(page.getByText(/分支起点：北行原著 第 2 章 → 从第 3 章续写/)).toBeVisible();
+  await expect(page.getByText("分支自《北行原著》第 2 章 · 续写第 3 章起")).toBeVisible();
   await page.getByRole("button", { name: "打开创作设置" }).click();
   await expect(page.locator("#drawer-redline")).toHaveValue("继续向北");
   await page.getByRole("button", { name: "关闭创作设置" }).click();
   await expect(page.getByRole("button", { name: "创建分支项目" })).toHaveCount(0);
-  await page.getByRole("link", { name: "查看原项目" }).click();
+  await chooseDirectionAction(page, "查看原项目");
   await expect(page.getByRole("heading", { name: "北行原著" })).toBeVisible();
 });
 
@@ -107,7 +121,7 @@ test("从历史分支复制并继续使用原有草稿和问题证据", async ({
   });
   await page.goto(`/#/projects/${sourceId}/continuation`);
   await expect(page.getByRole("button", { name: "复制为独立项目" })).toHaveCount(0);
-  await page.getByRole("button", { name: /^历史分支/ }).click();
+  await chooseDirectionAction(page, "查看历史分支");
   const copyButton = (direction: string) => page.getByRole("listitem").filter({ hasText: direction })
     .getByRole("button", { name: "复制为独立项目", exact: true });
   const dialog = page.getByRole("dialog");
@@ -126,7 +140,7 @@ test("从历史分支复制并继续使用原有草稿和问题证据", async ({
   await page.getByRole("button", { name: "打开创作设置" }).click();
   await expect(page.locator("#drawer-redline")).toHaveValue("沿水路南下");
   await page.getByRole("button", { name: "关闭创作设置" }).click();
-  await expect(page.getByText(/渡口旧书 第 2 章/)).toBeVisible();
+  await expect(page.getByText(/分支自《渡口旧书》第 2 章/)).toBeVisible();
   await page.getByRole("tab", { name: /章纲规划/ }).click();
   await expect(page.getByText("第 3 章 · 船灯")).toBeVisible();
   await expect(page.getByText("原著第 3 章", { exact: false })).toHaveCount(0);
@@ -135,8 +149,8 @@ test("从历史分支复制并继续使用原有草稿和问题证据", async ({
   await page.getByRole("tab", { name: /审查与记忆/ }).click();
   await expect(page.getByText("确认两次点灯的时间", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "查看关联记忆条目" })).toBeVisible();
-  await page.getByRole("link", { name: "查看原项目" }).click();
-  await page.getByRole("button", { name: /^历史分支/ }).click();
+  await chooseDirectionAction(page, "查看原项目");
+  await chooseDirectionAction(page, "查看历史分支");
   await expect(copyButton("改道江南")).toBeVisible();
 });
 
@@ -291,7 +305,8 @@ test("analysis calls a local model and shows a proposal for review", async ({ pa
     await expect(page.getByRole("button", { name: "试听提醒" })).toHaveCount(0);
     await page.getByRole("link", { name: "返回项目", exact: true }).click();
     await page.getByRole("link", { name: "故事记忆", exact: true }).click();
-    await page.getByRole("button", { name: "AI 提取原著记忆" }).click();
+    await page.getByRole("button", { name: "AI 提取记忆" }).click();
+    await page.getByRole("menuitem", { name: /AI 提取原著记忆/ }).click();
     await expect(page.getByText("自动化配置", { exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "开始章节理解", exact: true }).click();
     await expect(page.getByText("主角回到故乡。", { exact: true })).toBeVisible({ timeout: 15_000 });
@@ -301,7 +316,8 @@ test("analysis calls a local model and shows a proposal for review", async ({ pa
     await page.getByRole("button", { name: "关闭并刷新记忆" }).click();
     await page.getByRole("button", { name: /^章节笔记索引/ }).click();
     await expect(page.getByText("主角回到故乡。", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "AI 提取原著记忆" }).click();
+    await page.getByRole("button", { name: "AI 提取记忆" }).click();
+    await page.getByRole("menuitem", { name: /AI 提取原著记忆/ }).click();
     await page.getByRole("button", { name: /全书统合/ }).first().click();
     await page.getByRole("button", { name: "开始全书统合" }).click();
     await expect(page.getByText("主角已归乡。", { exact: true })).toBeVisible({ timeout: 15_000 });
@@ -350,6 +366,7 @@ test("long creation requirements and direction documents can be collapsed", asyn
 test("continuation saves a manual direction and outline", async ({ page }) => {
   await createProject(page, "方向验收小说");
   await page.getByRole("link", { name: "续写创作" }).click();
+  await page.getByRole("button", { name: "打开创作设置" }).click();
   await expect(page.getByLabel("选择篇幅模式")).toContainText("按蓝图自然完结");
   await page.getByLabel("选择篇幅模式").click();
   await page.getByRole("option", { name: "指定章数…", exact: true }).click();
@@ -358,6 +375,7 @@ test("continuation saves a manual direction and outline", async ({ page }) => {
   await page.getByLabel("选择篇幅模式").click();
   await page.getByRole("option", { name: /按蓝图自然完结/ }).click();
   await expect(page.getByLabel("指定续写章数")).toHaveCount(0);
+  await page.getByRole("button", { name: "取消", exact: true }).click();
   await page.getByRole("button", { name: "新建续写方向" }).click();
   await page.locator("#direction-name").fill("追查旧案");
   await page.locator("#direction-summary").fill("主角回到旧城，查清十年前的失踪案。");
@@ -422,7 +440,8 @@ test("draft generation, continuity evidence, and memory extraction use the nativ
     await page.getByRole("button", { name: "知道了", exact: true }).click();
     await expect(page.getByText(/他在城门旁发现了新的路标。/)).toBeVisible();
     await expect(page.getByText(/v2/)).toBeVisible();
-    await page.getByRole("button", { name: "导出本方向 TXT" }).click();
+    await page.getByRole("button", { name: "本章更多操作" }).click();
+    await page.getByRole("menuitem", { name: "导出本方向 TXT" }).click();
     await page.getByRole("button", { name: "知道了", exact: true }).click();
     const saved = await page.evaluate(async () => (window as unknown as {
       readNativeExports: () => Promise<{fileName:string;text:string}[]>
@@ -454,6 +473,15 @@ test("continuation steps isolate results by stage and selected direction", async
   await page.getByRole("tab", { name: /章纲规划/ }).click();
   await expect(page.getByText("甲章的章纲内容", { exact: true })).toBeVisible();
   await expect(page.getByText("乙章的章纲内容", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "编辑章纲" }).click();
+  await page.getByPlaceholder("本章概要").fill("甲方向未保存的章纲");
+  await page.getByLabel("选择当前方向").click();
+  await page.getByRole("option", { name: /乙方向/ }).click();
+  await expect(page.getByPlaceholder("本章概要")).toHaveCount(0);
+  await expect(page.getByText("乙章的章纲内容", { exact: true })).toBeVisible();
+  await page.getByLabel("选择当前方向").click();
+  await page.getByRole("option", { name: /甲方向/ }).click();
+  await expect(page.getByText("甲章的章纲内容", { exact: true })).toBeVisible();
   await page.getByRole("tab", { name: /审查与记忆/ }).click();
   await expect(page.getByText("甲方向独有问题", { exact: true })).toBeVisible();
   await expect(page.getByText(/甲证据/)).toBeVisible();
@@ -497,6 +525,11 @@ test("canceling cloud authorization dismisses it even after repeated repair clic
     return restored.project.id as string;
   });
   await page.goto(`/#/projects/${projectId}/continuation`);
+  await page.getByRole("button", { name: "继续续写", exact: true }).click();
+  const automatic = page.getByRole("dialog", { name: "发送到云端前请确认" });
+  await expect(automatic).toContainText(/本次预计共 \d+–\d+ 次请求/);
+  await expect(automatic).toContainText("发送内容包括创作红线、方向蓝图、相关原文和记忆以及续写正文");
+  await automatic.getByRole("button", { name: "取消", exact: true }).click();
   await page.getByRole("tab", { name: /审查与记忆/ }).click();
   const repair = page.getByRole("button", { name: "AI 修订本章", exact: true });
   const state = await page.evaluateHandle(() => {
@@ -541,11 +574,89 @@ test("canceling cloud authorization dismisses it even after repeated repair clic
   expect(await state.evaluate((s) => s.launches)).toBe(1);
 });
 
+test("创作设置只在保存后生效，手动修订严重矛盾不受自动修订策略影响", async ({ page }) => {
+  await page.goto("/");
+  const id = await page.evaluate(async () => {
+    async function post(path: string, body: unknown) {
+      const response = await fetch(path, { method: "POST", body: JSON.stringify(body) });
+      if (!response.ok) throw new Error(await response.text());
+      return response.json();
+    }
+    const { project } = await post("/api/projects/restore", {
+      app: "novel-continuation", exportVersion: 2, project: { name: "设置验收" },
+      continuationPlans: [{ id: "p", direction: "北行", status: "active", summary: "寻找向导" }],
+      draftChapters: [{ id: "d", planId: "p", index: 1, title: "雪山", content: "大雪封山。" }],
+      continuityIssues: [
+        { draftId: "d", severity: "error", description: "时间矛盾", evidence: [] },
+        { draftId: "d", severity: "warning", description: "用词重复", evidence: [] },
+      ],
+    });
+    for (const name of ["模型甲", "模型乙"]) {
+      await post("/api/model-profiles", {
+        name, provider: "ollama", model: name, baseUrl: "http://127.0.0.1:11434/v1",
+        isLocal: true, isDefault: name === "模型甲",
+      });
+    }
+    return project.id as string;
+  });
+  await page.goto(`/#/projects/${id}/continuation`);
+  const open = page.getByRole("button", { name: "打开创作设置" });
+  await setFixedLength(page, 7);
+  await open.click();
+  const profile = page.getByLabel("选择模型档案");
+  await expect(profile).toContainText("模型甲");
+  await profile.click();
+  await page.getByRole("option", { name: "模型乙" }).click();
+  await page.getByLabel("指定续写章数").fill("12");
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  await open.click();
+  await expect(profile).toContainText("模型甲");
+  await expect(page.getByLabel("指定续写章数")).toHaveValue("7");
+  await page.getByLabel("选择篇幅模式").click();
+  await page.getByRole("option", { name: /按蓝图自然完结/ }).click();
+  await page.getByRole("button", { name: "关闭创作设置" }).click();
+  await open.click();
+  await expect(page.getByLabel("指定续写章数")).toHaveValue("7");
+  await profile.click();
+  await page.getByRole("option", { name: "模型乙" }).click();
+  await page.locator("#drawer-blueprint").fill("绕过雪山");
+  await page.getByText(/高级护栏与字数设置/).click();
+  await page.locator("#drawer-autofix").click();
+  await page.getByRole("option", { name: "修订严重与警告" }).click();
+  await page.getByRole("button", { name: "保存设置" }).click();
+  await page.getByRole("button", { name: "知道了" }).click();
+  await open.click();
+  await expect(profile).toContainText("模型乙");
+  await expect(page.locator("#drawer-blueprint")).toHaveValue("绕过雪山");
+  await page.getByRole("button", { name: "关闭创作设置" }).click();
+  await page.getByRole("tab", { name: /审查与记忆/ }).click();
+  await expect(page.getByText("时间矛盾", { exact: true })).toBeVisible();
+  await expect(page.getByText("用词重复", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: /全部提示 2/ }).click();
+  await expect(page.getByText("用词重复", { exact: true })).toBeVisible();
+  const preview = await page.evaluateHandle(() => {
+    const original = window.fetch;
+    const calls: unknown[] = [];
+    window.fetch = async (input, init) => {
+      if (String(input).endsWith("/analysis/preview")) {
+        calls.push(JSON.parse(String(init?.body)));
+        return Response.json({ error: "仅检查预览参数" }, { status: 400 });
+      }
+      return original(input, init);
+    };
+    return calls;
+  });
+  await page.getByRole("button", { name: /AI 修订严重矛盾（1）/ }).click();
+  await expect.poll(() => preview.jsonValue()).toMatchObject([
+    { taskType: "continuity-fix", payload: { severityFilter: "error_only" } },
+  ]);
+});
+
 test("automatic progress keeps the workflow steps, rail, and results synchronized", async ({ page }) => {
   const outputs = [
     { chapters: [{ title: "启程", summary: "主角出发寻找同伴", beats: [], relatedThreads: [] }], arcStatus: "concluding", notes: "", conflicts: [] },
     { title: "启程", content: "主角沿着故乡的石板路向前走，远处的钟声在山间回荡。他记得临行前的约定，决定先找到旧日的同伴，再一同查明事情的经过。眼前的街巷安静如常，新的旅程从这里开始。".repeat(30) },
-    { issues: [] }, { summary: "主角启程寻找同伴。", items: [] }, { title: "启程", content: "过短" }, { title: "启程", content: "仍然过短" },
+    { issues: [] }, { issues: [] }, { summary: "主角启程寻找同伴。", items: [] }, { title: "启程", content: "过短" }, { title: "启程", content: "仍然过短" },
   ];
   const releases: (() => void)[] = [];
   let requests = 0;
@@ -573,21 +684,33 @@ test("automatic progress keeps the workflow steps, rail, and results synchronize
       await post("/api/model-profiles", { name: "同步模型", provider: "ollama", model: "mock", baseUrl, isLocal: true });
     }, `http://127.0.0.1:${address.port}/v1`);
     await page.getByRole("link", { name: "续写创作", exact: true }).click();
-    await page.getByLabel("选择篇幅模式").click();
-    await page.getByRole("option", { name: "指定章数…", exact: true }).click();
-    await page.getByLabel("指定续写章数").fill("1");
+    await page.getByRole("button", { name: "开始自动续写", exact: true }).first().click();
+    const estimate = page.getByRole("dialog", { name: "确认启动分轮滚动续写" });
+    await expect(estimate).toContainText(/本次预计共 \d+–\d+ 次/);
+    await estimate.getByRole("button", { name: "取消" }).click();
+    await setFixedLength(page, 1);
     await page.getByRole("button", { name: "开始自动续写", exact: true }).first().click();
     await page.getByRole("button", { name: "确认并开始续写", exact: true }).click();
     const top = page.getByRole("region", { name: "进度同步验收 · 自动续写进度", exact: true });
-    const labels = ["生成章纲", "生成草稿", "批量轻量审查", "批量记忆沉淀"];
+    const labels = ["生成章纲", "生成草稿", "批量轻量审查", "批量轻量审查", "批量记忆沉淀"];
     for (let index = 0; index < labels.length; index++) {
       await expect.poll(() => requests).toBe(index + 1);
       await expect(top.locator("[data-current-task]")).toHaveText(labels[index]);
+      const step = [2, 3, 4, 4, 6][index];
+      await expect(top).toContainText(`第 ${step} / 6 步`);
+      await expect(page.getByRole("status").filter({ hasText: "第 1 轮" })).toContainText(`步骤 ${step} / 6`);
       if (index === 2) {
+        await page.getByRole("button", { name: "暂停并保留进度" }).click();
+        await expect(top).toHaveAttribute("data-status", "paused");
+        releases[index]();
         await page.reload();
-        await expect(top.locator("[data-current-task]")).toHaveText("批量轻量审查");
+        await expect(top).toHaveAttribute("data-status", "paused");
+        await expect(page.getByText(/自动续写已暂停，已保留 1 章进度/)).toBeVisible();
+        await page.getByRole("button", { name: "断点续跑" }).click();
+        await expect(top).toHaveAttribute("data-status", "running");
+        continue;
       }
-      if (index === 3) {
+      if (index === 4) {
         await page.screenshot({ path: ".verify/workflow-progress-light.png", fullPage: true });
         await page.emulateMedia({ reducedMotion: "reduce" });
         await expect(top.locator(".workflow-progress-shimmer")).toHaveCSS("animation-name", "none");
@@ -603,11 +726,12 @@ test("automatic progress keeps the workflow steps, rail, and results synchronize
     await page.getByRole("tab", { name: /章纲规划/ }).click();
     await expect(page.getByText(/第 1 章 · 启程/)).toBeVisible();
     await page.getByRole("tab", { name: /正文草稿/ }).click();
-    await page.getByRole("button", { name: "重新生成本章", exact: true }).click();
-    await expect.poll(() => requests).toBe(5); releases[4]();
+    await page.getByRole("button", { name: "本章更多操作" }).click();
+    await page.getByRole("menuitem", { name: "重新生成本章", exact: true }).click();
     await expect.poll(() => requests).toBe(6); releases[5]();
+    await expect.poll(() => requests).toBe(7); releases[6]();
     await expect(page.getByRole("status").filter({ hasText: /未完成|不足|800/ }).first()).toBeVisible({ timeout: 15_000 });
-    expect(requests).toBe(6);
+    expect(requests).toBe(7);
   } finally { releases.forEach((release) => release()); server.close(); }
 });
 
@@ -666,9 +790,7 @@ test("automatic continuation survives navigation, reminds once, and opens a read
         return original(command, args);
       };
     });
-    await page.getByLabel("选择篇幅模式").click();
-    await page.getByRole("option", { name: "指定章数…", exact: true }).click();
-    await page.getByLabel("指定续写章数").fill("2");
+    await setFixedLength(page, 2);
     await page.getByRole("button", { name: "开始自动续写", exact: true }).first().click();
     await page.getByRole("button", { name: "确认并开始续写", exact: true }).click();
     await expect.poll(() => requests).toBeGreaterThan(0);
