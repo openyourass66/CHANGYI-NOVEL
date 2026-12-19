@@ -483,8 +483,15 @@ fn archived_branch_work_merges_once_and_rejects_stale_numbering() {
         let at = database::now();
         database::execute(&f.db,r#"INSERT INTO DraftChapter(id,projectId,planId,"index",title,content,createdAt,updatedAt) VALUES(?,?,?,1,'启程',?,?,?)"#,
             &[json!(database::id()),json!(project),plan["id"].clone(),json!(direction),json!(at),json!(at)]).unwrap();
-        let workflow = json!({"id":database::id(),"projectId":project,"configJson":json!({"planId":plan["id"]}).to_string()});
-        archived.push(changyi_desktop::works::archive(&f.db, &workflow, at).unwrap());
+        let workflow_id = database::id();
+        database::execute(
+            &f.db,
+            "INSERT INTO NativeWorkflow(id,projectId,kind,status,stepsJson,configJson,createdAt,updatedAt) VALUES(?,?,'continue','done','[]',?,?,?)",
+            &[json!(workflow_id),json!(project),json!(json!({"planId":plan["id"]}).to_string()),json!(at),json!(at)],
+        ).unwrap();
+        changyi_desktop::works::backfill(&f.db).unwrap();
+        let work = database::one(&f.db, "SELECT workId FROM NativeWorkflowWork WHERE workflowId=?", &[json!(workflow_id)]).unwrap();
+        archived.push(work["workId"].as_str().unwrap().to_owned());
     }
     let first = format!("/api/works/{}/merge", archived[0]);
     let body = json!({"confirmed":true,"projectId":source});

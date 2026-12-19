@@ -72,6 +72,18 @@ CREATE TABLE IF NOT EXISTS NativeWorkChapter (
  content TEXT NOT NULL,
  UNIQUE(workId,"index")
 );
+CREATE TABLE IF NOT EXISTS NativeDirectionWork (
+ planId TEXT PRIMARY KEY REFERENCES ContinuationPlan(id) ON DELETE CASCADE,
+ workId TEXT NOT NULL UNIQUE REFERENCES NativeWork(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS NativeWorkSuperseded (
+ workId TEXT PRIMARY KEY REFERENCES NativeWork(id) ON DELETE CASCADE,
+ currentWorkId TEXT NOT NULL REFERENCES NativeWork(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS NativeWorkflowWork (
+ workflowId TEXT PRIMARY KEY REFERENCES NativeWorkflow(id) ON DELETE CASCADE,
+ workId TEXT NOT NULL REFERENCES NativeWork(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS NativeWorkMemory (
  id TEXT PRIMARY KEY,
  workId TEXT NOT NULL REFERENCES NativeWork(id) ON DELETE CASCADE,
@@ -88,6 +100,14 @@ CREATE TABLE IF NOT EXISTS NativeWorkMerge (
  memoryAdded INTEGER NOT NULL,
  memoryConflicts INTEGER NOT NULL,
  memorySkipped INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS NativeWorkMergeChapter (
+ workId TEXT NOT NULL REFERENCES NativeWork(id) ON DELETE CASCADE,
+ chapterIndex INTEGER NOT NULL,
+ -- Keep the target identifier if the original chapter is deleted so later merges can detect the conflict.
+ targetChapterId TEXT NOT NULL,
+ chapterNumber INTEGER NOT NULL,
+ PRIMARY KEY(workId, chapterIndex)
 );
 CREATE TABLE IF NOT EXISTS NativePlanNumbering (
  planId TEXT PRIMARY KEY REFERENCES ContinuationPlan(id) ON DELETE CASCADE,

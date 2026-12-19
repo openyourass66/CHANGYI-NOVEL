@@ -753,6 +753,7 @@ test("automatic continuation survives navigation, reminds once, and opens a read
     { title: "归来", content: Array(40).fill("同伴归来。" + prose).join("\n\n") },
     { issues: [] },
     { summary: "主角出发寻得同伴归来。", items: [{ category: "timeline", key: "reunion", title: "同伴重逢", content: "主角已与同伴重逢。" }] },
+    { title: "余波", content: Array(40).fill("归来后两人再次启程。" + prose).join("\n\n") },
   ];
   let requests = 0;
   let releaseSecondDraft = () => {};
@@ -862,6 +863,7 @@ test("automatic continuation survives navigation, reminds once, and opens a read
     await page.goto(`/#/projects/${projectId}/read`);
     await expect(page).toHaveURL(/#\/works$/);
     await expect(page.locator("article")).toHaveCount(1);
+    const workLink = await page.locator("article").getByRole("link", { name: "开始阅读", exact: true }).getAttribute("href");
     await page.locator("article").getByRole("button", { name: "一键并入原作", exact: true }).click();
     await expect(page.getByRole("alertdialog")).toContainText("确认并入原作");
     await page.getByRole("button", { name: "取消", exact: true }).click();
@@ -877,6 +879,36 @@ test("automatic continuation survives navigation, reminds once, and opens a read
     await page.getByRole("button", { name: /^全部（含索引）/ }).click();
     await page.getByRole("button", { name: "原著记忆", exact: true }).click();
     await expect(page.getByText("主角已与同伴重逢。", { exact: true })).toBeVisible();
+    await page.evaluate(async (id) => {
+      const path = `/api/projects/${id}/plans`;
+      const { plans: [plan] } = await (await fetch(path)).json();
+      const response = await fetch(`${path}/${plan.id}`, { method: "PATCH", body: JSON.stringify({
+        outline: [...plan.outline, { title: "余波", summary: "两人再次启程", beats: [], relatedThreads: [] }],
+      }) });
+      if (!response.ok) throw new Error(await response.text());
+    }, projectId);
+    await page.getByRole("link", { name: "续写创作", exact: true }).click();
+    await page.getByRole("tab", { name: /正文草稿/ }).click();
+    await expect(page.getByRole("tab", { name: /章纲规划 3章/ })).toBeVisible();
+    await page.getByRole("button", { name: "补写剩余 1 章" }).click();
+    await expect(page.getByRole("button", { name: /第 3 章 · 余波/ })).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("button", { name: "保存新增章节" }).click();
+    await expect(page.getByRole("dialog")).toContainText("已保存 1 章到作品库");
+    await page.getByRole("button", { name: "知道了", exact: true }).click();
+    await page.getByRole("link", { name: "打开作品", exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(workLink! + "$"));
+    await expect(page.getByRole("heading", { name: "归来", exact: true })).toBeVisible();
+    await expect.poll(() => page.getByLabel("小说正文").evaluate((element) => element.scrollTop)).toBe(340);
+    await page.getByRole("link", { name: "返回作品库", exact: true }).click();
+    await expect(page.locator("article")).toHaveCount(1);
+    await expect(page.getByText("已并入 2 章 · 待并入 1 章")).toBeVisible();
+    await page.getByRole("button", { name: "并入新增章节", exact: true }).click();
+    await expect(page.getByRole("alertdialog")).toContainText("第 3 章（共 1 章）");
+    await page.getByRole("button", { name: "确认并入", exact: true }).click();
+    await expect(page.getByRole("dialog")).toContainText("已将 1 章正文并入");
+    await page.getByRole("button", { name: "知道了", exact: true }).click();
+    await expect(page.getByRole("button", { name: "已并入原作", exact: true })).toBeDisabled();
+    expect(await page.evaluate(async (id) => (await (await fetch(`/api/projects/${id}/chapters`)).json()).chapters.map((item: { normalizedIndex: number }) => item.normalizedIndex), projectId)).toEqual([1, 2, 3]);
   } finally { releaseSecondDraft(); server.close(); }
 });
 

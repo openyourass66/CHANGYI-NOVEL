@@ -487,11 +487,12 @@ fn plan_view(mut row: Value, draft_count: i64, first: i64, chapters: &[Value]) -
 }
 
 pub(crate) fn plan(db: &Connection, project_id: &str, plan_id: &str) -> Result<Value> {
-    let row = one(
+    let mut row = one(
         db,
         "SELECT * FROM ContinuationPlan WHERE id=? AND projectId=?",
         &[json!(plan_id), json!(project_id)],
     )?;
+    row["workId"] = crate::works::direction_work(db, plan_id)?;
     let count = query(
         db,
         "SELECT COUNT(*) AS count FROM DraftChapter WHERE planId=?",
@@ -510,9 +511,10 @@ fn list_plans(db: &Connection, project_id: &str) -> Result<Vec<Value>> {
         &[json!(project_id)])?.into_iter().filter_map(|row|Some((row["planId"].as_str()?.to_string(),row["count"].as_i64()?)))
         .collect::<HashMap<_,_>>();
     Ok(query(db,"SELECT * FROM ContinuationPlan WHERE projectId=? ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END,createdAt DESC",
-        &[json!(project_id)])?.into_iter().map(|row|{
+        &[json!(project_id)])?.into_iter().map(|mut row|{
             let count=counts.get(row["id"].as_str().unwrap_or("")).copied().unwrap_or(0);
             let first = crate::chapter_titles::plan_first(db, row["id"].as_str().unwrap_or(""))?;
+            row["workId"] = crate::works::direction_work(db, row["id"].as_str().unwrap_or(""))?;
             Ok(plan_view(row,count,first,&chapters))
         }).collect::<Result<Vec<_>>>()?)
 }

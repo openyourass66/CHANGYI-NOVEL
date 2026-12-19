@@ -76,6 +76,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
   const [completed, setCompleted] = useState<Record<string, number>>({});
   const seen = useRef(new Set<string>());
   const lastSnapshot = useRef("");
+  const lastPublishedRounds = useRef("");
   const initialized = useRef(false);
   const revalidator = useRevalidator();
   const refresh = useRef(revalidator.revalidate); refresh.current = revalidator.revalidate;
@@ -96,7 +97,11 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
           setWorkflows(rows);
         }
         setError("");
-        let sound = false; let changed = false;
+        const publishedRounds = JSON.stringify(rows.filter((row) => row.kind === "continue" && row.workId)
+          .map((row) => [row.id, row.workId, row.round]));
+        let sound = false;
+        let changed = initialized.current && publishedRounds !== lastPublishedRounds.current;
+        lastPublishedRounds.current = publishedRounds;
         for (const row of rows) {
           const key = `${row.id}:${row.status}:${row.updatedAt ?? row.run?.finishedAt ?? ""}`;
           if (terminal(row) && !row.notified && !seen.current.has(key)) {

@@ -128,7 +128,6 @@ export function ContinuationPanel({
   const [reloadKey, setReloadKey] = useState(0);
 
   const [savingWork, setSavingWork] = useState(false);
-  const [savedWork, setSavedWork] = useState<{ planId: string; id: string } | null>(null);
   const [workflowBusy, setWorkflowBusy] = useState(false);
 
   const guardrails = useMemo(() => extractGuardrails(creation), [creation]);
@@ -155,11 +154,16 @@ export function ContinuationPanel({
 
   useEffect(() => {
     if (!automationProgress) return;
-    if (automationProgress.plan) {
+    const inProgress = ["running", "paused"].includes(automationProgress.status);
+    if (inProgress && automationProgress.plan) {
       const updated = automationProgress.plan;
-      setPlans((prev) => [updated, ...prev.filter((p) => p.id !== updated.id)]);
+      setPlans((prev) => {
+        const current = prev.find((plan) => plan.id === updated.id);
+        if (current && current.version > updated.version) return prev;
+        return [updated, ...prev.filter((plan) => plan.id !== updated.id)];
+      });
     }
-    if (["running", "paused"].includes(automationProgress.status) && automationProgress.planId) {
+    if (inProgress && automationProgress.planId) {
       setSelectedPlanId(automationProgress.planId);
       setDismissedWorkflowId(null);
     }
@@ -169,6 +173,7 @@ export function ContinuationPanel({
     automationProgress?.status,
     automationProgress?.step,
     automationProgress?.round,
+    automationProgress?.plan?.version,
     automationProgress?.run?.id,
     automationProgress?.run?.progress.unitsDone,
   ]);
@@ -407,14 +412,16 @@ export function ContinuationPanel({
         body: JSON.stringify({ projectId, planId: targetPlanId }),
       });
       const data = (await res.json()) as {
-        work?: { id: string; title: string; chapterCount?: number };
+        work?: { id: string };
+        addedChapters?: number;
         error?: string;
       };
       if (!res.ok || !data.work) throw new Error(data.error ?? "保存到作品库失败");
-      setSavedWork({ planId: targetPlanId, id: data.work.id });
-      notify.success("已保存到作品库", {
-        description: `「${data.work.title}」（共 ${data.work.chapterCount ?? drafts.length} 章）已归档，可随时在作品库阅读。`,
-      });
+      const workId = data.work.id;
+      setPlans((prev) => prev.map((plan) => plan.id === targetPlanId ? { ...plan, workId } : plan));
+      const added = data.addedChapters ?? 0;
+      if (added > 0) notify.success(`已保存 ${added} 章到作品库`);
+      else notify.info("没有新增章节可保存。");
     } catch (e) {
       notify.error(e instanceof Error ? e.message : "保存到作品库失败");
     } finally {
@@ -475,7 +482,6 @@ export function ContinuationPanel({
         onToggleHistory={() => setShowHistory((v) => !v)}
         onSelectPlan={(id) => {
           setSelectedPlanId(id);
-          setSavedWork(null);
         }}
         onNewDirection={() => setDirectionEditor({ plan: null })}
         onGenerateDirections={() => void handleGenerateDirections()}
@@ -487,7 +493,7 @@ export function ContinuationPanel({
         errorIssueCount={errorIssueCount}
         totalOpenIssueCount={openIssueCount}
         savingWork={savingWork}
-        savedWorkId={savedWork?.planId === targetPlanId ? savedWork.id : null}
+        savedWorkId={selectedPlan?.workId ?? null}
         onSaveWork={() => void handleSaveWork()}
         onOpenSettings={() => setSettingsOpen(true)}
         onStartAutoContinue={() => void handleStartAutoContinue()}

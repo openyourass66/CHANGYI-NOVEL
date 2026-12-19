@@ -4,81 +4,212 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, path::Path};
 
-pub(crate) fn merge(db: &mut Connection, root: &Path, work_id: &str) -> Result<Value> {
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+struct MergePlan {
+    project_id: String,
+    project_name: String,
+    previous: Option<Value>,
+    legacy_chapters: Vec<Value>,
+    chapters: Vec<Value>,
+    first_number: i64,
+    first_order: i64,
+}
+
+fn merge_plan(db: &Connection, work_id: &str) -> Result<MergePlan> {
     let work = one(
-        &tx,
+        db,
         "SELECT * FROM NativeWork WHERE id=? AND deletedAt IS NULL",
         &[json!(work_id)],
     )?;
-    if let Some(previous) = query(
-        &tx,
-        "SELECT * FROM NativeWorkMerge WHERE workId=?",
-        &[json!(work_id)],
-    )?
-    .first()
-    {
-        return Ok(json!({"merge":previous,"alreadyMerged":true}));
+    if crate::works::current_work(db, work_id)?.is_string() {
+        return Err("这是旧版作品的历史快照，请从当前作品并入新增章节。".into());
     }
-    if crate::works::is_branch_work(&tx, &work)? {
-        return Err("该作品是从中间章节起步的创作分支，首期暂不支持直接并入原著，避免与原著后续章节冲突。".into());
+    if crate::works::is_branch_work(db, &work)? {
+        return Err("该作品从中间章节起步，请合并为独立新项目。".into());
     }
     let project_id = work["sourceProjectId"]
         .as_str()
         .ok_or("原作已删除，无法并入。")?;
     let project = one(
-        &tx,
-        "SELECT * FROM NovelProject WHERE id=?",
+        db,
+        "SELECT name FROM NovelProject WHERE id=?",
         &[json!(project_id)],
     )?;
-    if crate::automation::active(&tx, project_id)? || !query(&tx,"SELECT id FROM AnalysisRun WHERE projectId=? AND status IN ('pending','running') LIMIT 1", &[json!(project_id)])?.is_empty() {
+    let previous = query(
+        db,
+        "SELECT * FROM NativeWorkMerge WHERE workId=?",
+        &[json!(work_id)],
+    )?
+    .into_iter()
+    .next();
+    if previous.as_ref().is_some_and(|row| row["projectId"] != project_id) {
+        return Err("该作品已有其他项目的合并记录，请核对作品来源。".into());
+    }
+    let merged = previous
+        .as_ref()
+        .and_then(|row| row["chapterCount"].as_i64())
+        .unwrap_or(0);
+    let chapters = query(
+        db,
+        "SELECT * FROM NativeWorkChapter WHERE workId=? AND \"index\">? ORDER BY \"index\"",
+        &[json!(work_id), json!(merged)],
+    )?;
+    let mut plan = MergePlan {
+        project_id: project_id.to_owned(),
+        project_name: project["name"].as_str().unwrap_or("").to_owned(),
+        previous,
+        chapters,
+        legacy_chapters: Vec::new(),
+        first_number: 0,
+        first_order: 0,
+    };
+    if plan.chapters.is_empty() {
+        if plan.previous.is_none() {
+            return Err("作品没有可并入的正文。".into());
+        }
+        return Ok(plan);
+    }
+    if crate::automation::active(db, project_id)?
+        || !query(db,"SELECT id FROM AnalysisRun WHERE projectId=? AND status IN ('pending','running') LIMIT 1", &[json!(project_id)])?.is_empty() {
         return Err("原作仍有任务运行中，请完成或停止任务后再并入。".into());
     }
-    let chapters = query(
-        &tx,
-        "SELECT * FROM NativeWorkChapter WHERE workId=? ORDER BY \"index\"",
-        &[json!(work_id)],
-    )?;
-    if chapters.is_empty() {
-        return Err("作品没有可并入的正文。".into());
+    for (offset, chapter) in plan.chapters.iter().enumerate() {
+        if chapter["index"].as_i64() != Some(merged + offset as i64 + 1) {
+            return Err("作品有缺章，请补齐待并入的章节后再继续。".into());
+        }
+        if chapter["content"].as_str().unwrap_or("").trim().is_empty() {
+            return Err("作品含空白章节，无法并入。".into());
+        }
     }
+
     let original = query(
-        &tx,
-        "SELECT * FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        db,
+        "SELECT id,normalizedIndex,sortOrder FROM Chapter WHERE projectId=? ORDER BY sortOrder",
         &[json!(project_id)],
     )?;
-    let mut text = String::new();
-    let mut offset = 0i64;
-    for chapter in &original {
-        let part = format!(
-            "{}\n{}\n\n",
-            crate::chapter_titles::original_title(chapter),
-            chapter["content"].as_str().unwrap_or("")
-        );
-        offset += part.encode_utf16().count() as i64;
-        text.push_str(&part);
-    }
-    let first_number = if work["continuationScope"].is_string() {
-        let last = crate::continuation::ending_number(&original);
-        let first = crate::chapter_titles::work_first(&tx, work_id)?;
-        if first != last + 1 || original.last().map(|row| &row["id"]) != work.get("startChapterId").filter(|id| !id.is_null()) {
+    let last = crate::continuation::ending_number(&original);
+    let first = crate::chapter_titles::work_first(db, work_id)?;
+    if merged > 0 {
+        let mut mapped = query(db,
+            "SELECT chapterIndex,targetChapterId,chapterNumber FROM NativeWorkMergeChapter WHERE workId=? ORDER BY chapterIndex",
+            &[json!(work_id)])?;
+        if mapped.is_empty() {
+            // Older versions recorded one merge. Its source document identifies the original target rows.
+            mapped = query(db,
+                "SELECT c.id AS targetChapterId,c.normalizedIndex AS chapterNumber FROM NativeWorkMerge m
+                 JOIN SourceDocument s ON s.projectId=m.projectId AND s.importedAt=m.mergedAt
+                 JOIN Chapter c ON c.sourceDocumentId=s.id AND c.projectId=m.projectId
+                 WHERE m.workId=? AND s.storedPath LIKE '%/sources/merged-%' ORDER BY c.sortOrder",
+                &[json!(work_id)])?;
+            for (index, row) in mapped.iter_mut().enumerate() {
+                row["chapterIndex"] = json!(index + 1);
+            }
+            plan.legacy_chapters = mapped.clone();
+        }
+        if mapped.len() as i64 != merged
+            || mapped.iter().enumerate().any(|(index, row)| {
+                row["chapterIndex"].as_u64() != Some(index as u64 + 1)
+                    || row["chapterNumber"].as_i64() != Some(first + index as i64)
+            })
+        {
+            return Err("无法核对旧的并入记录，请检查原文章节后再操作。".into());
+        }
+        if last != first + merged - 1
+            || original.len() < mapped.len()
+            || original[original.len() - mapped.len()..]
+                .iter()
+                .zip(&mapped)
+                .any(|(target, row)| {
+                    target["id"] != row["targetChapterId"]
+                        || target["normalizedIndex"] != row["chapterNumber"]
+                })
+        {
+            return Err("项目末章已变化，请核对已并入的章节，作品已保留。".into());
+        }
+        plan.first_number = last + 1;
+    } else if work["continuationScope"].is_string() {
+        if first != last + 1
+            || original.last().map(|row| &row["id"])
+                != work.get("startChapterId").filter(|id| !id.is_null())
+        {
             return Err(format!("项目末章已变化，作品从第 {first} 章开始，当前应从第 {} 章续写。请核对正文后再处理，作品已保留。", last + 1));
         }
-        last
+        plan.first_number = first;
     } else {
-        original.iter().filter_map(|chapter| chapter["normalizedIndex"].as_i64()).max().unwrap_or(0)
-    };
-    let first_order = original
+        plan.first_number = original
+            .iter()
+            .filter_map(|chapter| chapter["normalizedIndex"].as_i64())
+            .max()
+            .unwrap_or(0)
+            + 1;
+    }
+    plan.first_order = original
         .iter()
         .filter_map(|chapter| chapter["sortOrder"].as_i64())
         .max()
-        .unwrap_or(0);
-    crate::chapter_titles::save_work(&tx, work_id, first_number + 1)?;
+        .unwrap_or(0)
+        + 1;
+    Ok(plan)
+}
+
+pub(crate) fn preview_merge(db: &Connection, work_id: &str) -> Result<Value> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let plan = merge_plan(&tx, work_id)?;
+    let first = plan.chapters.first().map(|row| row["index"].clone());
+    let last = plan.chapters.last().map(|row| row["index"].clone());
+    let memory = if let (Some(first), Some(last)) = (&first, &last) {
+        one(&tx, "SELECT COUNT(*) AS n FROM NativeWorkMemory WHERE workId=? AND chapterIndex BETWEEN ? AND ?",
+            &[json!(work_id), first.clone(), last.clone()])?["n"].clone()
+    } else {
+        json!(0)
+    };
+    let count = plan.chapters.len();
+    Ok(json!({
+        "chapterCount": count, "memoryCount":memory, "firstIndex": first, "lastIndex": last,
+        "firstNumber": (count > 0).then_some(plan.first_number),
+        "lastNumber": (count > 0).then_some(plan.first_number + count as i64 - 1),
+        "chapterIds":plan.chapters.iter().map(|row| &row["id"]).collect::<Vec<_>>(),
+    }))
+}
+
+pub(crate) fn merge(
+    db: &mut Connection,
+    root: &Path,
+    work_id: &str,
+    body: &Value,
+) -> Result<Value> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let plan = merge_plan(&tx, work_id)?;
+    if plan.chapters.is_empty() {
+        let count = plan
+            .previous
+            .as_ref()
+            .map(|row| row["chapterCount"].clone());
+        return Ok(json!({"merge":plan.previous,"mergedChapterCount":count,"alreadyMerged":true}));
+    }
+    if body.get("expectedRange").is_some() {
+        let range = &body["expectedRange"];
+        if range["firstIndex"] != plan.chapters[0]["index"]
+            || range["lastIndex"] != plan.chapters.last().ok_or("待并入章节不存在。")?["index"]
+            || range["firstNumber"] != plan.first_number
+            || range["chapterIds"]
+                != json!(plan
+                    .chapters
+                    .iter()
+                    .map(|row| &row["id"])
+                    .collect::<Vec<_>>())
+        {
+            return Err("待并入章节已变化，请重新预览后确认。".into());
+        }
+    }
+
+    let project_id = &plan.project_id;
+    let mut text = String::new();
+    let mut offset = 0i64;
     let mut appended = Vec::new();
-    for (index, chapter) in chapters.iter().enumerate() {
-        let number = first_number + index as i64 + 1;
+    for (index, chapter) in plan.chapters.iter().enumerate() {
+        let number = plan.first_number + index as i64;
         let title = format!(
             "第{number}章 {}",
             crate::chapter_titles::display_title(&chapter["title"])
@@ -88,16 +219,13 @@ pub(crate) fn merge(db: &mut Connection, root: &Path, work_id: &str) -> Result<V
         offset += heading.encode_utf16().count() as i64;
         let start = offset;
         let content = chapter["content"].as_str().ok_or("作品正文无效。")?;
-        if content.trim().is_empty() {
-            return Err("作品含空白章节，无法并入。".into());
-        }
         text.push_str(content);
         offset += content.encode_utf16().count() as i64;
         appended.push((
             id(),
-            chapter["index"].as_i64().unwrap_or(index as i64 + 1),
+            chapter["index"].as_i64().ok_or("作品章序无效。")?,
             number,
-            first_order + index as i64 + 1,
+            plan.first_order + index as i64,
             title,
             start,
             offset,
@@ -107,8 +235,9 @@ pub(crate) fn merge(db: &mut Connection, root: &Path, work_id: &str) -> Result<V
         offset += 2;
     }
     if text.len() > 200 * 1024 * 1024 {
-        return Err("合并后的正文超过 200MB，请拆分后再操作。".into());
+        return Err("本次并入的正文超过 200MB，请拆分后再操作。".into());
     }
+
     let source_id = id();
     let stored = format!("projects/{project_id}/sources/merged-{source_id}.txt");
     let absolute = database::safe_path(root, &stored)?;
@@ -119,22 +248,46 @@ pub(crate) fn merge(db: &mut Connection, root: &Path, work_id: &str) -> Result<V
     }
     let outcome = (|| -> Result<Value> {
         let at = now();
-        execute(&tx,"INSERT INTO SourceDocument(id,projectId,fileName,format,storedPath,contentHash,encoding,byteSize,importedAt) VALUES(?,?,?,'txt',?,?,'UTF-8',?,?)", &[json!(source_id),json!(project_id),json!(format!("{}（已并入续写）.txt",project["name"].as_str().unwrap_or("原作"))),json!(stored),json!(format!("{:x}",Sha256::digest(text.as_bytes()))),json!(text.len()),json!(at)])?;
+        if plan.previous.is_none() {
+            crate::chapter_titles::save_work(&tx, work_id, plan.first_number)?;
+        }
+        for row in &plan.legacy_chapters {
+            execute(&tx, "INSERT INTO NativeWorkMergeChapter(workId,chapterIndex,targetChapterId,chapterNumber) VALUES(?,?,?,?)",
+                &[json!(work_id), row["chapterIndex"].clone(), row["targetChapterId"].clone(), row["chapterNumber"].clone()])?;
+        }
+        execute(&tx,"INSERT INTO SourceDocument(id,projectId,fileName,format,storedPath,contentHash,encoding,byteSize,importedAt) VALUES(?,?,?,'txt',?,?,'UTF-8',?,?)",
+            &[json!(source_id),json!(project_id),json!(format!("{}（并入续写章节）.txt",plan.project_name)),json!(stored),
+              json!(format!("{:x}",Sha256::digest(text.as_bytes()))),json!(text.len()),json!(at)])?;
         let mut mapped = HashMap::new();
         for (chapter_id, work_index, number, order, title, start, end, content) in &appended {
-            execute(&tx,"INSERT INTO Chapter(id,projectId,sourceDocumentId,rawTitle,normalizedIndex,content,startOffset,endOffset,sortOrder,splitMethod,parseConfidence,flagsJson,analysisStatus,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,'manual',1,'[]','pending',?,?)", &[json!(chapter_id),json!(project_id),json!(source_id),json!(title),json!(number),json!(content),json!(start),json!(end),json!(order),json!(at),json!(at)])?;
+            execute(&tx,"INSERT INTO Chapter(id,projectId,sourceDocumentId,rawTitle,normalizedIndex,content,startOffset,endOffset,sortOrder,splitMethod,parseConfidence,flagsJson,analysisStatus,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,'manual',1,'[]','pending',?,?)",
+                &[json!(chapter_id),json!(project_id),json!(source_id),json!(title),json!(number),json!(content),json!(start),json!(end),json!(order),json!(at),json!(at)])?;
+            execute(&tx,"INSERT INTO NativeWorkMergeChapter(workId,chapterIndex,targetChapterId,chapterNumber) VALUES(?,?,?,?)",
+                &[json!(work_id),json!(work_index),json!(chapter_id),json!(number)])?;
             mapped.insert(*work_index, chapter_id.as_str());
         }
         let (added, conflicts, skipped) = merge_memories(&tx, work_id, project_id, &mapped, at)?;
-        execute(&tx,"INSERT INTO NativeWorkMerge(workId,projectId,mergedAt,chapterCount,memoryAdded,memoryConflicts,memorySkipped) VALUES(?,?,?,?,?,?,?)", &[json!(work_id),json!(project_id),json!(at),json!(chapters.len()),json!(added),json!(conflicts),json!(skipped)])?;
+        execute(&tx,"INSERT INTO NativeWorkMerge(workId,projectId,mergedAt,chapterCount,memoryAdded,memoryConflicts,memorySkipped)
+             VALUES(?,?,?,?,?,?,?) ON CONFLICT(workId) DO UPDATE SET mergedAt=excluded.mergedAt,
+             chapterCount=chapterCount+excluded.chapterCount,memoryAdded=memoryAdded+excluded.memoryAdded,
+             memoryConflicts=memoryConflicts+excluded.memoryConflicts,memorySkipped=memorySkipped+excluded.memorySkipped",
+            &[json!(work_id),json!(project_id),json!(at),json!(appended.len()),json!(added),json!(conflicts),json!(skipped)])?;
         execute(
             &tx,
             "UPDATE NovelProject SET updatedAt=? WHERE id=?",
             &[json!(at), json!(project_id)],
         )?;
-        Ok(
-            json!({"merge":one(&tx,"SELECT * FROM NativeWorkMerge WHERE workId=?", &[json!(work_id)])?,"alreadyMerged":false}),
-        )
+        let mut result = one(
+            &tx,
+            "SELECT * FROM NativeWorkMerge WHERE workId=?",
+            &[json!(work_id)],
+        )?;
+        let total = result["chapterCount"].clone();
+        result["chapterCount"] = json!(appended.len());
+        result["memoryAdded"] = json!(added);
+        result["memoryConflicts"] = json!(conflicts);
+        result["memorySkipped"] = json!(skipped);
+        Ok(json!({"merge":result,"mergedChapterCount":total,"alreadyMerged":false}))
     })();
     match outcome {
         Ok(result) => match tx.commit() {
@@ -161,10 +314,14 @@ fn merge_memories(
     let mut added = 0;
     let mut conflicts = 0;
     let mut skipped = 0;
+    let (first, last) = (
+        chapters.keys().min().ok_or("待并入章节为空。")?,
+        chapters.keys().max().ok_or("待并入章节为空。")?,
+    );
     for snapshot in query(
         db,
-        "SELECT * FROM NativeWorkMemory WHERE workId=? ORDER BY chapterIndex,id",
-        &[json!(work_id)],
+        "SELECT * FROM NativeWorkMemory WHERE workId=? AND chapterIndex BETWEEN ? AND ? ORDER BY chapterIndex,id",
+        &[json!(work_id), json!(first), json!(last)],
     )? {
         let memory: Value =
             serde_json::from_str(snapshot["payloadJson"].as_str().ok_or("作品记忆无效。")?)
@@ -395,6 +552,9 @@ pub(crate) fn fork_to_project(
         "SELECT * FROM NativeWork WHERE id=? AND deletedAt IS NULL",
         &[json!(work_id)],
     )?;
+    if crate::works::current_work(&tx, work_id)?.is_string() {
+        return Err("这是旧版作品的历史快照，请从当前作品创建分支项目。".into());
+    }
     if work["continuationScope"].is_string() {
         return Err("末章续写作品只能并入所属项目。".into());
     }

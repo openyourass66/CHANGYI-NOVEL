@@ -1693,7 +1693,14 @@ fn rolling_fixed_uses_two_rounds_and_previews_request_budget() {
     let mut outputs = rolling_round(1, 4, "concluding");
     outputs.extend(rolling_round(5, 4, "concluding"));
     outputs.extend([json!({"issues":[]}), json!({"issues":[]})]);
-    let (address, server) = automation_mock(outputs);
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (address, server) = automation_mock_with_hook(outputs, move |request| {
+        if request == 8 {
+            arrived_tx.send(()).unwrap();
+            release_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        }
+    });
     let (mut f, project, plan, profile) = rolling_fixture(&address);
     f.request("PATCH", &format!("/api/projects/{project}/creation"),
         json!({"targetDraftChars":2600})).unwrap();
@@ -1711,7 +1718,13 @@ fn rolling_fixed_uses_two_rounds_and_previews_request_budget() {
     assert_eq!(estimate["maxChaptersPerRun"], 2);
     assert!(estimate["legacyRequestsEstimate"].as_u64().unwrap() > 14);
     let started = f.request("POST", &endpoint, body).unwrap();
+    arrived_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let after_first_round = f.request("GET", "/api/works", Value::Null).unwrap();
+    release_tx.send(()).unwrap();
+    assert_eq!(after_first_round["works"].as_array().unwrap().len(), 1);
+    assert_eq!(after_first_round["works"][0]["chapterCount"], 4);
     let done = wait_workflow(&mut f, started["workflowId"].as_str().unwrap(), "done");
+    assert_eq!(done["workId"], after_first_round["works"][0]["id"]);
     assert_eq!(done["round"], 2);
     assert_eq!(done["stopReason"], "target_reached");
     assert_eq!(done["generatedInRun"], 8);
@@ -1763,6 +1776,18 @@ fn rolling_auto_arc_stops_at_cap_and_a_new_run_continues_the_plan() {
     assert_eq!(capped["arcStatus"], "continuing");
     assert_eq!(capped["stopReason"], "safety_cap");
     assert!(capped["workId"].is_string());
+    let work_id = capped["workId"].as_str().unwrap();
+    let work_path = format!("/api/works/{work_id}");
+    let merge_path = format!("{work_path}/merge");
+    let preview_path = format!("{work_path}/merge-preview");
+    let first_work = f.request("GET", &work_path, Value::Null).unwrap()["work"].clone();
+    assert_eq!(first_work["chapterCount"], 5);
+    let first_merge = f.request("POST", &merge_path, json!({"confirmed":true})).unwrap();
+    assert_eq!(first_merge["merge"]["chapterCount"], 5);
+    let originals = f.request("GET", &format!("/api/projects/{project}/chapters"), Value::Null).unwrap();
+    let chapter = &originals["chapters"][1];
+    f.request("PATCH", &format!("/api/chapters/{}", chapter["id"].as_str().unwrap()),
+        json!({"rawTitle":"人工校对的标题"})).unwrap();
     body["maxChaptersPerRun"] = json!(10);
     let second = f.request("POST", &endpoint, body).unwrap();
     let continued = wait_workflow(&mut f, second["workflowId"].as_str().unwrap(), "done");
@@ -1771,9 +1796,68 @@ fn rolling_auto_arc_stops_at_cap_and_a_new_run_continues_the_plan() {
     assert_eq!(continued["generatedInRun"], 8);
     assert_eq!(continued["plan"]["draftCount"], 13);
     assert_eq!(continued["round"], 3);
+    assert_eq!(continued["workId"], capped["workId"]);
+    let works = f.request("GET", "/api/works", Value::Null).unwrap();
+    assert_eq!(works["works"].as_array().unwrap().len(), 1);
+    assert_eq!(works["works"][0]["mergedChapterCount"], 5);
+    assert_eq!(works["works"][0]["canMerge"], true);
+    let second_work = f.request("GET", &work_path, Value::Null).unwrap()["work"].clone();
+    assert_eq!(second_work["chapterCount"], 13);
+    assert_eq!(second_work["memoryCount"], 3);
+    assert_eq!(&second_work["chapters"].as_array().unwrap()[..5], first_work["chapters"].as_array().unwrap());
+    let preview = f.request("GET", &preview_path, Value::Null).unwrap();
+    assert_eq!(preview["chapterCount"], 8);
+    assert_eq!(preview["memoryCount"], 2);
+    let mut stale_preview = preview.clone();
+    stale_preview["lastIndex"] = json!(12);
+    assert!(f.request("POST", &merge_path, json!({"confirmed":true,"expectedRange":stale_preview})).is_err());
+    let merged = f.request("POST", &merge_path, json!({"confirmed":true,"expectedRange":preview})).unwrap();
+    assert_eq!(merged["merge"]["chapterCount"], 8);
+    assert_eq!(merged["mergedChapterCount"], 13);
+    assert_eq!(f.request("POST", &merge_path, json!({"confirmed":true,"expectedRange":preview})).unwrap()["alreadyMerged"], true);
+    let originals_after = f.request("GET", &format!("/api/projects/{project}/chapters"), Value::Null).unwrap();
+    assert_eq!(originals_after["chapters"].as_array().unwrap().len(), 14);
+    assert_eq!(originals_after["chapters"][1]["id"], chapter["id"]);
+    assert_eq!(originals_after["chapters"][1]["rawTitle"], "人工校对的标题");
+    let saved = f.request("POST", "/api/works/from-plan", json!({"projectId":project,"planId":plan})).unwrap();
+    assert_eq!(saved["work"]["id"], capped["workId"]);
+    assert_eq!(saved["addedChapters"], 0);
     let requests = server.join().unwrap();
     assert!(requests[8].contains("本卷沉淀标记1"));
     assert!(requests[15].contains("本卷沉淀标记6"));
+}
+
+#[test]
+fn deleting_a_work_between_rounds_keeps_it_hidden_until_a_new_save() {
+    let mut outputs = rolling_round(1, 4, "continuing");
+    outputs.extend(rolling_round(5, 4, "concluding"));
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (address, server) = automation_mock_with_hook(outputs, move |request| {
+        if request == 8 {
+            arrived_tx.send(()).unwrap();
+            release_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        }
+    });
+    let (mut f, project, plan, profile) = rolling_fixture(&address);
+    let started = f.request("POST", &format!("/api/projects/{project}/workflows"), json!({
+        "kind":"continue","planId":plan,"profileId":profile,"lengthMode":"fixed","targetChapters":8,
+    })).unwrap();
+    arrived_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let listed = f.request("GET", "/api/works", Value::Null).unwrap();
+    let work_id = listed["works"][0]["id"].as_str().unwrap();
+    f.request("DELETE", &format!("/api/works/{work_id}"), Value::Null).unwrap();
+    release_tx.send(()).unwrap();
+    let done = wait_workflow(&mut f, started["workflowId"].as_str().unwrap(), "done");
+    assert_eq!(done["plan"]["draftCount"], 8);
+    assert!(done["workId"].is_null());
+    changyi_desktop::works::backfill(&f.db).unwrap();
+    assert_eq!(f.request("GET", "/api/works", Value::Null).unwrap()["works"], json!([]));
+    let restored = f.request("POST", "/api/works/from-plan",
+        json!({"projectId":project,"planId":plan})).unwrap();
+    assert_eq!(restored["work"]["id"], work_id);
+    assert_eq!(restored["work"]["chapterCount"], 8);
+    server.join().unwrap();
 }
 
 #[test]
@@ -2548,6 +2632,66 @@ fn completed_works_are_independent_snapshots_with_generation_time() {
         .len(),
         1
     );
+}
+
+#[test]
+fn legacy_work_upgrade_retains_merge_progress_and_distinct_snapshots() {
+    let mut f = Fixture::new();
+    let (project, _, workflow) = seed_finished_work(&mut f);
+    let plan = database::one(&f.db,
+        "SELECT json_extract(configJson,'$.planId') AS id FROM NativeWorkflow WHERE id=?", &[json!(workflow)])
+        .unwrap()["id"].as_str().unwrap().to_owned();
+    changyi_desktop::works::backfill(&f.db).unwrap();
+    let first = f.request("GET", "/api/works", Value::Null).unwrap()["works"][0]["id"].as_str().unwrap().to_owned();
+    let merge = format!("/api/works/{first}/merge");
+    f.request("POST", &merge, json!({"confirmed":true})).unwrap();
+    let original = f.request("GET", &format!("/api/projects/{project}/chapters"), Value::Null).unwrap();
+    let original_id = original["chapters"][1]["id"].clone();
+    let legacy = database::id();
+    let divergent = database::id();
+    for snapshot in [&legacy, &divergent] {
+        database::execute(&f.db,
+            "INSERT INTO NativeWork(id,workflowId,title,sourceProjectId,sourceProjectName,direction,generatedAt,startChapterId,startChapterNumber,continuationScope)
+             SELECT ?,?,title,sourceProjectId,sourceProjectName,direction,generatedAt,startChapterId,startChapterNumber,continuationScope
+             FROM NativeWork WHERE id=?",
+            &[json!(snapshot), json!(format!("manual:{plan}:{snapshot}")), json!(first)]).unwrap();
+        database::execute(&f.db,
+            r#"INSERT INTO NativeWorkChapter(id,workId,"index",title,content)
+               SELECT ?,?,"index",title,CASE WHEN ? THEN '另一个版本' ELSE content END FROM NativeWorkChapter WHERE workId=?"#,
+            &[json!(database::id()), json!(snapshot), json!(snapshot == &divergent), json!(first)]).unwrap();
+        database::execute(&f.db,
+            "INSERT INTO NativeWorkNumbering(workId,firstNumber) SELECT ?,firstNumber FROM NativeWorkNumbering WHERE workId=?",
+            &[json!(snapshot), json!(first)]).unwrap();
+    }
+    database::execute(&f.db, r#"INSERT INTO NativeWorkChapter(id,workId,"index",title,content)
+        VALUES(?,?,2,'新章','只并入这段。')"#, &[json!(database::id()), json!(legacy)]).unwrap();
+    // The old schema tracked only the total number of chapters merged.
+    database::execute(&f.db, "DELETE FROM NativeWorkMergeChapter", &[]).unwrap();
+    database::execute(&f.db, "DELETE FROM NativeDirectionWork", &[]).unwrap();
+    changyi_desktop::works::backfill(&f.db).unwrap();
+    changyi_desktop::works::backfill(&f.db).unwrap();
+    let listed = f.request("GET", "/api/works", Value::Null).unwrap();
+    let rows = listed["works"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row["id"] == divergent));
+    assert!(rows.iter().any(|row| row["id"] == first && row["chapterCount"] == 2 && row["mergedChapterCount"] == 1));
+    let old = f.request("GET", &format!("/api/works/{legacy}"), Value::Null).unwrap();
+    assert_eq!(old["work"]["currentWorkId"], first);
+    assert_eq!(old["work"]["chapters"].as_array().unwrap().len(), 2);
+    assert!(f.request("POST", &format!("/api/works/{legacy}/merge"), json!({"confirmed":true})).is_err());
+    let preview_path = format!("/api/works/{first}/merge-preview");
+    let preview = f.request("GET", &preview_path, Value::Null).unwrap();
+    assert_eq!(preview["firstNumber"], 3);
+    assert_eq!(preview["chapterCount"], 1);
+
+    database::execute(&f.db, "UPDATE Chapter SET normalizedIndex=10 WHERE id=?", &[original_id.clone()]).unwrap();
+    assert!(f.request("POST", &merge, json!({"confirmed":true,"expectedRange":preview})).is_err());
+    database::execute(&f.db, "UPDATE Chapter SET normalizedIndex=2 WHERE id=?", &[original_id]).unwrap();
+    let result = f.request("POST", &merge, json!({"confirmed":true,"expectedRange":preview})).unwrap();
+    assert_eq!(result["merge"]["chapterCount"], 1);
+    assert_eq!(result["mergedChapterCount"], 2);
+    let source = database::one(&f.db, "SELECT storedPath FROM SourceDocument WHERE projectId=? ORDER BY rowid DESC LIMIT 1", &[json!(project)]).unwrap();
+    assert_eq!(fs::read_to_string(f.dir.path().join(source["storedPath"].as_str().unwrap())).unwrap(), "第3章 新章\n只并入这段。\n\n");
 }
 
 #[test]

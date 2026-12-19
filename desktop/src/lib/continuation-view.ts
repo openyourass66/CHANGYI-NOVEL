@@ -96,6 +96,7 @@ export type WorkflowEstimate = {
 
 export type ContinuationPlanView = {
   id: string;
+  workId?: string | null;
   projectId: string;
   direction: string;
   summary: string | null;

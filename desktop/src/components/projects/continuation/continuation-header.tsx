@@ -199,28 +199,23 @@ export function ContinuationHeader({
             <SlidersHorizontal className="size-3.5" />
             创作设置
           </Button>
-          {savedWorkId ? (
+          {savedWorkId && (
             <Button asChild variant="outline" size="sm">
               <Link to={`/works/${savedWorkId}`}>
                 <BookOpen className="size-3.5" />
                 打开作品
               </Link>
             </Button>
-          ) : (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={!selectedPlan || draftCount === 0 || savingWork}
-              onClick={onSaveWork}
-            >
-              {savingWork ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <Save className="size-3.5" />
-              )}
-              保存到作品库
-            </Button>
           )}
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={disabled || !selectedPlan || draftCount === 0 || savingWork}
+            onClick={onSaveWork}
+          >
+            {savingWork ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+            {savedWorkId ? "保存新增章节" : "保存到作品库"}
+          </Button>
           <Button
             size="sm"
             disabled={disabled || !selectedPlan || !hasProfile}

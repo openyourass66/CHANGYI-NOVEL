@@ -554,7 +554,7 @@ fn list(db: &Connection) -> Result<Value> {
     Ok(result)
 }
 fn list_snapshot(db: &Connection) -> Result<Value> {
-    let mut rows = query(db,"SELECT w.*,p.name AS projectName,k.id AS workId FROM NativeWorkflow w JOIN NovelProject p ON p.id=w.projectId LEFT JOIN NativeWork k ON k.workflowId=w.id AND k.deletedAt IS NULL ORDER BY w.createdAt DESC", &[])?;
+    let mut rows = query(db,"SELECT w.*,p.name AS projectName,k.id AS workId FROM NativeWorkflow w JOIN NovelProject p ON p.id=w.projectId LEFT JOIN NativeWorkflowWork a ON a.workflowId=w.id LEFT JOIN NativeWork k ON k.id=a.workId AND k.deletedAt IS NULL ORDER BY w.createdAt DESC", &[])?;
     for row in &mut rows {
         let steps = decode(row, "stepsJson");
         row["steps"] = steps.clone();
@@ -860,7 +860,11 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
             }
             let finished = now();
             let mut config = config;
+            let mut through_index = None;
             if !config["rolling"].is_null() {
+                through_index = Some(steps.as_array().and_then(|items| items.last())
+                    .and_then(|step| step["payload"]["maxIndex"].as_i64())
+                    .ok_or("本轮缺少结束章序。")?);
                 let mut rolling: Rolling =
                     serde_json::from_value(config["rolling"].clone()).map_err(|e| e.to_string())?;
                 let project = row["projectId"].as_str().ok_or("项目不存在。")?;
@@ -873,6 +877,7 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
                 rolling.generated_in_run = generated;
                 rolling.stop_reason = rolling.stop_reason().map(str::to_owned);
                 if rolling.stop_reason.is_none() {
+                    crate::works::archive(&tx, &current, finished, through_index)?;
                     rolling.round += 1;
                     rolling.arc_status = None;
                     let mut steps = steps.as_array().cloned().ok_or("流程步骤无效。")?;
@@ -894,7 +899,7 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
                 config["rolling"] = json!(rolling);
             }
             if current["kind"] == "continue" {
-                crate::works::archive(&tx, &current, finished)?;
+                crate::works::archive(&tx, &current, finished, through_index)?;
             }
             execute(
                 &tx,

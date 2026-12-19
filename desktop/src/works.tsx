@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link, useLoaderData } from "react-router-dom";
+import { Link, useLoaderData, useRevalidator } from "react-router-dom";
 import { BookOpen, CalendarDays, FileText, LibraryBig, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -7,17 +7,17 @@ import { api } from "./bridge";
 import { MergeWorkButton } from "./merge-work-button";
 
 export type WorkChapter = { id: string; index: number; chapterNumber: number; title: string | null; content: string; version: number };
-export type Work = { id: string; title: string; sourceProjectId: string | null; sourceProjectName: string; direction: string; generatedAt: string; chapterCount: number; charCount: number; chapters: WorkChapter[]; memoryCount: number; mergedAt: string | null; mergedProjectId?: string | null; startChapterId?: string | null; startChapterNumber?: number | null; continuationScope?: "project_end" | "fork_end" | null; isBranch?: boolean; canMerge?: boolean; canFork?: boolean };
+export type Work = { id: string; title: string; sourceProjectId: string | null; sourceProjectName: string; direction: string; generatedAt: string; chapterCount: number; charCount: number; chapters: WorkChapter[]; memoryCount: number; mergedAt: string | null; mergedChapterCount?: number; mergedProjectId?: string | null; startChapterId?: string | null; startChapterNumber?: number | null; continuationScope?: "project_end" | "fork_end" | null; isBranch?: boolean; canMerge?: boolean; canFork?: boolean; currentWorkId?: string | null; currentWorkAvailable?: boolean };
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false, timeZone: "Asia/Shanghai" });
 export function generationTime(value: string) { return dateFormat.format(new Date(value)); }
 export function WorksLibrary() {
-  const data = useLoaderData() as { works: Work[] };
-  const [works, setWorks] = useState(data.works);
+  const { works } = useLoaderData() as { works: Work[] };
+  const revalidator = useRevalidator();
   const [target, setTarget] = useState<Work | null>(null);
   const [busy, setBusy] = useState(false); const [error, setError] = useState("");
   async function remove() {
     if (!target) return; setBusy(true);
-    try { await api(`/api/works/${target.id}`, "DELETE"); setWorks((old) => old.filter((w) => w.id !== target.id)); setTarget(null); setError(""); }
+    try { await api(`/api/works/${target.id}`, "DELETE"); await revalidator.revalidate(); setTarget(null); setError(""); }
     catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
   return <div className="mx-auto w-full max-w-7xl space-y-7 px-6 py-8">
