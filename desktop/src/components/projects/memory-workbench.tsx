@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "@/compat/link";
 import { notify } from "@/components/operation-prompt";
-import { ArrowRight, Check, Download, Loader2, MapPin, Pencil, Plus, RotateCcw, Search, ShieldAlert, Trash2, TriangleAlert, X } from "lucide-react";
+import { ArrowRight, Check, Download, Feather, Loader2, MapPin, Pencil, Plus, RotateCcw, Search, ShieldAlert, Sparkles, Trash2, TriangleAlert, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -39,6 +39,12 @@ import { MemoryEditor, type ChapterOption } from "@/components/projects/memory-e
 import { MemoryImportDialog } from "@/components/projects/memory-import-dialog";
 import { KnowledgePanel } from "@/components/projects/knowledge-panel";
 import { ProjectNav } from "@/components/projects/project-nav";
+import { AnalysisPanel } from "@/components/projects/analysis-panel";
+import { CloudAuthorizeDialog } from "@/components/projects/cloud-authorize-dialog";
+import { useAnalysisRun } from "@/components/projects/use-analysis-run";
+import type { ProfileView } from "@/lib/ai/profiles";
+import type { RunStatusView } from "@/lib/ai/runner";
+import type { TaskSummary } from "@/lib/ai/tasks/registry";
 
 type MemoryListResponse = {
   entries: MemoryEntryView[];
@@ -49,7 +55,8 @@ type MemoryListResponse = {
 
 const ALL = "all" as const;
 const CORE = "core" as const;
-type CategoryFilter = MemoryCategory | typeof CORE | typeof ALL;
+const RULES = "rules" as const;
+type CategoryFilter = MemoryCategory | typeof CORE | typeof RULES | typeof ALL;
 
 const dateFmt = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
@@ -66,8 +73,25 @@ const CORE_CATEGORIES: MemoryCategory[] = [
   "style",
   "glossary",
 ];
+const FIVE_CORE_GROUPS: { id: CategoryFilter; label: string; categories: MemoryCategory[] }[] = [
+  { id: "character", label: "人物档案", categories: ["character"] },
+  { id: RULES, label: "世界与规则（含术语）", categories: ["story-bible", "glossary"] },
+  { id: "timeline", label: "时间线（关键节点）", categories: ["timeline"] },
+  { id: "thread", label: "未解悬念", categories: ["thread"] },
+  { id: "style", label: "文风指南", categories: ["style"] },
+];
 const INDEX_CATEGORIES: MemoryCategory[] = ["chapter-note", "summary", "outline"];
 const CORE_SET = new Set<MemoryCategory>(CORE_CATEGORIES);
+
+export type AnalysisChapterItem = {
+  id: string;
+  index: number;
+  normalizedIndex: number;
+  volumeTitle?: string | null;
+  title: string;
+  rawTitle: string;
+  charCount: number;
+};
 
 export function MemoryWorkbench({
   projectId,
@@ -78,6 +102,13 @@ export function MemoryWorkbench({
   initialKnowledge,
   initialProposals = [],
   chapters,
+  analysisChapters = [],
+  profiles = [],
+  analysisProfileId = null,
+  analysisTasks = [],
+  initialAnalysisRun = null,
+  analysisTaskRuns = {},
+  defaultOpenExtract = false,
   plans = [],
   focusEntryId = null,
 }: {
@@ -89,6 +120,13 @@ export function MemoryWorkbench({
   initialKnowledge: KnowledgeView[];
   initialProposals?: ProposalView[];
   chapters: ChapterOption[];
+  analysisChapters?: AnalysisChapterItem[];
+  profiles?: ProfileView[];
+  analysisProfileId?: string | null;
+  analysisTasks?: TaskSummary[];
+  initialAnalysisRun?: RunStatusView | null;
+  analysisTaskRuns?: Record<string, RunStatusView | null>;
+  defaultOpenExtract?: boolean;
   plans?: { id: string; direction: string }[];
   /** 由 ?entry= 传入时，进入页面后滚动到该条目并短暂高亮。 */
   focusEntryId?: string | null;
@@ -120,6 +158,16 @@ export function MemoryWorkbench({
     entry: MemoryEntryView | null;
     category: MemoryCategory;
   } | null>(null);
+  const [extractDrawerOpen, setExtractDrawerOpen] = useState(defaultOpenExtract);
+
+  const defaultProfileId = useMemo(
+    () =>
+      analysisProfileId ??
+      profiles.find((p) => p.isDefault)?.id ??
+      profiles[0]?.id ??
+      "",
+    [analysisProfileId, profiles],
+  );
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -140,6 +188,9 @@ export function MemoryWorkbench({
     const observer = new ResizeObserver(fitToWindow);
     observer.observe(root);
     if (root.parentElement) observer.observe(root.parentElement);
+    const header = root.querySelector("header");
+    if (header) observer.observe(header);
+    if (panel.parentElement) observer.observe(panel.parentElement);
     window.addEventListener("resize", fitToWindow);
     return () => { observer.disconnect(); window.removeEventListener("resize", fitToWindow); };
   }, [tab]);
@@ -168,7 +219,9 @@ export function MemoryWorkbench({
       setLoading(true);
       try {
         const p = new URLSearchParams();
-        if (nextCategory !== ALL && nextCategory !== CORE) p.set("category", nextCategory);
+        if (nextCategory !== ALL && nextCategory !== CORE && nextCategory !== RULES) {
+          p.set("category", nextCategory);
+        }
         if (nextQuery.trim()) p.set("q", nextQuery.trim());
         if (nextLayer !== ALL) p.set("layer", nextLayer);
         if (nextLayer === "creation" && nextPlan !== ALL) p.set("planId", nextPlan);
@@ -268,7 +321,12 @@ export function MemoryWorkbench({
   function openCreate() {
     setEditor({
       entry: null,
-      category: category === ALL || category === CORE ? CORE_CATEGORIES[0] : category,
+      category:
+        category === ALL || category === CORE
+          ? CORE_CATEGORIES[0]
+          : category === RULES
+            ? "story-bible"
+            : category,
     });
   }
 
@@ -312,10 +370,49 @@ export function MemoryWorkbench({
     }
   }
 
-  const visibleEntries = useMemo(
-    () => (category === CORE ? entries.filter((e) => CORE_SET.has(e.category)) : entries),
-    [entries, category],
-  );
+  const {
+    run: styleRun,
+    runActive: styleRunning,
+    busy: styleBusy,
+    preview: stylePreview,
+    authOpen: styleAuthOpen,
+    setAuthOpen: setStyleAuthOpen,
+    authorizing: styleAuthorizing,
+    start: startStyleSample,
+    confirmAuthorize: confirmStyleAuthorize,
+  } = useAnalysisRun({
+    projectId,
+    initialRun: null,
+    onSettled: (settled) => {
+      if (settled.status === "done") {
+        notify.success("已抽样生成《文风指南》，并写入故事记忆/提案");
+      }
+      void Promise.all([refreshProposals(), load(category, query, layer, planFilter)]);
+    },
+  });
+
+  async function handleSampleStyle() {
+    if (!defaultProfileId) {
+      notify.error("请先在「设置」中配置模型档案。");
+      return;
+    }
+    if (chapters.length === 0) {
+      notify.error("请先导入原著章节，再抽样生成文风指南。");
+      return;
+    }
+    await startStyleSample({
+      taskType: "style-sample",
+      profileId: defaultProfileId,
+    });
+  }
+
+  const visibleEntries = useMemo(() => {
+    if (category === CORE) return entries.filter((e) => CORE_SET.has(e.category));
+    if (category === RULES) {
+      return entries.filter((e) => e.category === "story-bible" || e.category === "glossary");
+    }
+    return entries;
+  }, [entries, category]);
   const entryById = useMemo(
     () => new Map(entries.map((e) => [e.id, e])),
     [entries],
@@ -331,41 +428,86 @@ export function MemoryWorkbench({
   const conflictedInboxCount = inboxProposals.length - pendingInboxCount;
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const coreTotal = CORE_CATEGORIES.reduce((sum, c) => sum + (counts[c] ?? 0), 0);
+  const rulesTotal = (counts["story-bible"] ?? 0) + (counts.glossary ?? 0);
   const currentCount =
-    category === ALL ? total : category === CORE ? coreTotal : (counts[category] ?? 0);
+    category === ALL
+      ? total
+      : category === CORE
+        ? coreTotal
+        : category === RULES
+          ? rulesTotal
+          : (counts[category] ?? 0);
   const allSelected = visibleEntries.length > 0 && visibleEntries.every((e) => selectedIds.has(e.id));
 
   return (
-    <div ref={rootRef} className="mx-auto w-full max-w-7xl space-y-5 px-4 py-6 lg:px-6">
+    <div ref={rootRef} className="mx-auto w-full max-w-7xl space-y-3 px-4 py-4 lg:px-6">
       <ProjectNav projectId={projectId} />
-      <header className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1.5">
-          <h1 className="text-2xl font-semibold tracking-tight">{projectName}</h1>
-          <p className="text-sm text-muted-foreground">
-            故事记忆 · 默认聚焦人物、设定、时间线与悬念等核心资产；章节笔记归入下方索引区，人工修改不被覆盖。
+      <header className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-4 py-3">
+        <div className="min-w-0 space-y-0.5">
+          <h1 className="truncate text-lg font-semibold tracking-tight">
+            {projectName} · 故事记忆
+          </h1>
+          <p className="hidden text-xs text-muted-foreground lg:block">
+            5 大核心资产：可直接粘贴设定文档跳过逐章分析，也可抽样生成文风指南或展开 AI 提取。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" asChild>
+          <MemoryImportDialog
+            projectId={projectId}
+            triggerVariant="default"
+            onImported={() => {
+              void load(category, query);
+            }}
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={styleRunning || styleBusy || chapters.length === 0}
+            onClick={() => void handleSampleStyle()}
+          >
+            {styleRunning || styleBusy ? (
+              <Loader2 className="size-4 animate-spin" aria-hidden />
+            ) : (
+              <Feather className="size-4" aria-hidden />
+            )}
+            抽样生成文风指南（1 次请求）
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setExtractDrawerOpen(true)}
+          >
+            <Sparkles className="size-4" aria-hidden />
+            AI 提取原著记忆
+          </Button>
+          <Button variant="outline" size="sm" asChild>
+            <a href={`/api/projects/${projectId}/memory/export`}>
+              <Download className="size-4" aria-hidden />
+              导出
+            </a>
+          </Button>
+          <Button variant="secondary" size="sm" asChild>
             <Link href={`/projects/${projectId}/continuation`}>
               前往续写创作
               <ArrowRight className="size-4" aria-hidden />
             </Link>
           </Button>
-          <MemoryImportDialog
-            projectId={projectId}
-            onImported={() => {
-              void load(category, query);
-            }}
-          />
-          <Button variant="outline" size="sm" asChild>
-            <a href={`/api/projects/${projectId}/memory/export`}>
-              <Download className="size-4" aria-hidden />
-              导出记忆
-            </a>
-          </Button>
         </div>
       </header>
+
+      {styleRunning && styleRun && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between gap-3 rounded-xl border bg-card px-4 py-2.5 text-xs"
+        >
+          <div className="flex items-center gap-2">
+            <Loader2 className="size-3.5 animate-spin text-primary" />
+            <span>正在抽样原著代表章节生成《文风指南》（仅 1 次请求）…</span>
+          </div>
+          <span className="font-mono text-muted-foreground">进行中</span>
+        </div>
+      )}
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)} className="gap-4">
         <TabsList>
@@ -458,33 +600,39 @@ export function MemoryWorkbench({
               <div className="space-y-3 rounded-lg border bg-card p-1.5 md:h-full md:overflow-y-auto md:overscroll-contain">
                 <div className="space-y-0.5">
                   <p className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-muted-foreground">
-                    核心故事记忆
+                    核心记忆（直接参与续写）
                   </p>
                   <CategoryButton
                     active={category === CORE}
-                    label="核心全部"
+                    label="全部核心记忆"
                     count={coreTotal}
                     onClick={() => selectCategory(CORE)}
                   />
-                  {CORE_CATEGORIES.map((c) => (
-                    <CategoryButton
-                      key={c}
-                      active={category === c}
-                      label={MEMORY_CATEGORY[c]}
-                      count={counts[c] ?? 0}
-                      onClick={() => selectCategory(c)}
-                    />
-                  ))}
+                  {FIVE_CORE_GROUPS.map((group) => {
+                    const groupCount = group.categories.reduce(
+                      (sum, c) => sum + (counts[c] ?? 0),
+                      0,
+                    );
+                    return (
+                      <CategoryButton
+                        key={group.id}
+                        active={category === group.id}
+                        label={group.label}
+                        count={groupCount}
+                        onClick={() => selectCategory(group.id)}
+                      />
+                    );
+                  })}
                 </div>
                 <div className="space-y-0.5 border-t pt-2">
                   <p className="px-2.5 pt-0.5 pb-1 text-[11px] font-medium text-muted-foreground">
-                    索引与摘要
+                    后台检索索引（不干扰主列表）
                   </p>
                   {INDEX_CATEGORIES.map((c) => (
                     <CategoryButton
                       key={c}
                       active={category === c}
-                      label={MEMORY_CATEGORY[c]}
+                      label={c === "chapter-note" ? "章节笔记索引" : MEMORY_CATEGORY[c]}
                       count={counts[c] ?? 0}
                       onClick={() => selectCategory(c)}
                     />
@@ -853,6 +1001,62 @@ export function MemoryWorkbench({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {extractDrawerOpen && (
+        <div
+          className="fixed inset-x-0 bottom-0 top-14 z-40 flex justify-end bg-black/40 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="AI 提取原著记忆"
+        >
+          <div className="flex h-full w-full max-w-4xl flex-col border-l bg-background shadow-xl">
+            <div className="flex items-center justify-between border-b bg-card px-5 py-3.5">
+              <div>
+                <h2 className="text-base font-semibold">AI 提取原著记忆</h2>
+                <p className="text-xs text-muted-foreground">
+                  支持全书/指定区间分批理解、针对性检索理解与全书统合；完成后自动同步回故事记忆列表。
+                </p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setExtractDrawerOpen(false);
+                  void Promise.all([refreshProposals(), load(category, query, layer, planFilter)]);
+                }}
+              >
+                <X className="size-4" />
+                关闭并刷新记忆
+              </Button>
+            </div>
+            <div className="flex-1 overflow-y-auto">
+              <AnalysisPanel
+                projectId={projectId}
+                projectName={projectName}
+                chapters={analysisChapters}
+                profiles={profiles}
+                tasks={analysisTasks}
+                initialProposals={proposals}
+                initialCounts={counts}
+                initialRun={initialAnalysisRun}
+                taskRuns={analysisTaskRuns}
+                totalMemory={total}
+                hasMemory={total > 0}
+                initialStage={initialAnalysisRun?.taskType ?? null}
+                analysisProfileId={analysisProfileId}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      <CloudAuthorizeDialog
+        open={styleAuthOpen}
+        preview={stylePreview}
+        authorizing={styleAuthorizing}
+        onOpenChange={setStyleAuthOpen}
+        onConfirm={() => void confirmStyleAuthorize()}
+      />
     </div>
   );
 }

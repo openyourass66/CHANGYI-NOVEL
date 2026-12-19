@@ -10,7 +10,6 @@ import { OperationPromptHost, notify } from "@/components/operation-prompt";
 import { ProjectLibrary } from "@/components/projects/project-library";
 import { ChapterWorkspace } from "@/components/projects/chapter-workspace";
 import { MemoryWorkbench } from "@/components/projects/memory-workbench";
-import { AnalysisPanel } from "@/components/projects/analysis-panel";
 import { ContinuationPanel } from "@/components/projects/continuation-panel";
 import { ProfileManager } from "@/components/settings/profile-manager";
 import { Button } from "@/components/ui/button";
@@ -91,31 +90,29 @@ type MemoryData = Workspace & {
   knowledge: import("@/lib/memory-view").KnowledgeView[];
   plans: import("@/lib/continuation-view").ContinuationPlanView[];
   proposals: import("@/lib/ai/types").ProposalView[];
-};
-
-function Memory() {
-  const data = useLoaderData() as MemoryData;
-  return <MemoryWorkbench key={data.project.id} projectId={data.project.id} projectName={data.project.name}
-    initialEntries={data.memory.entries} initialCounts={data.memory.counts} initialConflicts={data.memory.conflicts} initialKnowledge={data.knowledge}
-    initialProposals={data.proposals}
-    chapters={data.chapters.map((chapter, i) => ({ id: chapter.id, index: i + 1, title: chapter.rawTitle }))}
-    plans={data.plans.map((plan) => ({ id: plan.id, direction: plan.direction }))}
-    focusEntryId={new URLSearchParams(location.hash.split("?")[1] ?? "").get("entry")} />;
-}
-
-type AnalysisData = Workspace & {
   profiles: import("@/lib/ai/profiles").ProfileView[];
   analysisProfileId: string | null;
-  proposals: import("@/lib/ai/types").ProposalView[];
-  counts: Record<string, number>;
   run: import("@/lib/ai/runner").RunStatusView | null;
   taskRuns: Record<string, import("@/lib/ai/runner").RunStatusView | null>;
-  totalMemory: number;
 };
 
-function Analysis() {
-  const data = useLoaderData() as AnalysisData;
-  const chapters = data.chapters.map((chapter, index) => ({
+const ANALYSIS_TASKS: import("@/lib/ai/tasks/registry").TaskSummary[] = [{
+  type: "chapter-extract", label: "章节理解", scope: "chapter" as const, unitLabel: "批",
+  description: "按全部章节或指定区间分批理解原文，产出人物、设定、时间线、悬念与章节笔记提案。",
+  requirement: null,
+},{
+  type: "targeted-understanding", label: "针对性理解", scope: "project" as const, unitLabel: "项",
+  description: "按人物、事件或创作要求在本地检索相关原著章节并按预算节选理解，不发送整本小说。",
+  requirement: null,
+},{
+  type: "book-synthesis", label: "全书统合", scope: "project", unitLabel: "项",
+  description: "在已有记忆之上统合全书，产出概要、时间线、结局状态与未决线索（可选）。",
+  requirement: "memory",
+}];
+
+function Memory({ defaultOpenExtract = false }: { defaultOpenExtract?: boolean }) {
+  const data = useLoaderData() as MemoryData;
+  const analysisChapters = data.chapters.map((chapter, index) => ({
     id: chapter.id,
     index: index + 1,
     normalizedIndex: chapter.normalizedIndex,
@@ -124,24 +121,19 @@ function Analysis() {
     rawTitle: chapter.rawTitle,
     charCount: chapter.charCount,
   }));
-  const tasks: import("@/lib/ai/tasks/registry").TaskSummary[] = [{
-    type: "chapter-extract", label: "章节理解", scope: "chapter" as const, unitLabel: "批",
-    description: "按全部章节或指定区间分批理解原文，产出章节笔记、事件、人物、设定、悬念与术语提案。",
-    requirement: null,
-  },{
-    type: "targeted-understanding", label: "针对性理解", scope: "project" as const, unitLabel: "项",
-    description: "按人物、事件或创作要求在本地检索相关原著章节并按预算节选理解，不发送整本小说。",
-    requirement: null,
-  },{
-    type: "book-synthesis", label: "全书统合", scope: "project", unitLabel: "项",
-    description: "在已有记忆之上统合全书，产出概要、结局状态、未决线索与续写约束（可选）。",
-    requirement: "memory",
-  }];
-  return <AnalysisPanel key={`${data.project.id}:${data.run?.id}`} projectId={data.project.id} projectName={data.project.name}
-    chapters={chapters} profiles={data.profiles} tasks={tasks} initialProposals={data.proposals}
-    initialCounts={data.counts} initialRun={data.run} taskRuns={data.taskRuns}
-    totalMemory={data.totalMemory} hasMemory={data.totalMemory > 0} initialStage={data.run?.taskType ?? null}
-    analysisProfileId={data.analysisProfileId} />;
+  return <MemoryWorkbench key={`${data.project.id}:${defaultOpenExtract ? "extract" : "mem"}`} projectId={data.project.id} projectName={data.project.name}
+    initialEntries={data.memory.entries} initialCounts={data.memory.counts} initialConflicts={data.memory.conflicts} initialKnowledge={data.knowledge}
+    initialProposals={data.proposals}
+    chapters={data.chapters.map((chapter, i) => ({ id: chapter.id, index: i + 1, title: chapter.rawTitle }))}
+    analysisChapters={analysisChapters}
+    profiles={data.profiles}
+    analysisProfileId={data.analysisProfileId}
+    analysisTasks={ANALYSIS_TASKS}
+    initialAnalysisRun={data.run}
+    analysisTaskRuns={data.taskRuns}
+    defaultOpenExtract={defaultOpenExtract}
+    plans={data.plans.map((plan) => ({ id: plan.id, direction: plan.direction }))}
+    focusEntryId={new URLSearchParams(location.hash.split("?")[1] ?? "").get("entry")} />;
 }
 
 type ContinuationData = Workspace & {
@@ -226,29 +218,28 @@ function ErrorPage() {
 
 const workspaceLoader = ({ params }: { params: Record<string, string | undefined> }) => api<Workspace>(`/api/projects/${params.id}/workspace`);
 const memoryLoader = async ({ params }: { params: Record<string, string | undefined> }): Promise<MemoryData> => {
-  const [workspace, memory, knowledge, plans, proposals] = await Promise.all([
-    workspaceLoader({ params }),
-    api<MemoryData["memory"]>(`/api/projects/${params.id}/memory`),
-    api<{ knowledge: MemoryData["knowledge"] }>(`/api/projects/${params.id}/knowledge`),
-    api<{ plans: MemoryData["plans"] }>(`/api/projects/${params.id}/plans`),
-    api<{ proposals: MemoryData["proposals"] }>(`/api/projects/${params.id}/proposals`),
-  ]);
-  return { ...workspace, memory, knowledge: knowledge.knowledge, plans: plans.plans, proposals: proposals.proposals };
-};
-const analysisLoader = async ({ params }: { params: Record<string, string | undefined> }): Promise<AnalysisData> => {
   const id = params.id;
-  const [workspace, profiles, proposals, latest, memory, analysisSettings] = await Promise.all([
+  const [workspace, memory, knowledge, plans, proposals, profiles, latest, analysisSettings] = await Promise.all([
     workspaceLoader({ params }),
-    api<{ profiles: AnalysisData["profiles"] }>("/api/model-profiles"),
-    api<{ proposals: AnalysisData["proposals"]; counts: Record<string, number> }>(`/api/projects/${id}/proposals`),
-    api<{ run: AnalysisData["run"]; taskRuns: AnalysisData["taskRuns"] }>(`/api/projects/${id}/analysis`),
-    api<{ counts: Record<string, number> }>(`/api/projects/${id}/memory`),
+    api<MemoryData["memory"]>(`/api/projects/${id}/memory`),
+    api<{ knowledge: MemoryData["knowledge"] }>(`/api/projects/${id}/knowledge`),
+    api<{ plans: MemoryData["plans"] }>(`/api/projects/${id}/plans`),
+    api<{ proposals: MemoryData["proposals"] }>(`/api/projects/${id}/proposals`),
+    api<{ profiles: MemoryData["profiles"] }>("/api/model-profiles"),
+    api<{ run: MemoryData["run"]; taskRuns: MemoryData["taskRuns"] }>(`/api/projects/${id}/analysis`),
     api<{ modelProfileId: string | null }>("/api/settings/analysis"),
   ]);
-  return { ...workspace, profiles: profiles.profiles, analysisProfileId: analysisSettings.modelProfileId,
-    proposals: proposals.proposals, counts: proposals.counts,
-    run: newestRun(latest.taskRuns,["chapter-extract","range-understanding","targeted-understanding","book-synthesis"]), taskRuns: latest.taskRuns,
-    totalMemory: Object.values(memory.counts).reduce((sum, count) => sum + count, 0) };
+  return {
+    ...workspace,
+    memory,
+    knowledge: knowledge.knowledge,
+    plans: plans.plans,
+    proposals: proposals.proposals,
+    profiles: profiles.profiles,
+    analysisProfileId: analysisSettings.modelProfileId,
+    run: newestRun(latest.taskRuns, ["chapter-extract", "range-understanding", "targeted-understanding", "book-synthesis", "style-sample"]),
+    taskRuns: latest.taskRuns,
+  };
 };
 function newestRun(runs:Record<string,import("@/lib/ai/runner").RunStatusView|null>,types:string[]) {
   return types.map((type)=>runs[type]).filter((run):run is import("@/lib/ai/runner").RunStatusView=>Boolean(run))
@@ -276,7 +267,7 @@ const router = createHashRouter([{
     { path: "/works/:workId", loader: ({params}) => api(`/api/works/${params.workId}`), element: <Reader /> },
     { path: "/projects/:id", loader: workspaceLoader, element: <Chapters /> },
     { path: "/projects/:id/memory", loader: memoryLoader, element: <Memory /> },
-    { path: "/projects/:id/analysis", loader: analysisLoader, element: <Analysis /> },
+    { path: "/projects/:id/analysis", loader: memoryLoader, element: <Memory defaultOpenExtract /> },
     { path: "/projects/:id/continuation", loader: continuationLoader, element: <Continuation /> },
     { path: "/projects/:id/read", element: <Navigate to="/works" replace /> },
     { path: "*", element: <NotFoundPage /> },

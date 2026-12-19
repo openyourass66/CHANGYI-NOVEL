@@ -194,7 +194,7 @@ fn historical_direction_copies_a_resumable_isolated_snapshot() {
         assert_eq!(snapshot["memoryProposals"], json!([]));
     }
 
-    let (base_url, prompts) = spawn_mock(vec![json!({"issues":[]}); 2]);
+    let (base_url, prompts) = spawn_mock(vec![json!({"issues":[]})]);
     let profile = f.request("POST", "/api/model-profiles", json!({
         "name":"测试模型","provider":"openai-compatible","model":"mock","baseUrl":base_url,"isLocal":true
     })).unwrap();
@@ -211,7 +211,7 @@ fn historical_direction_copies_a_resumable_isolated_snapshot() {
     let finished = wait_run(&mut f, run["runId"].as_str().unwrap());
     assert_eq!(finished["status"], "done", "{finished}");
     let prompts = prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts.len(), 1);
     for prompt in prompts.iter() {
         for included in [
             "继续南下",

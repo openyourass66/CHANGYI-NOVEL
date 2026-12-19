@@ -40,6 +40,7 @@ pub fn open(directory: &Path) -> Result<Connection> {
     db.execute_batch(include_str!("automation.sql"))
         .map_err(|e| e.to_string())?;
     migrate_creation_scope(&db)?;
+    migrate_creation_workflow_settings(&db)?;
     crate::project_fork::recover(&db, directory)?;
     crate::works::backfill(&db)?;
     crate::chapter_titles::backfill(&db)?;
@@ -58,6 +59,60 @@ fn ensure_column(db: &Connection, table: &str, column: &str, definition: &str) -
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn migrate_creation_workflow_settings(db: &Connection) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    for (column, definition) in [
+        ("autoFixMode", "TEXT NOT NULL DEFAULT 'error_only' CHECK(autoFixMode IN ('error_only', 'none', 'all'))"),
+        ("batchReview", "INTEGER NOT NULL DEFAULT 1 CHECK(batchReview IN (0, 1))"),
+        ("batchMemory", "INTEGER NOT NULL DEFAULT 1 CHECK(batchMemory IN (0, 1))"),
+        ("coreMemoryFirst", "INTEGER NOT NULL DEFAULT 1 CHECK(coreMemoryFirst IN (0, 1))"),
+        ("maxChaptersPerRun", "INTEGER NOT NULL DEFAULT 30 CHECK(typeof(maxChaptersPerRun) = 'integer' AND maxChaptersPerRun BETWEEN 1 AND 100)"),
+        ("targetDraftChars", "INTEGER NOT NULL DEFAULT 2000 CHECK(typeof(targetDraftChars) = 'integer' AND targetDraftChars BETWEEN 1000 AND 6000)"),
+    ] {
+        ensure_column(&tx, "NativeCreationSettings", column, definition)?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn creation_workflow_migration_preserves_old_settings_and_is_idempotent() {
+    use crate::continuation::{
+        creation_settings_row, creation_workflow_settings, AutoFixMode, CreationWorkflowSettings,
+    };
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE NativeCreationSettings (
+            projectId TEXT PRIMARY KEY, startChapterId TEXT, requirement TEXT NOT NULL,
+            branchMode TEXT NOT NULL, updatedAt INTEGER NOT NULL
+         );
+         INSERT INTO NativeCreationSettings VALUES ('project', 'chapter', 'keep this', 'free', 123);",
+    ).unwrap();
+
+    migrate_creation_workflow_settings(&db).unwrap();
+    let row = creation_settings_row(&db, "project").unwrap().unwrap();
+    assert_eq!(row["startChapterId"], "chapter");
+    assert_eq!(row["requirement"], "keep this");
+    assert_eq!(row["branchMode"], "free");
+    assert_eq!(row["updatedAt"], "1970-01-01T00:00:00.123Z");
+    assert_eq!(
+        creation_workflow_settings(&db, "project").unwrap(),
+        CreationWorkflowSettings::default()
+    );
+
+    db.execute(
+        "UPDATE NativeCreationSettings SET autoFixMode='none', targetDraftChars=2800",
+        [],
+    )
+    .unwrap();
+    migrate_creation_workflow_settings(&db).unwrap();
+    let settings = creation_workflow_settings(&db, "project").unwrap();
+    assert_eq!(settings.auto_fix_mode, AutoFixMode::None);
+    assert_eq!(settings.target_draft_chars, 2800);
 }
 
 fn extract_source_chapters(citations_json: &str, extra_chapter: Option<&str>) -> Vec<String> {

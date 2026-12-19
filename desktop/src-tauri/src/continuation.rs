@@ -1,5 +1,6 @@
 use crate::database::{execute, id, now, one, query, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -102,6 +103,136 @@ pub(crate) struct CreationSnapshot {
     pub branch_mode: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AutoFixMode {
+    #[default]
+    ErrorOnly,
+    None,
+    All,
+}
+
+impl AutoFixMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ErrorOnly => "error_only",
+            Self::None => "none",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreationWorkflowSettings {
+    pub auto_fix_mode: AutoFixMode,
+    pub batch_review: bool,
+    pub batch_memory: bool,
+    pub core_memory_first: bool,
+    pub max_chapters_per_run: usize,
+    pub target_draft_chars: usize,
+}
+
+impl Default for CreationWorkflowSettings {
+    fn default() -> Self {
+        Self {
+            auto_fix_mode: AutoFixMode::ErrorOnly,
+            batch_review: true,
+            batch_memory: true,
+            core_memory_first: true,
+            max_chapters_per_run: 30,
+            target_draft_chars: 2000,
+        }
+    }
+}
+
+impl CreationWorkflowSettings {
+    pub(crate) fn patched(self, body: &Value) -> Result<Self> {
+        fn field<T: DeserializeOwned>(body: &Value, name: &str, default: T) -> Result<T> {
+            match body.get(name) {
+                Some(value) => T::deserialize(value).map_err(|_| format!("字段格式无效：{name}")),
+                None => Ok(default),
+            }
+        }
+
+        let max_chapters_per_run = field(body, "maxChaptersPerRun", self.max_chapters_per_run)?;
+        if !(1..=100).contains(&max_chapters_per_run) {
+            return Err("单次续写章数上限须为 1 至 100 的整数。".into());
+        }
+        let target_draft_chars = field(body, "targetDraftChars", self.target_draft_chars)?;
+        if !(1000..=6000).contains(&target_draft_chars) {
+            return Err("正文目标字数须为 1000 至 6000 的整数。".into());
+        }
+        Ok(Self {
+            auto_fix_mode: field(body, "autoFixMode", self.auto_fix_mode)?,
+            batch_review: field(body, "batchReview", self.batch_review)?,
+            batch_memory: field(body, "batchMemory", self.batch_memory)?,
+            core_memory_first: field(body, "coreMemoryFirst", self.core_memory_first)?,
+            max_chapters_per_run,
+            target_draft_chars,
+        })
+    }
+}
+
+pub(crate) fn creation_workflow_settings(
+    db: &Connection,
+    project_id: &str,
+) -> Result<CreationWorkflowSettings> {
+    let row = creation_settings_row(db, project_id)?.unwrap_or(Value::Null);
+    CreationWorkflowSettings::default().patched(&row)
+}
+
+pub(crate) fn creation_settings_row(db: &Connection, project_id: &str) -> Result<Option<Value>> {
+    let mut row = query(
+        db,
+        "SELECT startChapterId,requirement,branchMode,updatedAt,autoFixMode,batchReview,batchMemory,
+                coreMemoryFirst,maxChaptersPerRun,targetDraftChars FROM NativeCreationSettings WHERE projectId=?",
+        &[json!(project_id)],
+    )?
+    .into_iter()
+    .next();
+    if let Some(row) = row.as_mut() {
+        for field in ["batchReview", "batchMemory", "coreMemoryFirst"] {
+            row[field] = json!(row[field].as_i64() == Some(1));
+        }
+    }
+    Ok(row)
+}
+
+pub(crate) fn persist_creation_settings(
+    db: &Connection,
+    project_id: &str,
+    start_chapter_id: Option<&str>,
+    requirement: &str,
+    branch_mode: &str,
+    workflow: CreationWorkflowSettings,
+) -> Result<()> {
+    execute(
+        db,
+        "INSERT INTO NativeCreationSettings(projectId,startChapterId,requirement,branchMode,updatedAt,
+            autoFixMode,batchReview,batchMemory,coreMemoryFirst,maxChaptersPerRun,targetDraftChars)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(projectId) DO UPDATE SET
+            startChapterId=excluded.startChapterId,requirement=excluded.requirement,
+            branchMode=excluded.branchMode,updatedAt=excluded.updatedAt,autoFixMode=excluded.autoFixMode,
+            batchReview=excluded.batchReview,batchMemory=excluded.batchMemory,coreMemoryFirst=excluded.coreMemoryFirst,
+            maxChaptersPerRun=excluded.maxChaptersPerRun,targetDraftChars=excluded.targetDraftChars",
+        &[
+            json!(project_id),
+            json!(start_chapter_id),
+            json!(requirement),
+            json!(branch_mode),
+            json!(now()),
+            json!(workflow.auto_fix_mode.as_str()),
+            json!(workflow.batch_review),
+            json!(workflow.batch_memory),
+            json!(workflow.core_memory_first),
+            json!(workflow.max_chapters_per_run),
+            json!(workflow.target_draft_chars),
+        ],
+    )?;
+    Ok(())
+}
+
 fn project_chapters(db: &Connection, project_id: &str) -> Result<Vec<Value>> {
     query(
         db,
@@ -192,13 +323,9 @@ pub(crate) fn creation_snapshot(db: &Connection, project_id: &str) -> Result<Cre
 fn get_creation_settings(db: &Connection, project_id: &str) -> Result<Value> {
     project(db, project_id)?;
     let chapters = project_chapters(db, project_id)?;
-    let saved = query(
-        db,
-        "SELECT startChapterId,requirement,branchMode,updatedAt FROM NativeCreationSettings WHERE projectId=?",
-        &[json!(project_id)],
-    )?
-    .into_iter()
-    .next();
+    let saved = creation_settings_row(db, project_id)?;
+    let workflow =
+        CreationWorkflowSettings::default().patched(saved.as_ref().unwrap_or(&Value::Null))?;
     let configured_id = saved
         .as_ref()
         .and_then(|row| row["startChapterId"].as_str())
@@ -236,20 +363,26 @@ fn get_creation_settings(db: &Connection, project_id: &str) -> Result<Value> {
             "startChapterMissing": missing,
             "requirement": requirement,
             "branchMode": branch_mode,
+            "autoFixMode": workflow.auto_fix_mode.as_str(),
+            "batchReview": workflow.batch_review,
+            "batchMemory": workflow.batch_memory,
+            "coreMemoryFirst": workflow.core_memory_first,
+            "maxChaptersPerRun": workflow.max_chapters_per_run,
+            "targetDraftChars": workflow.target_draft_chars,
             "updatedAt": updated_at,
         }
     }))
 }
 
 fn save_creation_settings(db: &mut Connection, project_id: &str, body: &Value) -> Result<Value> {
-    project(db, project_id)?;
-    let existing = query(
-        db,
-        "SELECT startChapterId,requirement,branchMode FROM NativeCreationSettings WHERE projectId=?",
-        &[json!(project_id)],
-    )?
-    .into_iter()
-    .next();
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    project(&tx, project_id)?;
+    let existing = creation_settings_row(&tx, project_id)?;
+    let workflow = CreationWorkflowSettings::default()
+        .patched(existing.as_ref().unwrap_or(&Value::Null))?
+        .patched(body)?;
     let start_chapter_id: Option<String> = if body.get("startChapterId").is_some() {
         if body["startChapterId"].is_null() {
             None
@@ -262,7 +395,7 @@ fn save_creation_settings(db: &mut Connection, project_id: &str, body: &Value) -
                 None
             } else {
                 one(
-                    db,
+                    &tx,
                     "SELECT id FROM Chapter WHERE id=? AND projectId=?",
                     &[json!(value), json!(project_id)],
                 )
@@ -296,20 +429,17 @@ fn save_creation_settings(db: &mut Connection, project_id: &str, body: &Value) -
                 .and_then(|row| row["branchMode"].as_str()),
         )
     });
-    let at = now();
-    execute(
-        db,
-        "INSERT INTO NativeCreationSettings(projectId,startChapterId,requirement,branchMode,updatedAt) VALUES(?,?,?,?,?)
-         ON CONFLICT(projectId) DO UPDATE SET startChapterId=excluded.startChapterId,requirement=excluded.requirement,branchMode=excluded.branchMode,updatedAt=excluded.updatedAt",
-        &[
-            json!(project_id),
-            json!(start_chapter_id),
-            json!(requirement),
-            json!(branch_mode),
-            json!(at),
-        ],
+    persist_creation_settings(
+        &tx,
+        project_id,
+        start_chapter_id.as_deref(),
+        &requirement,
+        branch_mode,
+        workflow,
     )?;
-    get_creation_settings(db, project_id)
+    let response = get_creation_settings(&tx, project_id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(response)
 }
 
 fn plan_view(mut row: Value, draft_count: i64, first: i64, chapters: &[Value]) -> Value {
@@ -513,6 +643,20 @@ pub fn update_plan(
     plan_id: &str,
     body: &Value,
 ) -> Result<Value> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let result = update_plan_in_transaction(&tx, project_id, plan_id, body)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+pub(crate) fn update_plan_in_transaction(
+    db: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    body: &Value,
+) -> Result<Value> {
     let current = plan(db, project_id, plan_id)?;
     if let Some(expected) = body["expectedVersion"].as_i64() {
         if current["version"] != expected {
@@ -541,8 +685,8 @@ pub fn update_plan(
     } else {
         current["summary"].as_str().map(str::to_string)
     };
-    let changed = current["direction"] != direction || current["summary"] != json!(summary);
-    if changed
+    let direction_changed = current["direction"] != direction;
+    if direction_changed
         && (current["outline"]
             .as_array()
             .is_some_and(|rows| !rows.is_empty())
@@ -550,19 +694,25 @@ pub fn update_plan(
     {
         return Err("该方向已有章纲或草稿，请另存为新方向。".into());
     }
-    let mut outline = if let Some(raw) = body.get("outline") {
-        normalize_outline(raw)?
-    } else {
-        normalize_outline(&current["outline"])?
+    let requirement = match body.get("creationRequirement") {
+        Some(Value::Null) => "",
+        Some(_) => trimmed_text(body, "creationRequirement")?,
+        None => current["creationRequirement"].as_str().unwrap_or(""),
     };
-    if current["continuationScope"] == "project_end" {
-        for item in outline.as_array_mut().into_iter().flatten() {
-            if let Some(fields) = item.as_object_mut() {
-                fields.remove("sourceRelation");
-                fields.remove("originalChapterRef");
+    let outline = if let Some(raw) = body.get("outline") {
+        let mut outline = normalize_outline(raw)?;
+        if current["continuationScope"] == "project_end" {
+            for item in outline.as_array_mut().into_iter().flatten() {
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove("sourceRelation");
+                    fields.remove("originalChapterRef");
+                }
             }
         }
-    }
+        (outline != normalize_outline(&current["outline"])?).then_some(outline)
+    } else {
+        None
+    };
     let related = if let Some(raw) = body.get("relatedThreads") {
         let value = if let Some(text) = raw.as_str() {
             serde_json::from_str::<Value>(text).unwrap_or(json!([]))
@@ -581,9 +731,8 @@ pub fn update_plan(
         current["relatedThreads"].clone()
     };
     let selected = body["select"] == true;
-    let tx = db.transaction().map_err(|e| e.to_string())?;
     if selected {
-        execute(&tx,"UPDATE ContinuationPlan SET status='draft',updatedAt=? WHERE projectId=? AND id<>? AND status='active'",
+        execute(db,"UPDATE ContinuationPlan SET status='draft',updatedAt=? WHERE projectId=? AND id<>? AND status='active'",
         &[json!(now()),json!(project_id),json!(plan_id)])?;
     }
     let status = if selected {
@@ -603,19 +752,37 @@ pub fn update_plan(
     } else {
         current["refEndChapterNumber"].as_i64().filter(|n| *n > 0)
     };
-    let material = changed
-        || outline != normalize_outline(&current["outline"])?
+    let material = direction_changed
+        || current["summary"] != json!(summary)
+        || current["creationRequirement"] != requirement
+        || outline.is_some()
         || related != current["relatedThreads"]
         || ref_end != current["refEndChapterNumber"].as_i64().filter(|n| *n > 0)
         || selected;
-    if outline.as_array().is_some_and(|rows| !rows.is_empty()) {
-        crate::chapter_titles::save_plan(&tx, plan_id, current["firstChapterNumber"].as_i64().unwrap_or(1))?;
+    if outline
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        crate::chapter_titles::save_plan(
+            db,
+            plan_id,
+            current["firstChapterNumber"].as_i64().unwrap_or(1),
+        )?;
     }
     if material {
-        execute(&tx,"UPDATE ContinuationPlan SET direction=?,summary=?,outlineJson=?,relatedThreadsJson=?,status=?,refEndChapterNumber=?,version=version+1,updatedAt=? WHERE id=?",
-        &[json!(direction),json!(summary),json!(outline.to_string()),json!(related.to_string()),json!(status),json!(ref_end),json!(now()),json!(plan_id)])?;
+        execute(
+            db,
+            "UPDATE ContinuationPlan SET direction=?,summary=?,creationRequirement=?,
+                outlineJson=COALESCE(?,outlineJson),relatedThreadsJson=?,status=?,refEndChapterNumber=?,
+                version=version+1,updatedAt=? WHERE id=?",
+            &[
+                json!(direction), json!(summary), json!(requirement),
+                json!(outline.map(|outline| outline.to_string())), json!(related.to_string()),
+                json!(status), json!(ref_end), json!(now()), json!(plan_id),
+            ],
+        )?;
     }
-    tx.commit().map_err(|e| e.to_string())?;
     plan(db, project_id, plan_id)
 }
 
@@ -823,4 +990,190 @@ fn invalidate_draft_checks(
         &[json!(project), json!(draft)],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_project() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::database::open(dir.path()).unwrap();
+        execute(
+            &db,
+            "INSERT INTO NovelProject(id,name,updatedAt) VALUES('project','Test',?)",
+            &[json!(now())],
+        )
+        .unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn creation_workflow_settings_support_validated_partial_updates() {
+        let (_dir, mut db) = test_project();
+        let original = get_creation_settings(&db, "project").unwrap();
+        assert_eq!(original["creation"]["maxChaptersPerRun"], 30);
+        assert_eq!(original["creation"]["targetDraftChars"], 2000);
+        assert_eq!(original["creation"]["autoFixMode"], "error_only");
+        for field in ["batchReview", "batchMemory", "coreMemoryFirst"] {
+            assert_eq!(original["creation"][field], true);
+        }
+
+        let saved = save_creation_settings(
+            &mut db,
+            "project",
+            &json!({
+                "requirement": "keep this", "branchMode": "free", "autoFixMode": "all",
+                "batchReview": false, "batchMemory": false, "coreMemoryFirst": false,
+                "maxChaptersPerRun": 100, "targetDraftChars": 6000
+            }),
+        )
+        .unwrap();
+        let patched =
+            save_creation_settings(&mut db, "project", &json!({"targetDraftChars": 1000})).unwrap();
+        for field in [
+            "autoFixMode",
+            "requirement",
+            "branchMode",
+            "batchReview",
+            "batchMemory",
+            "coreMemoryFirst",
+            "maxChaptersPerRun",
+        ] {
+            assert_eq!(patched["creation"][field], saved["creation"][field]);
+        }
+        assert_eq!(patched["creation"]["targetDraftChars"], 1000);
+        assert_eq!(
+            creation_workflow_settings(&db, "project").unwrap(),
+            CreationWorkflowSettings {
+                auto_fix_mode: AutoFixMode::All,
+                batch_review: false,
+                batch_memory: false,
+                core_memory_first: false,
+                max_chapters_per_run: 100,
+                target_draft_chars: 1000,
+            }
+        );
+
+        for invalid in [
+            json!({"autoFixMode": "warning"}),
+            json!({"batchReview": 0}),
+            json!({"maxChaptersPerRun": 0}),
+            json!({"maxChaptersPerRun": 101}),
+            json!({"targetDraftChars": 6001}),
+            json!({"targetDraftChars": 999}),
+            json!({"targetDraftChars": 1400.5}),
+            json!({"coreMemoryFirst": null}),
+        ] {
+            assert!(save_creation_settings(&mut db, "project", &invalid).is_err());
+        }
+        assert_eq!(get_creation_settings(&db, "project").unwrap(), patched);
+    }
+
+    #[test]
+    fn creation_workflow_settings_round_trip_through_project_backup() {
+        let (dir, mut db) = test_project();
+        save_creation_settings(
+            &mut db,
+            "project",
+            &json!({"requirement": "keep this", "autoFixMode": "none", "batchReview": false,
+                "batchMemory": false, "coreMemoryFirst": false, "maxChaptersPerRun": 12,
+                "targetDraftChars": 2800}),
+        )
+        .unwrap();
+        let exported = crate::api::dispatch(
+            &mut db,
+            dir.path(),
+            &crate::api::ApiRequest {
+                method: "GET".into(),
+                path: "/api/projects/project/export".into(),
+                body: Value::Null,
+            },
+        )
+        .unwrap();
+        let backup = serde_json::from_str(exported["text"].as_str().unwrap()).unwrap();
+        let restored = crate::restore::restore(&mut db, dir.path(), &backup).unwrap();
+        let restored_id = restored["project"]["id"].as_str().unwrap();
+        assert_eq!(
+            creation_workflow_settings(&db, restored_id).unwrap(),
+            creation_workflow_settings(&db, "project").unwrap(),
+        );
+        assert_eq!(
+            get_creation_settings(&db, restored_id).unwrap()["creation"]["requirement"],
+            "keep this",
+        );
+    }
+
+    #[test]
+    fn blueprint_and_requirement_updates_keep_existing_outline_and_drafts() {
+        let (_dir, mut db) = test_project();
+        let original_outline =
+            r#"[{"index":1,"title":"开篇","summary":"架起伏笔","legacyDetail":"保留"}]"#;
+        execute(
+            &db,
+            "INSERT INTO ContinuationPlan(id,projectId,direction,summary,outlineJson,updatedAt)
+             VALUES('plan','project','原方向','原蓝图',?,?)",
+            &[json!(original_outline), json!(now())],
+        )
+        .unwrap();
+        execute(
+            &db,
+            "INSERT INTO DraftChapter(id,projectId,planId,\"index\",title,content,updatedAt)
+             VALUES('draft','project','plan',1,'开篇','原正文',?)",
+            &[json!(now())],
+        )
+        .unwrap();
+
+        let updated = update_plan(
+            &mut db,
+            "project",
+            "plan",
+            &json!({
+                "expectedVersion": 1, "summary": " 新蓝图 ", "creationRequirement": " 新红线 "
+            }),
+        )
+        .unwrap();
+        assert_eq!(updated["version"], 2);
+        assert_eq!(updated["summary"], "新蓝图");
+        assert_eq!(updated["creationRequirement"], "新红线");
+        assert_eq!(updated["draftCount"], 1);
+        assert_eq!(
+            one(
+                &db,
+                "SELECT outlineJson FROM ContinuationPlan WHERE id='plan'",
+                &[]
+            )
+            .unwrap()["outlineJson"],
+            original_outline
+        );
+        assert_eq!(
+            one(
+                &db,
+                "SELECT content FROM DraftChapter WHERE id='draft'",
+                &[]
+            )
+            .unwrap()["content"],
+            "原正文"
+        );
+        assert!(update_plan(
+            &mut db,
+            "project",
+            "plan",
+            &json!({"expectedVersion": 1, "summary": "过期修改"})
+        )
+        .is_err());
+        assert!(update_plan(&mut db, "project", "plan", &json!({"direction": "新方向"})).is_err());
+        assert_eq!(
+            update_plan(
+                &mut db,
+                "project",
+                "plan",
+                &json!({
+                    "creationRequirement": null, "summary": null
+                })
+            )
+            .unwrap()["creationRequirement"],
+            ""
+        );
+    }
 }

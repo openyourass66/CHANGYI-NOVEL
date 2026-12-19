@@ -46,6 +46,11 @@ export type OutlineItem = {
 
 export type PlanStatus = "draft" | "active" | "done";
 
+export type AutoFixMode = "error_only" | "none" | "all";
+export type LengthMode = "auto_arc" | "fixed";
+export type ArcStatus = "continuing" | "concluding";
+export type StopReason = "concluded" | "target_reached" | "safety_cap";
+
 export type CreationSettingsView = {
   startChapterId: string | null;
   configuredStartChapterId?: string | null;
@@ -55,7 +60,38 @@ export type CreationSettingsView = {
   startChapterMissing?: boolean;
   requirement: string;
   branchMode?: BranchMode;
+  autoFixMode?: AutoFixMode;
+  batchReview?: boolean;
+  batchMemory?: boolean;
+  coreMemoryFirst?: boolean;
+  maxChaptersPerRun?: number;
+  targetDraftChars?: number;
   updatedAt: string | null;
+};
+
+export type AutoContinueOptions = {
+  planId: string;
+  profileId: string;
+  lengthMode: LengthMode;
+  targetChapters?: number | null;
+  maxChaptersPerRun?: number;
+  autoFixMode?: AutoFixMode;
+  batchReview?: boolean;
+  batchMemory?: boolean;
+  coreMemoryFirst?: boolean;
+  stageNote?: string;
+};
+
+export type WorkflowEstimate = {
+  estimatedRequestsMin: number;
+  estimatedRequestsMax: number;
+  legacyRequestsEstimate: number;
+  estimatedRounds: number;
+  maxChaptersPerRun: number;
+  lengthMode: LengthMode;
+  targetChapters: number | null;
+  contextCharsPerChapter: number;
+  preview?: import("@/lib/ai/preview").RunPreview;
 };
 
 export type ContinuationPlanView = {
@@ -76,6 +112,7 @@ export type ContinuationPlanView = {
   branchMode?: BranchMode;
   refEndChapterNumber?: number | null;
   continuationScope?: "project_end" | null;
+  arcStatus?: ArcStatus | null;
   isBranch?: boolean;
   createdAt: string;
   updatedAt: string;
@@ -382,6 +419,13 @@ export type AutomaticContinuationProgress = {
   currentTask: string | null;
   step?: number;
   steps?: { taskType: string }[];
+  round?: number;
+  lengthMode?: LengthMode;
+  targetChapters?: number | null;
+  maxChaptersPerRun?: number | null;
+  generatedInRun?: number;
+  arcStatus?: ArcStatus | null;
+  stopReason?: StopReason | null;
   run: import("@/lib/ai/runner").RunStatusView | null;
   taskRuns?: Record<string, import("@/lib/ai/runner").RunStatusView>;
   plan?: ContinuationPlanView | null;

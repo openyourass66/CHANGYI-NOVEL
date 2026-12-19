@@ -21,8 +21,10 @@ export type RunPayload = {
   outlineCount?: number;
   outlineMode?: "auto" | "manual";
   /** 在已有章纲/草稿基础上向后追加下一篇章纲。 */
+  append?: boolean;
   appendOutline?: boolean;
-  /** 追加下一篇章纲时的本篇补充要求。 */
+  /** 追加下一篇章纲时的本篇补充要求（插话）。 */
+  stageNote?: string;
   arcInstruction?: string;
   /** 参照原著主线时的对照原著起止章（全书 1-based 序号）。 */
   refStartChapter?: number;
@@ -33,6 +35,12 @@ export type RunPayload = {
   issueIds?: string[];
   /** 修订连续性问题保存后是否自动复检该章（默认 true）。 */
   autoRecheck?: boolean;
+  /** 是否批量模式（批量硬伤审查 / 批量记忆沉淀）。 */
+  batchMode?: boolean;
+  /** 是否执行全篇通查。 */
+  fullArc?: boolean;
+  /** 自动修订的严重级别过滤。 */
+  severityFilter?: "error_only" | "all";
 };
 
 /** 一个处理单元。逐章任务的单元即章节；整项目任务的单元由任务自定义。 */

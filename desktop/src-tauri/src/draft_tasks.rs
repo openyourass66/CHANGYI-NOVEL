@@ -5,7 +5,7 @@ use crate::{
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn strings(value: &Value, field: &str, limit: usize) -> Vec<String> {
     value[field]
@@ -18,6 +18,283 @@ fn strings(value: &Value, field: &str, limit: usize) -> Vec<String> {
         .take(limit)
         .map(str::to_string)
         .collect()
+}
+
+fn scoped_drafts(
+    db: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    draft_id: Option<&str>,
+    payload: &Value,
+) -> Result<Vec<Value>> {
+    if let Some(draft_id) = draft_id {
+        return Ok(vec![one(
+            db,
+            "SELECT * FROM DraftChapter WHERE id=? AND projectId=?",
+            &[json!(draft_id), json!(project_id)],
+        )?]);
+    }
+    let min = payload["minIndex"].as_i64();
+    let max = payload["maxIndex"].as_i64();
+    query(db,
+        "SELECT * FROM DraftChapter WHERE projectId=? AND planId=? AND (? IS NULL OR \"index\">=?) AND (? IS NULL OR \"index\"<=?) ORDER BY \"index\"",
+        &[json!(project_id), json!(plan_id), json!(min), json!(min), json!(max), json!(max)])
+}
+
+fn task_drafts(
+    db: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    draft_id: Option<&str>,
+    payload: &Value,
+    check: bool,
+) -> Result<Vec<Value>> {
+    if check && payload["fullArc"] == true {
+        if let Some(draft_id) = draft_id {
+            let draft = one(
+                db,
+                "SELECT planId FROM DraftChapter WHERE id=? AND projectId=?",
+                &[json!(draft_id), json!(project_id)],
+            )?;
+            let plan_id = draft["planId"].as_str().ok_or("草稿方向无效。")?;
+            return scoped_drafts(db, project_id, plan_id, None, &Value::Null);
+        }
+        return scoped_drafts(db, project_id, plan_id, None, &Value::Null);
+    }
+    scoped_drafts(db, project_id, plan_id, draft_id, payload)
+}
+
+fn batch_count(drafts: usize, check: bool) -> usize {
+    if check && drafts > 6 {
+        2
+    } else {
+        1
+    }
+}
+
+fn batch_excerpt_limit(target: bool, count: usize, targets: usize) -> usize {
+    if target {
+        (16000 / targets).min(3200)
+    } else {
+        (5500 / (count - targets)).min(1600)
+    }
+}
+
+pub fn planned_units(
+    db: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    draft_id: Option<&str>,
+    payload: &Value,
+    check: bool,
+) -> Result<Vec<Value>> {
+    let drafts = task_drafts(db, project_id, plan_id, draft_id, payload, check)?;
+    if drafts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefix = if check { "check" } else { "memo" };
+    let batch = (check && payload["fullArc"] == true)
+        || payload["batchMode"]
+            .as_bool()
+            .unwrap_or(check && drafts.len() > 1);
+    if batch {
+        let plan = drafts[0]["planId"].as_str().ok_or("草稿方向无效。")?;
+        let count = batch_count(drafts.len(), check);
+        let label = if check && payload["fullArc"] == true {
+            "全篇通查"
+        } else if check {
+            "批量连续性检查"
+        } else {
+            "提取本轮卷摘要与记忆"
+        };
+        return Ok((0..count).map(|part| {
+            let start = part * drafts.len() / count;
+            let end = (part + 1) * drafts.len() / count;
+            let draft_chars = drafts.iter().enumerate().map(|(i, row)| {
+                let limit = batch_excerpt_limit((start..end).contains(&i), drafts.len(), end - start);
+                row["content"].as_str().unwrap_or("").encode_utf16().count().min(limit)
+            }).sum::<usize>();
+            json!({
+                "id":format!("{prefix}-batch-{}", part + 1),
+                "planId":plan,
+                "rawTitle": if count == 1 { label.to_string() } else { format!("{label}（{}/{count}）", part + 1) },
+                "content":"",
+                "batchChapterCount":end-start,
+                "batchDraftChars":draft_chars,
+            })
+        }).collect());
+    }
+    drafts.into_iter().map(|row| {
+        let number = crate::chapter_titles::draft_number(db, &row)?;
+        let title = crate::chapter_titles::display_title(&row["title"]);
+        let id = row["id"].as_str().ok_or("草稿编号无效。")?;
+        Ok(json!({"id":format!("{prefix}-{id}"),"rawTitle":format!("第 {number} 章 · {title}"),
+            "content":row["content"],"planId":row["planId"],"index":row["index"],"outlineItemJson":row["outlineItemJson"]}))
+    }).collect()
+}
+
+pub fn run_batch(
+    db: &mut Connection,
+    profile: &model::Profile,
+    run_id: &str,
+    project_id: &str,
+    unit_id: &str,
+    payload: &Value,
+    check: bool,
+) -> Result<(usize, Value)> {
+    let prefix = if check { "check-batch-" } else { "memo-batch-" };
+    let part = unit_id
+        .strip_prefix(prefix)
+        .and_then(|n| n.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .ok_or("批量草稿任务编号无效。")?;
+    let draft_id = payload["draftId"].as_str();
+    let fallback_plan = if payload["planId"].is_null() && draft_id.is_none() {
+        one(db, "SELECT id FROM ContinuationPlan WHERE projectId=? AND status='active' ORDER BY updatedAt DESC LIMIT 1", &[json!(project_id)])?["id"].clone()
+    } else {
+        Value::Null
+    };
+    let plan = payload["planId"]
+        .as_str()
+        .or(fallback_plan.as_str())
+        .unwrap_or("");
+    let drafts = task_drafts(db, project_id, plan, draft_id, payload, check)?;
+    let plan_id = drafts
+        .first()
+        .and_then(|row| row["planId"].as_str())
+        .ok_or("这个方向还没有草稿。")?;
+    let count = batch_count(drafts.len(), check);
+    if part >= count {
+        return Err("批量草稿任务编号无效。".into());
+    }
+    let start = part * drafts.len() / count;
+    let end = (part + 1) * drafts.len() / count;
+    let anchor = drafts.last().ok_or("这个方向还没有草稿。")?;
+    if check {
+        let saved = drafts[start..end]
+            .iter()
+            .map(|draft| {
+                let result: Value =
+                    serde_json::from_str(draft["continuityCheckJson"].as_str()?).ok()?;
+                (result["runId"] == run_id && result["draftVersion"] == draft["version"])
+                    .then(|| result["issueCount"].as_u64().unwrap_or(0) as usize)
+            })
+            .sum::<Option<usize>>();
+        if let Some(count) = saved {
+            return Ok((count, json!({})));
+        }
+    } else if let Some(count) =
+        saved_round_memory(db, run_id, project_id, plan_id, anchor, payload)?
+    {
+        return Ok((count, json!({})));
+    }
+    let scope = context::CreationScope::from_plan(db, project_id, plan_id)?;
+    let focus = drafts[start..end]
+        .iter()
+        .map(|row| {
+            let outline = context::excerpt(row["outlineItemJson"].as_str().unwrap_or(""), "", 300);
+            let content = context::excerpt(row["content"].as_str().unwrap_or(""), &outline, 400);
+            format!(
+                "{}\n{outline}\n{content}",
+                row["title"].as_str().unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let task = if check {
+        "continuity-check"
+    } else {
+        "draft-memory"
+    };
+    let mut budget = context::ContextBudget::for_task(task);
+    budget.recent_chapters = 0;
+    budget.earlier_excerpts_total = 0;
+    budget.after_seq_total = 0;
+    budget.after_free_total = 0;
+    // Use the original starting chapter to retrieve related memories. Its text stays local.
+    let ctx = context::build_scoped_with_budget(db, project_id, 1, &focus, &scope, budget)?;
+    let (memory_lines, refs) = memory_references(&ctx.memories);
+    let first = crate::chapter_titles::plan_first(db, plan_id)?;
+    let mut blocks = Vec::new();
+    for (i, draft) in drafts.iter().enumerate() {
+        let target = (start..end).contains(&i);
+        let limit = batch_excerpt_limit(target, drafts.len(), end - start);
+        let number = first + draft["index"].as_i64().ok_or("草稿章序无效。")? - 1;
+        let title = crate::chapter_titles::display_title(&draft["title"]);
+        let text = context::excerpt(draft["content"].as_str().unwrap_or(""), &focus, limit);
+        let role = if target {
+            "当前批次"
+        } else {
+            "对照章节"
+        };
+        blocks.push(format!(
+            "[D{}]  第 {number} 章《{title}》（{role}）\n{text}",
+            i + 1
+        ));
+    }
+    let (system, instructions, format) = if check {
+        let instructions = if payload["fullArc"] == true {
+            "通查全篇主线因果、时间线、伏笔回收、人物关系和认知进度，结合创作要求核对主线衔接。"
+        } else {
+            "仅核对时间线、因果、人物认知、设定规则和创作红线等明确硬伤。"
+        };
+        (
+            "你是一名小说编辑，只报告可用逐字证据证明的连续性问题。起点之后的原著仅供参考。请区分合理状态变化与事实矛盾，节选不完整时不要猜测。",
+            format!("{instructions}只为标为当前批次的章节报告问题。draftRef 填写该章的 D 编号，draftExcerpts 必须逐字出现在该章；可用 memoryRefs 和 draftRefs 引用其他证据。最多 24 条，无问题时返回空数组。"),
+            r#"{"issues":[{"draftRef":"D1","category":"时间|因果|设定|人物认知|视角|顺序|其他","severity":"info|warning|error","description":string,"draftExcerpts":[string],"memoryRefs":[string],"draftRefs":[{"ref":"D2","excerpt":string}]}]}"#,
+        )
+    } else {
+        (
+            "你是一名小说编辑，依据本轮正文与已有记忆沉淀增量事实。把人物状态与认知、规则、重要因果时间节点与线索变动写成可长期维护的记忆条目。",
+            "summary 用约 250 字串起本轮关键转折、结局状态、线索与下轮衔接，独立成一条卷摘要。items 最多 20 条，只记录本轮新发生或已经变化的事实。沿用既有条目的 key；人物认知明确区分已知、未知和误信。没有需要维护的增量时 items 可为空数组。".to_string(),
+            r#"{"summary":string,"items":[{"category":"character|story-bible|timeline|thread|glossary","key":string,"title":string,"content":string,"state":"open|advanced|resolved|uncertain"}]}"#,
+        )
+    };
+    let prompt = format!(
+        "{}\n\n【已有记忆】\n{}\n\n【续写正文】\n{}\n\n{instructions}\n只返回 JSON：{format}",
+        ctx.text,
+        memory_lines.join("\n"),
+        blocks.join("\n\n")
+    );
+    let (output, usage) = model::request_tracked(db, run_id, profile, system, &prompt, 6144, task)?;
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    ensure_active(&tx, run_id)?;
+    let latest = task_drafts(&tx, project_id, plan_id, draft_id, payload, check)?;
+    if !same_draft_snapshots(&latest, &drafts) {
+        return Err("同方向正文已修改，请重新运行。".into());
+    }
+    let produced = if check {
+        let issues = output["issues"]
+            .as_array()
+            .ok_or("连续性检查结果格式无效。")?;
+        let mut by_draft = HashMap::<usize, Vec<Value>>::new();
+        for issue in issues {
+            let offset = draft_reference(issue["draftRef"].as_str().unwrap_or(""))
+                .or_else(|| (end - start == 1 && issue["draftRef"].is_null()).then_some(start))
+                .filter(|offset| (start..end).contains(offset))
+                .ok_or("批量连续性问题未指向本批次草稿。")?;
+            by_draft.entry(offset).or_default().push(issue.clone());
+        }
+        let mut produced = 0;
+        for (offset, draft) in drafts.iter().enumerate().take(end).skip(start) {
+            let issues = by_draft.get(&offset).map(Vec::as_slice).unwrap_or_default();
+            produced += persist_issues(
+                &tx,
+                run_id,
+                project_id,
+                draft,
+                issues,
+                &drafts,
+                &refs,
+                "continuity-check@batch-1",
+            )?;
+        }
+        produced
+    } else {
+        persist_round_memory(&tx, run_id, project_id, plan_id, anchor, payload, &output)?
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok((produced, usage))
 }
 
 pub struct PreparedDraftTask {
@@ -86,27 +363,7 @@ pub fn prepare_and_request(
         &focus,
         context::ContextBudget::draft_history_budget(task),
     )?;
-    let mut refs = HashMap::new();
-    let mut lines = Vec::new();
-    for row in &ctx.memories {
-        let reference = format!("M{}", lines.len() + 1);
-        let compact_content = row["content"]
-            .as_str()
-            .unwrap_or("")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        lines.push(format!(
-            "[{reference}] {}｜{}（{}）：{compact_content}",
-            row["category"].as_str().unwrap_or(""),
-            row["title"]
-                .as_str()
-                .or_else(|| row["key"].as_str())
-                .unwrap_or("（无标题）"),
-            row["status"].as_str().unwrap_or(""),
-        ));
-        refs.insert(reference, row["id"].clone());
-    }
+    let (lines, refs) = memory_references(&ctx.memories);
     let system = if check {
         if ctx.is_middle_start || !scope.requirement.is_empty() {
             "你是一名小说编辑，核对续写草稿与起点及之前的原著硬事实、创作要求及本分支已生成正文是否自洽。起点之后的原著仅作参考，草稿偏离起点后原著不视为冲突。只报告明确的事实冲突或内部矛盾，不提风格建议。每个问题必须给出逐字出现的草稿片段，相关记忆使用 M1、M2 等编号引用，同方向其他续写正文使用 D1、D2 等编号及逐字片段引用；注意章序和合理状态变化，节选未覆盖的内容不能判定为已核对。没有把握就不报告。"
@@ -114,7 +371,7 @@ pub fn prepare_and_request(
             "你是一名小说编辑，核对续写草稿与既有事实是否自洽。只报告明确的事实冲突或内部矛盾，不提风格建议。每个问题必须给出逐字出现的草稿片段，相关记忆使用 M1、M2 等编号引用。也核对同方向其他续写正文，使用 D1、D2 等编号及逐字片段引用；注意章序和合理状态变化，后章变化不能直接视为前章矛盾。节选未覆盖的内容不能判定为已核对。没有把握就不报告。"
         }
     } else {
-        "你是一名小说编辑，从续写草稿提取相对已有记忆的新事实或变化。唯一依据是草稿与既有记忆，不得编造；已存在的同一条目沿用其标题作为 key；一条一事。参考此前续写正文，不重复已发生且未变化的事实。"
+        "你是一名小说编辑，从续写草稿提取相对已有记忆的新事实或变化。唯一依据是草稿与既有记忆，不得编造；已存在的同一条目沿用其 key；一条一事。参考此前续写正文，不重复已发生且未变化的事实。"
     };
     let format = if check {
         r#"{"issues":[{"category":"时间|因果|设定|人物认知|视角|顺序|其他","severity":"info|warning|error","description":string,"draftExcerpts":[string],"memoryRefs":[string],"draftRefs":[{"ref":"D1","excerpt":string}]}]}"#
@@ -125,15 +382,7 @@ pub fn prepare_and_request(
         ctx.text,lines.join("\n"),history.text,draft["outlineItemJson"].as_str().unwrap_or("{}"),
         crate::chapter_titles::draft_number(db, &draft)?,crate::chapter_titles::display_title(&draft["title"]),draft["content"].as_str().unwrap_or(""),
         format,if check{"最多 12 个问题，未发现冲突时 issues 为空数组。"}else{"最多 20 条。非悬念条目将标为推断，作者确认后才写入记忆。没有变化时 items 为空数组。"});
-    let (output, usage) = model::request_tracked(
-        db,
-        run_id,
-        profile,
-        system,
-        &prompt,
-        4096,
-        task,
-    )?;
+    let (output, usage) = model::request_tracked(db, run_id, profile, system, &prompt, 4096, task)?;
     Ok(PreparedDraftTask {
         draft_id: draft_id.to_string(),
         draft,
@@ -143,6 +392,72 @@ pub fn prepare_and_request(
         output,
         usage,
     })
+}
+
+fn memory_references(memories: &[Value]) -> (Vec<String>, HashMap<String, Value>) {
+    let mut refs = HashMap::new();
+    let mut lines = Vec::new();
+    for row in memories {
+        let reference = format!("M{}", lines.len() + 1);
+        let compact_content = row["content"]
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!(
+            "[{reference}] {}｜{}（key={}，{}）：{compact_content}",
+            row["category"].as_str().unwrap_or(""),
+            row["title"]
+                .as_str()
+                .or_else(|| row["key"].as_str())
+                .unwrap_or("（无标题）"),
+            row["key"].as_str().unwrap_or(""),
+            row["status"].as_str().unwrap_or(""),
+        ));
+        refs.insert(reference, row["id"].clone());
+    }
+    (lines, refs)
+}
+
+fn ensure_active(db: &Connection, run_id: &str) -> Result<()> {
+    if one(
+        db,
+        "SELECT status FROM AnalysisRun WHERE id=?",
+        &[json!(run_id)],
+    )?["status"]
+        == "canceled"
+    {
+        return Err("任务已取消。".into());
+    }
+    Ok(())
+}
+
+fn same_draft_snapshots(current: &[Value], original: &[Value]) -> bool {
+    current.len() == original.len()
+        && current.iter().zip(original).all(|(left, right)| {
+            [
+                "id",
+                "planId",
+                "index",
+                "title",
+                "version",
+                "content",
+                "outlineItemJson",
+            ]
+            .iter()
+            .all(|field| left[*field] == right[*field])
+        })
+}
+
+fn draft_reference(reference: &str) -> Option<usize> {
+    reference
+        .trim()
+        .to_ascii_uppercase()
+        .strip_prefix('D')?
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)
 }
 
 pub fn apply_result(
@@ -164,15 +479,7 @@ pub fn apply_result(
     let draft_id = draft_id.as_str();
     let plan_id = draft["planId"].as_str().ok_or("草稿方向无效。")?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
-    if one(
-        &tx,
-        "SELECT status FROM AnalysisRun WHERE id=?",
-        &[json!(run_id)],
-    )?["status"]
-        == "canceled"
-    {
-        return Err("任务已取消。".into());
-    }
+    ensure_active(&tx, run_id)?;
     let current = one(
         &tx,
         "SELECT version,content FROM DraftChapter WHERE id=? AND projectId=?",
@@ -198,187 +505,307 @@ pub fn apply_result(
             .as_array()
             .filter(|rows| rows.len() <= 12)
             .ok_or("连续性检查结果格式无效。")?;
-        let mut clean = Vec::new();
-        for item in issues {
-            let category = item["category"]
-                .as_str()
-                .filter(|s| {
-                    ["时间", "因果", "设定", "人物认知", "视角", "顺序", "其他"].contains(s)
-                })
-                .ok_or("连续性问题分类无效。")?;
-            let severity = item["severity"]
-                .as_str()
-                .filter(|s| ["info", "warning", "error"].contains(s))
-                .ok_or("连续性问题等级无效。")?;
-            let description = item["description"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 600)
-                .ok_or("连续性问题描述无效。")?;
-            let mut evidence = Vec::new();
-            for excerpt in strings(item, "draftExcerpts", 4) {
-                if let Some(reference) = draft_evidence(&draft, &excerpt) {
-                    evidence.push(reference);
-                }
-            }
-            // 每个问题必须有本章逐字证据，拒绝虚构片段。
-            if evidence.is_empty() {
-                continue;
-            }
-            for reference in item["draftRefs"].as_array().into_iter().flatten() {
-                let number = reference["ref"].as_str().unwrap_or("").to_uppercase();
-                if let Some(row) = number
-                    .strip_prefix('D')
-                    .and_then(|n| n.parse::<usize>().ok())
-                    .and_then(|n| n.checked_sub(1))
-                    .and_then(|n| history.drafts.get(n))
-                {
-                    if let Some(reference) =
-                        draft_evidence(row, reference["excerpt"].as_str().unwrap_or(""))
-                    {
-                        evidence.push(reference);
-                    }
-                }
-            }
-            for reference in strings(item, "memoryRefs", 6) {
-                if let Some(entry_id) = refs.get(&reference.to_uppercase()) {
-                    evidence.push(json!({"kind":"memory","entryId":entry_id}));
-                }
-            }
-            clean.push((
-                category.to_string(),
-                severity.to_string(),
-                description.to_string(),
-                json!(evidence),
-            ));
-        }
-        execute(
+        persist_issues(
             &tx,
-            "DELETE FROM ContinuityIssue WHERE draftId=?",
-            &[json!(draft_id)],
-        )?;
-        for (category, severity, description, evidence) in &clean {
-            execute(&tx,"INSERT INTO ContinuityIssue(id,projectId,draftId,category,severity,description,evidenceJson,status,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,'open',?,?)",
-                &[json!(id()),json!(project_id),json!(draft_id),json!(category),json!(severity),json!(description),
-                    json!(evidence.to_string()),json!(now()),json!(now())])?;
-        }
-        let checked = json!({"checkedAt":chrono::Utc::now().to_rfc3339(),"runId":run_id,
-            "promptVersion":"continuity-check@3","issueCount":clean.len()});
-        execute(
-            &tx,
-            "UPDATE DraftChapter SET continuityCheckJson=?,updatedAt=? WHERE id=?",
-            &[json!(checked.to_string()), json!(now()), json!(draft_id)],
-        )?;
-        clean.len()
+            run_id,
+            project_id,
+            &draft,
+            issues,
+            &history.drafts,
+            &refs,
+            "continuity-check@3",
+        )?
     } else {
-        let items = output["items"]
-            .as_array()
-            .filter(|rows| rows.len() <= 20)
-            .ok_or("草稿记忆结果格式无效。")?;
-        let mut clean = Vec::new();
-        for item in items {
-            let category = item["category"]
-                .as_str()
-                .filter(|s| {
-                    [
-                        "chapter-note",
-                        "character",
-                        "story-bible",
-                        "timeline",
-                        "thread",
-                        "glossary",
-                    ]
-                    .contains(s)
-                })
-                .ok_or("草稿记忆分类无效。")?;
-            let content = item["content"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 2000)
-                .ok_or("草稿记忆内容无效。")?;
-            let key = if category == "chapter-note" {
-                Some(format!("draft:{draft_id}"))
-            } else {
-                item["key"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
-            let title = if category == "chapter-note" {
-                Some(format!(
-                    "草稿笔记：第 {} 章 · {}",
-                    crate::chapter_titles::draft_number(&tx, &draft)?,
-                    crate::chapter_titles::display_title(&draft["title"])
-                ))
-            } else {
-                item["title"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
-            if key.as_ref().is_some_and(|s| s.encode_utf16().count() > 120)
-                || title
-                    .as_ref()
-                    .is_some_and(|s| s.encode_utf16().count() > 200)
-            {
-                return Err("草稿记忆标题或键过长。".into());
-            }
-            let state = if category == "thread" {
-                match item["state"].as_str() {
-                    Some("advanced") => "advanced",
-                    Some("resolved") => "resolved",
-                    Some("uncertain") => "uncertain",
-                    _ => "open",
-                }
-            } else {
-                "inferred"
-            };
-            clean.push((
-                category.to_string(),
-                key,
-                title,
-                content.to_string(),
-                state.to_string(),
-            ));
-        }
-        execute(
-            &tx,
-            "DELETE FROM MemoryProposal WHERE draftId=? AND state='pending'",
-            &[json!(draft_id)],
-        )?;
-        for (category, key, title, content, state) in &clean {
-            let existing = if let Some(key) = key {
-                query(&tx,"SELECT id,isUserEdited FROM MemoryEntry WHERE projectId=? AND layer='creation' AND planId=? AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
-                    &[json!(project_id),json!(plan_id),json!(category),json!(key)])?.into_iter().next()
-            } else {
-                None
-            };
-            let kind = if existing
-                .as_ref()
-                .is_some_and(|row| row["isUserEdited"] == true)
-            {
-                "conflict"
-            } else if existing.is_some() {
-                "update"
-            } else {
-                "add"
-            };
-            let target = existing
-                .as_ref()
-                .map(|row| row["id"].clone())
-                .unwrap_or(Value::Null);
-            execute(&tx,"INSERT INTO MemoryProposal(id,projectId,runId,draftId,kind,category,key,title,content,status,citationsJson,layer,planId,sourceChaptersJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,'[]','creation',?,'[]',?,?,'pending',?,?)",
-                &[json!(id()),json!(project_id),json!(run_id),json!(draft_id),json!(kind),json!(category),
-                    json!(key),json!(title),json!(content),json!(state),json!(plan_id),target,
-                    json!(if kind=="conflict"{Some("目标条目已人工修改，需人工裁决。")}else{None}),json!(now()),json!(now())])?;
-        }
-        proposals::reconcile_draft(&tx, Some(draft_id))?;
-        clean.len()
+        persist_memory_proposals(&tx, run_id, project_id, plan_id, &draft, &output, false)?
     };
     tx.commit().map_err(|e| e.to_string())?;
     Ok((count, usage))
+}
+
+fn persist_issues(
+    db: &Connection,
+    run_id: &str,
+    project_id: &str,
+    draft: &Value,
+    issues: &[Value],
+    referenced_drafts: &[Value],
+    refs: &HashMap<String, Value>,
+    prompt_version: &str,
+) -> Result<usize> {
+    let draft_id = draft["id"].as_str().ok_or("草稿编号无效。")?;
+    let mut clean = Vec::new();
+    for item in issues {
+        let category = item["category"]
+            .as_str()
+            .filter(|s| ["时间", "因果", "设定", "人物认知", "视角", "顺序", "其他"].contains(s))
+            .ok_or("连续性问题分类无效。")?;
+        let severity = item["severity"]
+            .as_str()
+            .filter(|s| ["info", "warning", "error"].contains(s))
+            .ok_or("连续性问题等级无效。")?;
+        let description = item["description"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 600)
+            .ok_or("连续性问题描述无效。")?;
+        let mut evidence = Vec::new();
+        for excerpt in strings(item, "draftExcerpts", 4) {
+            if let Some(reference) = draft_evidence(draft, &excerpt) {
+                evidence.push(reference);
+            }
+        }
+        // 每个问题必须有本章逐字证据，拒绝虚构片段。
+        if evidence.is_empty() {
+            continue;
+        }
+        for reference in item["draftRefs"].as_array().into_iter().flatten() {
+            if let Some(row) = draft_reference(reference["ref"].as_str().unwrap_or(""))
+                .and_then(|n| referenced_drafts.get(n))
+            {
+                if let Some(reference) =
+                    draft_evidence(row, reference["excerpt"].as_str().unwrap_or(""))
+                {
+                    evidence.push(reference);
+                }
+            }
+        }
+        for reference in strings(item, "memoryRefs", 6) {
+            if let Some(entry_id) = refs.get(&reference.to_uppercase()) {
+                evidence.push(json!({"kind":"memory","entryId":entry_id}));
+            }
+        }
+        clean.push((
+            category.to_string(),
+            severity.to_string(),
+            description.to_string(),
+            json!(evidence),
+        ));
+    }
+    execute(
+        db,
+        "DELETE FROM ContinuityIssue WHERE draftId=?",
+        &[json!(draft_id)],
+    )?;
+    for (category, severity, description, evidence) in &clean {
+        execute(db,"INSERT INTO ContinuityIssue(id,projectId,draftId,category,severity,description,evidenceJson,status,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,'open',?,?)",
+            &[json!(id()),json!(project_id),json!(draft_id),json!(category),json!(severity),json!(description),
+                json!(evidence.to_string()),json!(now()),json!(now())])?;
+    }
+    let checked = json!({"checkedAt":chrono::Utc::now().to_rfc3339(),"runId":run_id,
+        "promptVersion":prompt_version,"draftVersion":draft["version"],"issueCount":clean.len()});
+    execute(
+        db,
+        "UPDATE DraftChapter SET continuityCheckJson=?,updatedAt=? WHERE id=?",
+        &[json!(checked.to_string()), json!(now()), json!(draft_id)],
+    )?;
+    Ok(clean.len())
+}
+
+fn persist_memory_proposals(
+    db: &Connection,
+    run_id: &str,
+    project_id: &str,
+    plan_id: &str,
+    draft: &Value,
+    output: &Value,
+    batch: bool,
+) -> Result<usize> {
+    let draft_id = draft["id"].as_str().ok_or("草稿编号无效。")?;
+    let items = output["items"]
+        .as_array()
+        .filter(|rows| rows.len() <= 20)
+        .ok_or("草稿记忆结果格式无效。")?;
+    let mut clean = Vec::new();
+    let mut keys = HashSet::new();
+    for item in items {
+        let category = item["category"]
+            .as_str()
+            .filter(|s| {
+                [
+                    "chapter-note",
+                    "character",
+                    "story-bible",
+                    "timeline",
+                    "thread",
+                    "glossary",
+                ]
+                .contains(s)
+            })
+            .ok_or("草稿记忆分类无效。")?;
+        if batch && category == "chapter-note" {
+            continue;
+        }
+        let content = item["content"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 2000)
+            .ok_or("草稿记忆内容无效。")?;
+        let key = if category == "chapter-note" {
+            Some(format!("draft:{draft_id}"))
+        } else {
+            item["key"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let title = if category == "chapter-note" {
+            Some(format!(
+                "草稿笔记：第 {} 章 · {}",
+                crate::chapter_titles::draft_number(db, draft)?,
+                crate::chapter_titles::display_title(&draft["title"])
+            ))
+        } else {
+            item["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        if key.as_ref().is_some_and(|s| s.encode_utf16().count() > 120)
+            || title
+                .as_ref()
+                .is_some_and(|s| s.encode_utf16().count() > 200)
+        {
+            return Err("草稿记忆标题或键过长。".into());
+        }
+        if batch
+            && key
+                .as_ref()
+                .is_some_and(|key| !keys.insert((category, key.clone())))
+        {
+            continue;
+        }
+        let state = if category == "thread" {
+            match item["state"].as_str() {
+                Some("advanced") => "advanced",
+                Some("resolved") => "resolved",
+                Some("uncertain") => "uncertain",
+                _ => "open",
+            }
+        } else {
+            "inferred"
+        };
+        clean.push((
+            category.to_string(),
+            key,
+            title,
+            content.to_string(),
+            state.to_string(),
+        ));
+    }
+    execute(
+        db,
+        "DELETE FROM MemoryProposal WHERE draftId=? AND state='pending'",
+        &[json!(draft_id)],
+    )?;
+    for (category, key, title, content, state) in &clean {
+        insert_memory_proposal(
+            db, run_id, project_id, plan_id, draft_id, category, key, title, content, state,
+        )?;
+    }
+    proposals::reconcile_draft(db, Some(draft_id))?;
+    Ok(clean.len())
+}
+
+fn insert_memory_proposal(
+    db: &Connection,
+    run_id: &str,
+    project_id: &str,
+    plan_id: &str,
+    draft_id: &str,
+    category: &str,
+    key: &Option<String>,
+    title: &Option<String>,
+    content: &str,
+    state: &str,
+) -> Result<String> {
+    let proposal_id = id();
+    let existing = if let Some(key) = key {
+        query(db,"SELECT id,isUserEdited FROM MemoryEntry WHERE projectId=? AND layer='creation' AND planId=? AND category=? AND key=? AND isCurrent=1 ORDER BY updatedAt DESC LIMIT 1",
+            &[json!(project_id),json!(plan_id),json!(category),json!(key)])?.into_iter().next()
+    } else {
+        None
+    };
+    let kind = if existing
+        .as_ref()
+        .is_some_and(|row| row["isUserEdited"] == true)
+    {
+        "conflict"
+    } else if existing.is_some() {
+        "update"
+    } else {
+        "add"
+    };
+    let target = existing
+        .as_ref()
+        .map(|row| row["id"].clone())
+        .unwrap_or(Value::Null);
+    execute(db,"INSERT INTO MemoryProposal(id,projectId,runId,draftId,kind,category,key,title,content,status,citationsJson,layer,planId,sourceChaptersJson,targetEntryId,reason,state,createdAt,updatedAt) VALUES(?,?,?,?,?,?,?,?,?,?,'[]','creation',?,'[]',?,?,'pending',?,?)",
+        &[json!(proposal_id),json!(project_id),json!(run_id),json!(draft_id),json!(kind),json!(category),
+            json!(key),json!(title),json!(content),json!(state),json!(plan_id),target,
+            json!(if kind=="conflict"{Some("目标条目已人工修改，需人工裁决。")}else{None}),json!(now()),json!(now())])?;
+    Ok(proposal_id)
+}
+
+fn round_number(anchor: &Value, payload: &Value) -> Result<u64> {
+    let index = anchor["index"].as_u64().ok_or("草稿章序无效。")?;
+    Ok(payload["round"]
+        .as_u64()
+        .filter(|round| *round > 0)
+        .unwrap_or(index))
+}
+
+fn saved_round_memory(
+    db: &Connection,
+    run_id: &str,
+    project_id: &str,
+    plan_id: &str,
+    anchor: &Value,
+    payload: &Value,
+) -> Result<Option<usize>> {
+    let round = round_number(anchor, payload)?;
+    let rows = query(db,
+        "SELECT category,key FROM MemoryProposal WHERE projectId=? AND planId=? AND runId=? AND draftId=?",
+        &[json!(project_id), json!(plan_id), json!(run_id), anchor["id"].clone()])?;
+    let key = format!("arc:{round}");
+    Ok(rows
+        .iter()
+        .any(|row| row["category"] == "summary" && row["key"] == key)
+        .then_some(rows.len()))
+}
+
+fn persist_round_memory(
+    db: &Connection,
+    run_id: &str,
+    project_id: &str,
+    plan_id: &str,
+    anchor: &Value,
+    payload: &Value,
+    output: &Value,
+) -> Result<usize> {
+    let summary = output["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty() && summary.encode_utf16().count() <= 700)
+        .ok_or("本轮卷摘要缺失或过长。")?;
+    let round = round_number(anchor, payload)?;
+    let draft_id = anchor["id"].as_str().ok_or("草稿编号无效。")?;
+    let count = persist_memory_proposals(db, run_id, project_id, plan_id, anchor, output, true)?;
+    let proposal = insert_memory_proposal(
+        db,
+        run_id,
+        project_id,
+        plan_id,
+        draft_id,
+        "summary",
+        &Some(format!("arc:{round}")),
+        &Some(format!("第 {round} 轮卷摘要")),
+        summary,
+        "inferred",
+    )?;
+    proposals::accept_in_transaction(db, &proposal)?;
+    Ok(count + 1)
 }
 
 fn draft_evidence(row: &Value, excerpt: &str) -> Option<Value> {
@@ -391,6 +818,59 @@ fn draft_evidence(row: &Value, excerpt: &str) -> Option<Value> {
     Some(
         json!({"kind":"draft","draftId":row["id"],"excerpt":excerpt,"startOffset":start,"endOffset":start+excerpt.encode_utf16().count()}),
     )
+}
+
+fn refresh_fix_evidence(
+    db: &Connection,
+    project_id: &str,
+    draft_id: &str,
+    content: &str,
+    fixed: &[Value],
+) -> Result<()> {
+    let draft = json!({"id":draft_id,"content":content});
+    for issue in fixed {
+        execute(db,
+            "UPDATE ContinuityIssue SET status='resolved',updatedAt=? WHERE id=? AND status IN ('open','accepted')",
+            &[json!(now()), issue["id"].clone()])?;
+    }
+    let scoped = query(db,
+        "SELECT id,evidenceJson FROM ContinuityIssue WHERE projectId=? AND status IN ('open','accepted') AND instr(evidenceJson,?)>0",
+        &[json!(project_id), json!(draft_id)])?;
+    for issue in scoped {
+        let Ok(mut evidence) =
+            serde_json::from_str::<Vec<Value>>(issue["evidenceJson"].as_str().unwrap_or("[]"))
+        else {
+            continue;
+        };
+        let mut changed = false;
+        for reference in &mut evidence {
+            if reference["kind"] != "draft" || reference["draftId"] != draft_id {
+                continue;
+            }
+            let original = reference.clone();
+            if let Some(current) =
+                draft_evidence(&draft, reference["excerpt"].as_str().unwrap_or(""))
+            {
+                *reference = current;
+            } else if let Some(fields) = reference.as_object_mut() {
+                fields.remove("startOffset");
+                fields.remove("endOffset");
+            }
+            changed |= original != *reference;
+        }
+        if changed {
+            execute(
+                db,
+                "UPDATE ContinuityIssue SET evidenceJson=?,updatedAt=? WHERE id=?",
+                &[
+                    json!(json!(evidence).to_string()),
+                    json!(now()),
+                    issue["id"].clone(),
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn issue_ids_from(payload: &Value) -> Vec<String> {
@@ -410,6 +890,7 @@ fn target_issues_for_draft(
     project_id: &str,
     draft_id: &str,
     issue_ids: &[String],
+    payload: &Value,
 ) -> Result<Vec<Value>> {
     let rows = query(
         db,
@@ -426,10 +907,14 @@ fn target_issues_for_draft(
             })
             .collect());
     }
-    Ok(rows
-        .into_iter()
-        .filter(|row| matches!(row["severity"].as_str(), Some("error" | "warning")))
-        .collect())
+    Ok(match payload["severityFilter"].as_str() {
+        Some("all") => rows,
+        Some("none") => Vec::new(),
+        _ => rows
+            .into_iter()
+            .filter(|row| row["severity"] == "error")
+            .collect(),
+    })
 }
 
 pub fn drafts_needing_fix(
@@ -439,26 +924,14 @@ pub fn drafts_needing_fix(
     draft_id: Option<&str>,
     payload: &Value,
 ) -> Result<Vec<Value>> {
-    let drafts = if let Some(draft_id) = draft_id {
-        vec![one(
-            db,
-            "SELECT * FROM DraftChapter WHERE id=? AND projectId=?",
-            &[json!(draft_id), json!(project_id)],
-        )?]
-    } else {
-        query(
-            db,
-            "SELECT * FROM DraftChapter WHERE projectId=? AND planId=? ORDER BY \"index\"",
-            &[json!(project_id), json!(plan_id)],
-        )?
-    };
+    let drafts = scoped_drafts(db, project_id, plan_id, draft_id, payload)?;
     let issue_ids = issue_ids_from(payload);
     let mut needing = Vec::new();
     for draft in drafts {
         let Some(id) = draft["id"].as_str() else {
             continue;
         };
-        if !target_issues_for_draft(db, project_id, id, &issue_ids)?.is_empty() {
+        if !target_issues_for_draft(db, project_id, id, &issue_ids, payload)?.is_empty() {
             needing.push(draft);
         }
     }
@@ -480,7 +953,7 @@ pub fn fix(
         &[json!(draft_id), json!(project_id)],
     )?;
     let issue_ids = issue_ids_from(payload);
-    let issues = target_issues_for_draft(db, project_id, draft_id, &issue_ids)?;
+    let issues = target_issues_for_draft(db, project_id, draft_id, &issue_ids, payload)?;
     if issues.is_empty() {
         return Ok((0, json!({})));
     }
@@ -555,11 +1028,7 @@ pub fn fix(
         .map(|s| format!("\n\n【作者补充修订意见】\n{s}"))
         .unwrap_or_default();
 
-    let system = if ctx.is_middle_start || !scope.requirement.is_empty() {
-        "你是一名小说编辑，负责根据连续性检查指出的具体矛盾，定向修订当前续写草稿。必须严格遵守起点及之前的原著硬事实、创作要求、故事记忆以及同方向其他已生成章节的正文。保留本章原有的核心剧情推进、章纲节拍、叙事文风与完整篇幅（不少于 1800 字，不要删减成梗概），只修正存在矛盾的细节、时间线、因果或人物认知。只返回 JSON：{\"title\": string, \"content\": string}。"
-    } else {
-        "你是一名小说编辑，负责根据连续性检查指出的具体矛盾，定向修订当前续写草稿。必须严格遵守既有故事记忆与同方向其他已生成章节的正文。保留本章原有的核心剧情推进、章纲节拍、叙事文风与完整篇幅（不少于 1800 字，不要删减成梗概），只修正存在矛盾的细节、时间线、因果或人物认知。只返回 JSON：{\"title\": string, \"content\": string}。"
-    };
+    let system = "你是一名小说编辑，依据连续性问题定向修订当前草稿。遵守起点及之前的原著事实、创作要求、故事记忆和同方向正文。保留本章原有的情节推进、章纲节拍、叙事文风和原有篇幅，只修正列出的问题并交付完整正文。只返回 JSON：{\"title\": string, \"content\": string}。";
 
     let number = crate::chapter_titles::draft_number(db, &draft)?;
     let current_title = crate::chapter_titles::display_title(&draft["title"]);
@@ -575,15 +1044,8 @@ pub fn fix(
         draft["content"].as_str().unwrap_or("")
     );
 
-    let (output, fix_usage) = model::request_tracked(
-        db,
-        run_id,
-        profile,
-        system,
-        &prompt,
-        8192,
-        "continuity-fix",
-    )?;
+    let (output, fix_usage) =
+        model::request_tracked(db, run_id, profile, system, &prompt, 8192, "continuity-fix")?;
 
     let new_content = output["content"]
         .as_str()
@@ -597,16 +1059,12 @@ pub fn fix(
         .map(str::to_string)
         .or_else(|| draft["title"].as_str().map(str::to_string));
 
-    let tx = db.transaction().map_err(|e| e.to_string())?;
-    if one(
-        &tx,
-        "SELECT status FROM AnalysisRun WHERE id=?",
-        &[json!(run_id)],
-    )?["status"]
-        == "canceled"
-    {
-        return Err("任务已取消。".into());
+    let auto_recheck = payload["autoRecheck"].as_bool().unwrap_or(true);
+    if !auto_recheck && draft["content"].as_str() == Some(new_content) {
+        return Err("修订结果未改动正文，已保留待处理问题。".into());
     }
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    ensure_active(&tx, run_id)?;
     let current = one(
         &tx,
         "SELECT version,content FROM DraftChapter WHERE id=? AND projectId=?",
@@ -618,13 +1076,135 @@ pub fn fix(
     execute(
         &tx,
         "UPDATE DraftChapter SET title=?,content=?,version=version+1,updatedAt=? WHERE id=?",
-        &[json!(new_title), json!(new_content), json!(now()), json!(draft_id)],
+        &[
+            json!(new_title),
+            json!(new_content),
+            json!(now()),
+            json!(draft_id),
+        ],
     )?;
+    if !auto_recheck {
+        refresh_fix_evidence(&tx, project_id, draft_id, new_content, &issues)?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
 
-    // 默认在修订保存后立即复检该章；批量修订时可通过 autoRecheck=false 关闭自动复检，修完后再统一并发复检。
-    if payload["autoRecheck"].as_bool().unwrap_or(true) {
-        let _ = run(db, profile, run_id, project_id, &format!("check-{draft_id}"), true)?;
+    if auto_recheck {
+        let _ = run(
+            db,
+            profile,
+            run_id,
+            project_id,
+            &format!("check-{draft_id}"),
+            true,
+        )?;
     }
     Ok((1, fix_usage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE NativePlanNumbering(planId TEXT PRIMARY KEY,firstNumber INTEGER);
+            INSERT INTO NativePlanNumbering VALUES('p',1);
+            INSERT INTO NovelProject(id,name,updatedAt) VALUES('n','测试',0);
+            INSERT INTO ContinuationPlan(id,projectId,direction,updatedAt) VALUES('p','n','方向',0);
+            INSERT INTO DraftChapter(id,projectId,planId,\"index\",content,updatedAt) VALUES
+                ('a','n','p',1,'第一章',0),('b','n','p',2,'本章警告证据',0);",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn only_batch_review_defaults_to_multiple_drafts() {
+        let db = fixture();
+        let units = |payload, check| planned_units(&db, "n", "p", None, &payload, check).unwrap();
+        assert_eq!(units(json!({}), true)[0]["id"], "check-batch-1");
+        assert_eq!(units(json!({}), false).len(), 2);
+        assert_eq!(
+            units(json!({"batchMode":true}), false)[0]["id"],
+            "memo-batch-1"
+        );
+        assert_eq!(
+            units(json!({"minIndex":2,"maxIndex":2}), true)[0]["id"],
+            "check-b"
+        );
+        assert_eq!(
+            units(json!({"fullArc":true,"minIndex":2}), true)[0]["batchChapterCount"],
+            2
+        );
+    }
+
+    #[test]
+    fn rolling_fix_resolves_only_selected_issues_and_refreshes_warning_evidence() {
+        let db = fixture();
+        db.execute_batch("INSERT INTO ContinuityIssue(id,projectId,draftId,category,severity,description,updatedAt) VALUES
+            ('previous','n','a','时间','error','上一轮',0),('error','n','b','因果','error','本轮严重',0),
+            ('warning','n','b','时间','warning','本轮警告',0);")
+            .unwrap();
+        let text = json!({"id":"b","content":"本章警告证据"});
+        let evidence = json!([draft_evidence(&text, "警告证据").unwrap()]).to_string();
+        execute(
+            &db,
+            "UPDATE ContinuityIssue SET evidenceJson=? WHERE id='warning'",
+            &[json!(evidence)],
+        )
+        .unwrap();
+        let drafts =
+            drafts_needing_fix(&db, "n", "p", None, &json!({"minIndex":2,"maxIndex":2})).unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0]["id"], "b");
+        let fixed = target_issues_for_draft(&db, "n", "b", &[], &Value::Null).unwrap();
+        assert_eq!(fixed.len(), 1);
+        assert_eq!(fixed[0]["id"], "error");
+        refresh_fix_evidence(&db, "n", "b", "😀警告证据", &fixed).unwrap();
+        assert!(target_issues_for_draft(&db, "n", "b", &[], &Value::Null)
+            .unwrap()
+            .is_empty());
+        let selected =
+            target_issues_for_draft(&db, "n", "b", &["warning".into()], &Value::Null).unwrap();
+        assert_eq!(selected[0]["status"], "open");
+        let evidence: Value =
+            serde_json::from_str(selected[0]["evidenceJson"].as_str().unwrap()).unwrap();
+        assert_eq!(evidence[0]["startOffset"], 2);
+        assert_eq!(evidence[0]["excerpt"], "警告证据");
+    }
+
+    #[test]
+    fn round_memory_persists_one_current_version_and_keeps_increment_proposals() {
+        let db = fixture();
+        let anchor = one(&db, "SELECT * FROM DraftChapter WHERE id='b'", &[]).unwrap();
+        let payload = json!({"round":3});
+        let output = json!({"summary":"首版卷摘要","items":[{
+            "category":"timeline","key":"return","title":"归来","content":"人物回到故乡"}
+        ]});
+        assert_eq!(
+            persist_round_memory(&db, "run-1", "n", "p", &anchor, &payload, &output).unwrap(),
+            2
+        );
+        assert_eq!(
+            saved_round_memory(&db, "run-1", "n", "p", &anchor, &payload).unwrap(),
+            Some(2)
+        );
+        let mut updated = output;
+        updated["summary"] = json!("新版卷摘要");
+        persist_round_memory(&db, "run-2", "n", "p", &anchor, &payload, &updated).unwrap();
+        let row = one(&db, "SELECT * FROM MemoryEntry WHERE planId='p' AND category='summary' AND key='arc:3' AND isCurrent=1", &[]).unwrap();
+        assert_eq!(row["layer"], "creation");
+        assert_eq!(row["content"], "新版卷摘要");
+        assert_eq!(row["revision"], 2);
+        let pending = query(
+            &db,
+            "SELECT * FROM MemoryProposal WHERE state='pending'",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["category"], "timeline");
+    }
 }

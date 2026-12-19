@@ -375,25 +375,8 @@ pub fn build_scoped(
     )
 }
 
-pub fn build_scoped_with_budget(
-    db: &Connection,
-    project_id: &str,
-    last_n: usize,
-    focus: &str,
-    scope: &CreationScope,
-    budget: ContextBudget,
-) -> Result<Context> {
-    let project = one(
-        db,
-        "SELECT name FROM NovelProject WHERE id=?",
-        &[json!(project_id)],
-    )?;
-    let chapters = query(
-        db,
-        "SELECT id,volumeTitle,rawTitle,normalizedIndex,sortOrder,content,splitMethod,flagsJson FROM Chapter WHERE projectId=? ORDER BY sortOrder",
-        &[json!(project_id)],
-    )?;
-    let start_pos = if chapters.is_empty() {
+fn start_position(chapters: &[Value], scope: &CreationScope) -> Option<usize> {
+    if chapters.is_empty() {
         None
     } else if let Some(cid) = scope.start_chapter_id.as_deref() {
         chapters
@@ -417,20 +400,49 @@ pub fn build_scoped_with_budget(
             .or_else(|| chapters.len().checked_sub(1))
     } else {
         chapters.len().checked_sub(1)
-    };
+    }
+}
+
+pub fn build_scoped_with_budget(
+    db: &Connection,
+    project_id: &str,
+    last_n: usize,
+    focus: &str,
+    scope: &CreationScope,
+    budget: ContextBudget,
+) -> Result<Context> {
+    let project = one(
+        db,
+        "SELECT name FROM NovelProject WHERE id=?",
+        &[json!(project_id)],
+    )?;
+    let chapters = query(
+        db,
+        "SELECT id,volumeTitle,rawTitle,normalizedIndex,sortOrder,content,splitMethod,flagsJson FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        &[json!(project_id)],
+    )?;
+    let start_pos = start_position(&chapters, scope);
     let (before_chapters, after_chapters): (&[Value], &[Value]) = match start_pos {
         Some(pos) => (&chapters[..=pos], &chapters[pos + 1..]),
         None => (&[], &chapters[..]),
     };
     // A later merge must not turn a saved ending into a reference-based branch.
-    let advanced_ending = if let Some(plan_id) = scope.plan_id.as_deref().filter(|_| !after_chapters.is_empty()) {
+    let advanced_ending = if let Some(plan_id) = scope
+        .plan_id
+        .as_deref()
+        .filter(|_| !after_chapters.is_empty())
+    {
         !query(db, "SELECT id FROM ContinuationPlan WHERE id=? AND projectId=? AND continuationScope='project_end'",
             &[json!(plan_id), json!(project_id)])?.is_empty()
     } else {
         false
     };
     let is_middle_start = !advanced_ending && !after_chapters.is_empty();
-    let chapters = if advanced_ending { before_chapters } else { chapters.as_slice() };
+    let chapters = if advanced_ending {
+        before_chapters
+    } else {
+        chapters.as_slice()
+    };
     let chapter_order: HashMap<String, usize> = chapters
         .iter()
         .enumerate()
@@ -605,9 +617,7 @@ pub fn build_scoped_with_budget(
                 .unwrap_or(i as i64 + 1);
             let title = crate::chapter_titles::original_title(row);
             if start_pos.is_some_and(|pos| i > pos) {
-                if follow_mainline
-                    && mainline_window.is_some_and(|(ws, we)| i >= ws && i <= we)
-                {
+                if follow_mainline && mainline_window.is_some_and(|(ws, we)| i >= ws && i <= we) {
                     format!("{num}. {title}（起点之后，当前对照主线）")
                 } else {
                     format!("{num}. {title}（起点之后，仅供检索参考）")
@@ -682,7 +692,9 @@ pub fn build_scoped_with_budget(
             format!("{fact_heading}\n{fact_text}")
         });
         if !creation_text.is_empty() {
-            blocks.push(format!("【本分支创作记忆（当前方向已发生）】\n{creation_text}"));
+            blocks.push(format!(
+                "【本分支创作记忆（当前方向已发生）】\n{creation_text}"
+            ));
         }
     }
 
@@ -978,6 +990,16 @@ pub fn excerpt(text: &str, focus: &str, budget: usize) -> String {
 }
 
 fn select_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
+    rank_memories(all, focus, budget, 2400, false)
+}
+
+fn rank_memories(
+    all: &[Value],
+    focus: &str,
+    budget: usize,
+    item_budget: usize,
+    include_unmatched: bool,
+) -> Vec<Value> {
     let query = terms(focus);
     let score = |row: &Value| {
         let title = format!(
@@ -1011,7 +1033,7 @@ fn select_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
             continue;
         }
         let category = all[i]["category"].as_str().unwrap_or("");
-        if !query.is_empty() && !matches!(category, "summary" | "style") {
+        if !include_unmatched && !query.is_empty() && !matches!(category, "summary" | "style") {
             let title = format!(
                 "{} {}",
                 all[i]["title"].as_str().unwrap_or(""),
@@ -1034,13 +1056,254 @@ fn select_memories(all: &[Value], focus: &str, budget: usize) -> Vec<Value> {
         let content = excerpt(
             row["content"].as_str().unwrap_or(""),
             focus,
-            remaining.min(2400),
+            remaining.min(item_budget),
         );
         used += overhead + content.encode_utf16().count();
         row["content"] = json!(content);
         selected.push(row);
     }
     selected
+}
+
+const CORE_MEMORY_CATEGORIES: &[&str] = &[
+    "character",
+    "story-bible",
+    "glossary",
+    "timeline",
+    "thread",
+    "style",
+];
+pub const DRAFT_WINDOW_CHAR_LIMIT: usize = 12_000;
+
+pub const fn draft_context_char_budget(core_memory_first: bool) -> usize {
+    if core_memory_first {
+        DRAFT_WINDOW_CHAR_LIMIT
+    } else {
+        35_000
+    }
+}
+
+fn draft_window_memories(
+    db: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    chapters: &[Value],
+    start: Option<usize>,
+) -> Result<Vec<Value>> {
+    let chapter_order = chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| Some((row["id"].as_str()?.to_string(), i)))
+        .collect();
+    let all = query(
+        db,
+        "SELECT * FROM MemoryEntry WHERE projectId=? AND category IN ('character','story-bible','glossary','timeline','thread','style','summary') AND (layer='original' OR (layer='creation' AND planId=?)) ORDER BY updatedAt DESC,id",
+        &[json!(project_id), json!(plan_id)],
+    )?;
+    let by_id = all
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?, row)))
+        .collect();
+    let at_project_end = start.is_none_or(|pos| pos + 1 == chapters.len());
+    let visible = |row: &Value| {
+        let sources = source_chapters(row);
+        // Handwritten/imported settings and style guides can have no narrative source chapters.
+        at_project_end
+            || row["category"] == "style"
+            || (row["isUserEdited"] == true && sources.is_empty())
+            || start.is_some_and(|pos| is_within_start(&sources, &chapter_order, pos))
+    };
+    Ok(all
+        .iter()
+        .filter(|row| row["isCurrent"] == true)
+        .filter_map(|row| {
+            if row["layer"] == "creation" {
+                Some(row)
+            } else {
+                original_versions(row, &by_id)
+                    .take(100)
+                    .find(|row| visible(row))
+            }
+        })
+        .cloned()
+        .collect())
+}
+
+/// Compact drafting context. When it is unavailable, callers can use the original-source path.
+pub fn build_draft_window(
+    db: &Connection,
+    project_id: &str,
+    plan_id: &str,
+    index: i64,
+    outline: &Value,
+    scope: &CreationScope,
+    focus: &str,
+    core_memory_first: bool,
+) -> Result<Option<String>> {
+    if !core_memory_first {
+        return Ok(None);
+    }
+    let chapters = query(
+        db,
+        "SELECT id,normalizedIndex FROM Chapter WHERE projectId=? ORDER BY sortOrder",
+        &[json!(project_id)],
+    )?;
+    let start = start_position(&chapters, scope);
+    let memories = draft_window_memories(db, project_id, plan_id, &chapters, start)?;
+    if !memories.iter().any(|row| {
+        row["category"]
+            .as_str()
+            .is_some_and(|category| CORE_MEMORY_CATEGORIES.contains(&category))
+            && row["content"]
+                .as_str()
+                .is_some_and(|content| !content.trim().is_empty())
+    }) {
+        return Ok(None);
+    }
+    let requirement = scope.requirement.trim();
+    let requirement_block = if requirement.is_empty() {
+        String::new()
+    } else {
+        format!("【创作要求】\n{requirement}\n\n")
+    };
+    let background_budget = draft_context_char_budget(true)
+        .saturating_sub(requirement_block.encode_utf16().count())
+        .max(3000);
+    let scaled = |normal: usize| normal * background_budget.min(10_650) / 10_650;
+    let mut blocks = Vec::new();
+    let collect = |category: &str| -> Vec<Value> {
+        memories
+            .iter()
+            .filter(|row| row["category"] == category)
+            .cloned()
+            .collect()
+    };
+    let mut styles = collect("style");
+    styles.sort_by_key(|row| row["layer"] != "creation");
+    let styles = rank_memories(&styles, focus, scaled(1050), 950, true);
+    if !styles.is_empty() {
+        blocks.push(format!("【文风指南】\n{}", format_memories(&styles).0));
+    }
+    let summaries = collect("summary");
+    let mut arc_summaries = summaries
+        .iter()
+        .filter_map(|row| {
+            let round: u64 = row["key"].as_str()?.strip_prefix("arc:")?.parse().ok()?;
+            (row["layer"] == "creation").then_some((round, row))
+        })
+        .collect::<Vec<_>>();
+    arc_summaries.sort_by_key(|(round, _)| std::cmp::Reverse(*round));
+    let summaries = arc_summaries
+        .into_iter()
+        .take(3)
+        .map(|(_, row)| row)
+        .chain(summaries.iter().find(|row| row["layer"] == "original"))
+        .map(|row| {
+            format!(
+                "- {}：{}",
+                truncate_utf16(row["title"].as_str().unwrap_or("概要"), 65),
+                excerpt(row["content"].as_str().unwrap_or(""), focus, scaled(275))
+            )
+        })
+        .collect::<Vec<_>>();
+    if !summaries.is_empty() {
+        blocks.push(format!(
+            "【故事概要与最近卷摘要】\n{}",
+            summaries.join("\n")
+        ));
+    }
+    let facts = memories
+        .into_iter()
+        .filter(|row| !matches!(row["category"].as_str(), Some("style" | "summary")))
+        .collect::<Vec<_>>();
+    let facts = rank_memories(&facts, focus, scaled(2800), 700, true);
+    if !facts.is_empty() {
+        let (creation, original): (Vec<_>, Vec<_>) = facts
+            .into_iter()
+            .partition(|row| row["layer"] == "creation");
+        if !original.is_empty() {
+            blocks.push(format!(
+                "【原著核心记忆】\n{}",
+                format_memories(&original).0
+            ));
+        }
+        if !creation.is_empty() {
+            blocks.push(format!(
+                "【本方向核心记忆】\n{}",
+                format_memories(&creation).0
+            ));
+        }
+    }
+    let prior = query(
+        db,
+        "SELECT \"index\", title, content FROM DraftChapter WHERE projectId=? AND planId=? AND \"index\"<? ORDER BY \"index\" DESC LIMIT 2",
+        &[json!(project_id), json!(plan_id), json!(index)],
+    )?;
+    let first_number = crate::chapter_titles::plan_first(db, plan_id)?;
+    let mut texts = prior
+        .iter()
+        .enumerate()
+        .map(|(offset, row)| {
+            let number = first_number + row["index"].as_i64().unwrap_or(1) - 1;
+            let title = crate::chapter_titles::display_title(&row["title"]);
+            let title = truncate_utf16(&title, 100);
+            let content = history_excerpt(
+                row["content"].as_str().unwrap_or(""),
+                focus,
+                scaled(if offset == 0 { 2200 } else { 1400 }),
+                offset == 0,
+            );
+            format!("第 {number} 章《{title}》\n{content}")
+        })
+        .collect::<Vec<_>>();
+    if prior.len() < 2 {
+        if let Some(start) = start {
+            let limit = scaled(if prior.is_empty() { 1800 } else { 1000 });
+            let original = one(db,
+                "SELECT rawTitle,substr(content,-?) AS content FROM Chapter WHERE id=? AND projectId=?",
+                &[json!(limit), chapters[start]["id"].clone(), json!(project_id)])?;
+            let content = original["content"].as_str().unwrap_or("");
+            let title = crate::chapter_titles::display_title(&original["rawTitle"]);
+            let title = truncate_utf16(&title, 100);
+            let start = content
+                .char_indices()
+                .rev()
+                .scan(0, |used, (offset, ch)| {
+                    *used += ch.len_utf16();
+                    (*used <= limit).then_some(offset)
+                })
+                .last()
+                .unwrap_or(content.len());
+            let content = &content[start..];
+            texts.push(format!("续写起点《{title}》结尾节选\n{content}"));
+        }
+    }
+    if !texts.is_empty() {
+        texts.reverse();
+        blocks.push(format!("【最近正文】\n{}", texts.join("\n\n")));
+    }
+    let number = first_number + index - 1;
+    let outline = format!(
+        "【本章章纲（第 {number} 章）】\n{}",
+        excerpt(&outline.to_string(), focus, scaled(1300))
+    );
+    let background = blocks.join("\n\n");
+    let limit = background_budget.saturating_sub(2 + outline.encode_utf16().count());
+    Ok(Some(format!(
+        "{requirement_block}{}\n\n{outline}",
+        truncate_utf16(&background, limit)
+    )))
+}
+
+fn truncate_utf16(text: &str, limit: usize) -> &str {
+    let mut used = 0;
+    for (offset, ch) in text.char_indices() {
+        used += ch.len_utf16();
+        if used > limit {
+            return &text[..offset];
+        }
+    }
+    text
 }
 
 pub struct DraftContext {
@@ -1172,6 +1435,61 @@ fn history_excerpt(text: &str, focus: &str, budget: usize, keep_ending: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_window_bounds_memory_and_only_includes_latest_prior_drafts() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE NativePlanNumbering(planId TEXT PRIMARY KEY,firstNumber INTEGER);
+             INSERT INTO NativePlanNumbering VALUES('p',10);
+             INSERT INTO NovelProject(id,name,updatedAt) VALUES('n','测试',0);
+             INSERT INTO ContinuationPlan(id,projectId,direction,summary,creationRequirement,updatedAt)
+                VALUES('p','n','归来','FUTURE_BLUEPRINT','必须保留人物动机',0);
+             INSERT INTO MemoryEntry(id,projectId,category,content,updatedAt)
+                VALUES('style','n','style','语言简洁明快',0);
+             INSERT INTO MemoryEntry(id,projectId,category,key,content,layer,planId,updatedAt)
+                VALUES('arc','n','summary','arc:1','卷摘要证据','creation','p',0);
+             INSERT INTO MemoryEntry(id,projectId,category,content,layer,planId,updatedAt)
+                VALUES('other','n','character','OTHER_PLAN_X','creation','other-plan',0);
+             INSERT INTO DraftChapter(id,projectId,planId,\"index\",content,updatedAt) VALUES
+                ('a','n','p',1,'OLDER_DRAFT_X',0),('b','n','p',2,'PRIOR_TWO',0),
+                ('c','n','p',3,'PRIOR_ONE',0),('d','n','p',5,'AFTER_DRAFT_X',0);",
+        ).unwrap();
+        for index in 0..8 {
+            db.execute(
+                "INSERT INTO MemoryEntry(id,projectId,category,content,updatedAt) VALUES(?, 'n', 'character', ?, ?)",
+                rusqlite::params![format!("fact-{index}"), "人物核心状态😀".repeat(800), index],
+            ).unwrap();
+        }
+        let scope = CreationScope::from_plan(&db, "n", "p").unwrap();
+        let outline = json!({"title":"本章走向","beats":["人物归来"]});
+        let build = |enabled| {
+            build_draft_window(&db, "n", "p", 4, &outline, &scope, "人物走向", enabled).unwrap()
+        };
+        assert!(build(false).is_none());
+        let window = build(true).unwrap();
+        assert!(window.encode_utf16().count() <= DRAFT_WINDOW_CHAR_LIMIT);
+        for expected in [
+            "必须保留人物动机",
+            "语言简洁明快",
+            "卷摘要证据",
+            "人物核心状态",
+            "PRIOR_ONE",
+            "PRIOR_TWO",
+            "本章走向",
+        ] {
+            assert!(window.contains(expected), "missing {expected}");
+        }
+        for excluded in [
+            "FUTURE_BLUEPRINT",
+            "OTHER_PLAN_X",
+            "OLDER_DRAFT_X",
+            "AFTER_DRAFT_X",
+        ] {
+            assert!(!window.contains(excluded), "unexpected {excluded}");
+        }
+    }
 
     #[test]
     fn immediate_previous_chapter_keeps_ending_and_relevant_earlier_passage() {

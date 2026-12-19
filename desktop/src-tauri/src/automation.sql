@@ -111,5 +111,11 @@ CREATE TABLE IF NOT EXISTS NativeCreationSettings (
  startChapterId TEXT REFERENCES Chapter(id) ON DELETE SET NULL,
  requirement TEXT NOT NULL DEFAULT '',
  branchMode TEXT NOT NULL DEFAULT 'follow_mainline',
+ autoFixMode TEXT NOT NULL DEFAULT 'error_only' CHECK(autoFixMode IN ('error_only', 'none', 'all')),
+ batchReview INTEGER NOT NULL DEFAULT 1 CHECK(batchReview IN (0, 1)),
+ batchMemory INTEGER NOT NULL DEFAULT 1 CHECK(batchMemory IN (0, 1)),
+ coreMemoryFirst INTEGER NOT NULL DEFAULT 1 CHECK(coreMemoryFirst IN (0, 1)),
+ maxChaptersPerRun INTEGER NOT NULL DEFAULT 30 CHECK(typeof(maxChaptersPerRun) = 'integer' AND maxChaptersPerRun BETWEEN 1 AND 100),
+ targetDraftChars INTEGER NOT NULL DEFAULT 2000 CHECK(typeof(targetDraftChars) = 'integer' AND targetDraftChars BETWEEN 1000 AND 6000),
  updatedAt INTEGER NOT NULL
 );

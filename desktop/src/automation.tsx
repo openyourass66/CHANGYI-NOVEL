@@ -8,8 +8,17 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { CloudAuthorizeDialog } from "@/components/projects/cloud-authorize-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import type { ProfileView } from "@/lib/ai/profiles";
 import type { RunPreview } from "@/lib/ai/preview";
+import type { AutoContinueOptions, WorkflowEstimate } from "@/lib/continuation-view";
 import { taskLabels as labels, type Workflow } from "./workflow-progress";
 import { WorkflowProgressCard } from "./workflow-progress-card";
 
@@ -46,8 +55,16 @@ function terminal(w: Workflow) { return ["done", "failed", "stalled"].includes(w
 function message(w: Workflow) {
   if (w.status === "stalled") return "任务已中断，可继续未完成部分";
   if (w.status === "failed") return w.error || w.run?.error || "任务未能完成，请处理后继续";
-  if (w.kind === "continue") return "续写完成，已自动检查修订并保存到作品库；残余问题或冲突记忆可在续写规划中查看";
-  if (w.kind === "understand") return "理解分析完成；冲突及待审阅记忆可在理解分析中查看";
+  if (w.kind === "continue") {
+    if (w.stopReason === "safety_cap") {
+      return `本轮已达单次安全上限（${w.maxChaptersPerRun ?? 30} 章）并保存断点，点击「继续续写」可无缝接上`;
+    }
+    if (w.stopReason === "concluded" || w.arcStatus === "concluding") {
+      return "本篇已自然收束并保存到作品库，可在续写工作台发起「全篇通查」";
+    }
+    return "续写完成，已自动检查修订、沉淀卷摘要并保存到作品库";
+  }
+  if (w.kind === "understand") return "理解分析完成；冲突及待审阅记忆可在故事记忆中查看";
   return w.currentTask === "direction" ? "候选方向已生成，请选择续写方向" : `${labels[w.currentTask ?? ""] ?? "任务"}完成`;
 }
 export function AutomationProvider({ children }: { children: ReactNode }) {
@@ -121,7 +138,7 @@ export function AutomationProvider({ children }: { children: ReactNode }) {
           {w.kind !== "single" && w.status === "running" && <Button variant="outline" size="sm" onClick={() => void action(w, "cancel")}>停止后续任务</Button>}
           {w.kind !== "single" && ["failed", "stalled"].includes(w.status) && <><Button size="sm" onClick={() => void action(w, "resume")}>继续未完成部分</Button><Button variant="outline" size="sm" onClick={() => void action(w, "cancel")}>结束此流程</Button></>}
           {terminal(w) && <Button variant="ghost" size="sm" onClick={() => { setDismissed((old) => [...old, `${w.id}:${w.status}:${w.updatedAt}`]); setNotices((old) => old.filter((n) => n.id !== w.id)); }}>收起提醒</Button>}
-          {terminal(w) && <Button asChild variant="ghost" size="sm"><Link to={`/projects/${w.projectId}/${w.kind === "understand" || ["chapter-extract","book-synthesis"].includes(w.currentTask ?? "") ? "analysis" : "continuation"}`}>查看结果</Link></Button>}
+          {terminal(w) && <Button asChild variant="ghost" size="sm"><Link to={`/projects/${w.projectId}/${w.kind === "understand" || ["chapter-extract","range-understanding","targeted-understanding","book-synthesis","style-sample"].includes(w.currentTask ?? "") ? "memory" : "continuation"}`}>查看结果</Link></Button>}
       </WorkflowProgressCard>)}
     </div>}
     {children}
@@ -289,27 +306,207 @@ export function AutomationSettings() {
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </CardContent></Card>;
 }
+function buildLocalEstimate(args: AutoContinueOptions): WorkflowEstimate {
+  const maxCap = args.maxChaptersPerRun ?? 30;
+  const target = args.lengthMode === "fixed" ? Math.max(1, args.targetChapters ?? 5) : null;
+  const chapters = target ?? Math.min(maxCap, 5);
+  const rounds = Math.max(1, Math.ceil(chapters / 5));
+  const reviewPerRound = args.batchReview === false ? Math.min(chapters, 5) : 1;
+  const memoryPerRound = args.batchMemory === false ? Math.min(chapters, 5) : 1;
+  const fixMin = 0;
+  const fixMax = args.autoFixMode === "none" ? 0 : 1;
+  const perRoundMin = 1 + Math.min(chapters, 5) + reviewPerRound + memoryPerRound + fixMin;
+  const perRoundMax = 1 + Math.min(chapters, 6) + reviewPerRound + memoryPerRound + fixMax;
+  return {
+    estimatedRequestsMin: target ? rounds * perRoundMin : perRoundMin,
+    estimatedRequestsMax: target ? rounds * perRoundMax : perRoundMax,
+    legacyRequestsEstimate: Math.max(18, chapters * 4),
+    estimatedRounds: rounds,
+    maxChaptersPerRun: maxCap,
+    lengthMode: args.lengthMode,
+    targetChapters: target,
+    contextCharsPerChapter: args.coreMemoryFirst === false ? 15000 : 9500,
+  };
+}
+
 export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
-  const [pending, setPending] = useState<{ planId: string; profileId: string; outlineCount: number | null } | null>(null);
+  const [pending, setPending] = useState<{
+    args: AutoContinueOptions;
+    profile: ProfileView;
+    estimate: WorkflowEstimate;
+  } | null>(null);
   const [preview, setPreview] = useState<RunPreview | null>(null);
   const [busy, setBusy] = useState(false);
-  const start = async (args: NonNullable<typeof pending>, authorized: boolean) => {
-    await api(`/api/projects/${projectId}/workflows`, "POST", { ...args, outlineMode: args.outlineCount === null ? "auto" : "manual", kind: "continue", authorized });
-    setPending(null); setPreview(null);
+
+  const start = async (args: AutoContinueOptions, authorized: boolean) => {
+    await api(`/api/projects/${projectId}/workflows`, "POST", {
+      planId: args.planId,
+      profileId: args.profileId,
+      kind: "continue",
+      authorized,
+      lengthMode: args.lengthMode,
+      ...(args.lengthMode === "fixed"
+        ? {
+            targetChapters: args.targetChapters ?? 5,
+            outlineMode: "manual",
+            outlineCount: args.targetChapters ?? 5,
+          }
+        : {
+            outlineMode: "auto",
+            maxChaptersPerRun: args.maxChaptersPerRun ?? 30,
+          }),
+      autoFixMode: args.autoFixMode ?? "error_only",
+      batchReview: args.batchReview ?? true,
+      batchMemory: args.batchMemory ?? true,
+      coreMemoryFirst: args.coreMemoryFirst ?? true,
+      ...(args.stageNote?.trim() ? { stageNote: args.stageNote.trim() } : {}),
+    });
+    setPending(null);
+    setPreview(null);
   };
-  const request = async (planId: string, profileId: string, outlineCount: number | null) => {
-    const profile = profiles.find((p) => p.id === profileId);
+
+  const request = async (input: AutoContinueOptions) => {
+    const profile = profiles.find((p) => p.id === input.profileId);
     if (!profile) throw new Error("请先在设置中添加模型档案。");
-    if (outlineCount !== null && (!Number.isInteger(outlineCount) || outlineCount < 1 || outlineCount > 30)) throw new Error("请输入 1–30 之间的整数章数。");
-    const args = { planId, profileId, outlineCount };
-    if (profile.isLocal) { await start(args,false); return; }
-    const { preview: result } = await api<{preview: RunPreview}>(`/api/projects/${projectId}/analysis/preview`, "POST", { taskType: "direction", profileId });
-    setPreview({ ...result, taskLabel: "自动续写完整流程", note: `本次授权包含章纲、缺失章节正文、连续性检查、严重/警告矛盾自动修订与复检，以及记忆变化提取（无冲突新记忆按设置自动入库）。已有章纲会复用，否则${outlineCount === null ? "由模型根据剧情智能安排章数" : `规划 ${outlineCount} 章`}。数据包括已有故事记忆、最近原文、方向说明、章纲及本方向已生成的正文。失败后可继续未完成部分。` });
-    setPending(args);
+    if (
+      input.lengthMode === "fixed" &&
+      (input.targetChapters == null ||
+        !Number.isInteger(input.targetChapters) ||
+        input.targetChapters < 1 ||
+        input.targetChapters > 100)
+    ) {
+      throw new Error("请输入 1–100 之间的整数目标章数。");
+    }
+    let estimate: WorkflowEstimate;
+    try {
+      estimate = await api<WorkflowEstimate>(
+        `/api/projects/${projectId}/workflows/estimate`,
+        "POST",
+        {
+          planId: input.planId,
+          profileId: input.profileId,
+          lengthMode: input.lengthMode,
+          targetChapters: input.targetChapters ?? null,
+          maxChaptersPerRun: input.maxChaptersPerRun ?? 30,
+          autoFixMode: input.autoFixMode ?? "error_only",
+          batchReview: input.batchReview ?? true,
+          batchMemory: input.batchMemory ?? true,
+          coreMemoryFirst: input.coreMemoryFirst ?? true,
+        },
+      );
+    } catch {
+      estimate = buildLocalEstimate(input);
+    }
+
+    if (!profile.isLocal) {
+      const basePreview =
+        estimate.preview ??
+        (
+          await api<{ preview: RunPreview }>(
+            `/api/projects/${projectId}/analysis/preview`,
+            "POST",
+            { taskType: "direction", profileId: input.profileId },
+          )
+        ).preview;
+      const modeDesc =
+        input.lengthMode === "auto_arc"
+          ? `按蓝图自然完结本篇（每轮 4–6 章，单次安全上限 ${estimate.maxChaptersPerRun} 章）`
+          : `指定续写 ${estimate.targetChapters ?? 5} 章（约 ${estimate.estimatedRounds} 轮滚动）`;
+      const callDesc =
+        input.lengthMode === "auto_arc"
+          ? `预计每轮约 ${estimate.estimatedRequestsMin}–${estimate.estimatedRequestsMax} 次请求`
+          : `预计共 ${estimate.estimatedRequestsMin}–${estimate.estimatedRequestsMax} 次请求（旧版约 ${estimate.legacyRequestsEstimate} 次）`;
+      const fixDesc =
+        input.autoFixMode === "none"
+          ? "仅标注审查问题，不自动重写"
+          : input.autoFixMode === "all"
+            ? "自动修订严重与警告级问题"
+            : "仅对严重硬伤（error）自动定点修订一次";
+      setPreview({
+        ...basePreview,
+        taskLabel: "分轮滚动自动续写",
+        note: `${modeDesc}。${callDesc}，单章恒定窗口约 ${(estimate.contextCharsPerChapter / 1000).toFixed(1)}k 字。护栏：${fixDesc}；每轮 1 次批量沉淀卷摘要与核心记忆。随时可暂停并断点续跑。`,
+      });
+    } else {
+      setPreview(null);
+    }
+    setPending({ args: input, profile, estimate });
   };
-  const dialog = <CloudAuthorizeDialog open={Boolean(pending)} preview={preview} authorizing={busy} onOpenChange={(open) => { if (!open) setPending(null); }} onConfirm={() => {
-    if (!pending) return; setBusy(true);
-    void start(pending,true).catch((e) => { notify.error(String(e)); }).finally(() => setBusy(false));
-  }} />;
+
+  const confirmStart = () => {
+    if (!pending) return;
+    setBusy(true);
+    void start(pending.args, !pending.profile.isLocal)
+      .catch((e) => {
+        notify.error(String(e));
+      })
+      .finally(() => setBusy(false));
+  };
+
+  const dialog = pending ? (
+    pending.profile.isLocal ? (
+      <Dialog open onOpenChange={(open) => { if (!open && !busy) setPending(null); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>确认启动分轮滚动续写</DialogTitle>
+            <DialogDescription>
+              系统将按每轮 4–6 章无人值守自动推进，中途可随时暂停并保留断点。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 rounded-lg border bg-muted/30 p-3.5 text-xs">
+            <div className="flex justify-between gap-2">
+              <span className="text-muted-foreground">篇幅控制</span>
+              <span className="text-right font-medium">
+                {pending.args.lengthMode === "auto_arc"
+                  ? `按蓝图自然完结本篇（安全上限 ${pending.estimate.maxChaptersPerRun} 章）`
+                  : `指定续写 ${pending.estimate.targetChapters ?? 5} 章（约 ${pending.estimate.estimatedRounds} 轮）`}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-muted-foreground">预计请求次数</span>
+              <span className="text-right font-mono font-semibold text-primary">
+                {pending.args.lengthMode === "auto_arc"
+                  ? `约 ${pending.estimate.estimatedRequestsMin}–${pending.estimate.estimatedRequestsMax} 次 / 每轮`
+                  : `约 ${pending.estimate.estimatedRequestsMin}–${pending.estimate.estimatedRequestsMax} 次（旧版约 ${pending.estimate.legacyRequestsEstimate} 次）`}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-muted-foreground">上下文策略</span>
+              <span className="text-right">
+                {pending.args.coreMemoryFirst === false
+                  ? "标准上下文窗口"
+                  : `恒定窗口（~${(pending.estimate.contextCharsPerChapter / 1000).toFixed(1)}k 字/章）`}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-muted-foreground">防脏记忆护栏</span>
+              <span className="text-right">
+                {pending.args.autoFixMode === "none"
+                  ? "只标不自动修"
+                  : pending.args.autoFixMode === "all"
+                    ? "自动修订全部问题"
+                    : "仅自动修严重硬伤（error）"}
+              </span>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" disabled={busy} onClick={() => setPending(null)}>取消</Button>
+            <Button disabled={busy} onClick={confirmStart}>
+              {busy ? "启动中…" : "确认并开始续写"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    ) : (
+      <CloudAuthorizeDialog
+        open
+        preview={preview}
+        authorizing={busy}
+        onOpenChange={(open) => { if (!open && !busy) setPending(null); }}
+        onConfirm={confirmStart}
+      />
+    )
+  ) : null;
+
   return { request, dialog };
 }

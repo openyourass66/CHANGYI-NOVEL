@@ -241,6 +241,7 @@ fn request_inner(
     let mut last_error = String::new();
     let mut attempt = 0;
     while attempt < 2 {
+        let may_retry = task != "style-sample" && attempt == 0;
         let request = if profile.provider == "anthropic" {
             client
                 .post(format!("{}/v1/messages", profile.base_url))
@@ -304,12 +305,12 @@ fn request_inner(
         let data: Value = serde_json::from_str(&text).map_err(|_| "模型响应不是有效 JSON。")?;
         let (content, finish_reason) = response_content(&profile.provider, &data);
         let truncated = is_truncated_reason(finish_reason);
-        if truncated && attempt == 0 {
+        if truncated && may_retry {
             effective_max_tokens = retry_tokens;
             disable_thinking = deepseek_like;
             let instruction = match task {
                 "outline" => "保留原要求的本篇范围、指定章数和原著对照关系。精简每章概要和关键节拍，去掉解释与重复描述。直接返回完整的章纲 JSON，不写正文。",
-                "draft" => "请精简思考，将本章正文严格控制在 1800–3000 字（不含空白），直接输出完整且合法的 JSON 对象 {\"title\":string,\"content\":string}，不要输出任何额外说明。",
+                "draft" => "请精简思考，参考原要求的目标字数，在完整呈现本章情节后自然收束。直接输出完整且合法的 JSON 对象 {\"title\":string,\"content\":string}。",
                 "continuity-fix" => "请精简思考，直接基于原草稿定向修订矛盾并保持完整篇幅，输出完整且合法的 JSON 对象 {\"title\":string,\"content\":string}，不要输出任何额外说明。",
                 _ => "请精简思考与表述，只保留关键结论并控制条目精简，直接输出完整且合法的 JSON 对象，不要输出额外解释。",
             };
@@ -329,9 +330,7 @@ fn request_inner(
             } else {
                 "模型响应缺少内容。"
             };
-            if attempt == 0
-                && deepseek_like
-                && !["content_filter", "aborted"].contains(&finish_reason)
+            if may_retry && deepseek_like && !["content_filter", "aborted"].contains(&finish_reason)
             {
                 last_error = empty_err.into();
                 disable_thinking = true;
@@ -362,6 +361,9 @@ fn request_inner(
                 return Ok((parsed, usage));
             }
             Err(error) => {
+                if task == "style-sample" {
+                    return Err(error);
+                }
                 last_error = error;
                 if attempt == 0 {
                     messages.push(json!({"role":"assistant","content":content.chars().take(4000).collect::<String>()}));
@@ -480,6 +482,24 @@ mod tests {
     }
 
     #[test]
+    fn style_sample_returns_validation_failure_on_its_only_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_body(&mut stream);
+            write_json(
+                &mut stream,
+                &json!({"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}),
+            );
+        });
+        let profile = mock_profile("openai", address);
+        let error = request_json(&profile, "system", "prompt", 2400, "style-sample").unwrap_err();
+        assert_eq!(error, "guide 必须是字符串");
+        server.join().unwrap();
+    }
+
+    #[test]
     fn draft_retries_once_after_partial_truncation_and_succeeds() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -505,8 +525,8 @@ mod tests {
             assert!(req2["messages"][1]["content"]
                 .as_str()
                 .unwrap()
-                .contains("1800–3000 字"));
-            let output = json!({"title": "银色符箓", "content": "正".repeat(2000)}).to_string();
+                .contains("参考原要求的目标字数"));
+            let output = json!({"title": "银色符箓", "content": "正".repeat(1650)}).to_string();
             write_json(
                 &mut s2,
                 &json!({

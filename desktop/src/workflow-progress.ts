@@ -12,8 +12,17 @@ export type Workflow = AutomaticContinuationProgress & {
 };
 
 export const taskLabels: Record<string, string> = {
-  "chapter-extract": "逐章理解", "book-synthesis": "全书统合", outline: "生成章纲",
-  draft: "生成草稿", "continuity-check": "检查连续性", "continuity-fix": "修订连续性问题", "draft-memory": "提取记忆变化", direction: "确定续写方向",
+  "chapter-extract": "逐章理解",
+  "range-understanding": "范围理解",
+  "targeted-understanding": "针对性理解",
+  "book-synthesis": "全书统合",
+  "style-sample": "抽样生成文风指南",
+  outline: "生成章纲",
+  draft: "生成草稿",
+  "continuity-check": "批量轻量审查",
+  "continuity-fix": "修订严重硬伤",
+  "draft-memory": "批量记忆沉淀",
+  direction: "确定续写方向",
 };
 export const continuationStages = ["direction", "outline", "draft", "continuity-check", "continuity-fix", "draft-memory"];
 

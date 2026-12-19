@@ -2,16 +2,15 @@
 
 import Link from "@/compat/link";
 import { usePathname } from "@/compat/navigation";
-import { BookOpenCheck, BrainCircuit, Compass, Sparkles } from "lucide-react";
+import { BookOpenCheck, BrainCircuit, Compass } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export function ProjectNav({ projectId }: { projectId: string }) {
   const pathname = usePathname();
   const items = [
     { href: `/projects/${projectId}`, label: "原文校对", icon: BookOpenCheck, exact: true },
-    { href: `/projects/${projectId}/analysis`, label: "提取记忆", icon: Sparkles },
-    { href: `/projects/${projectId}/continuation`, label: "续写创作", icon: Compass },
     { href: `/projects/${projectId}/memory`, label: "故事记忆", icon: BrainCircuit },
+    { href: `/projects/${projectId}/continuation`, label: "续写创作", icon: Compass },
   ];
 
   return (

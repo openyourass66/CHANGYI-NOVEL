@@ -264,13 +264,17 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
         if let Some(creation) = input.get("creationSettings").filter(|v| v.is_object()) {
             let start_id = mapped(creation, "startChapterId", &chapters);
             let req = creation["requirement"].as_str().unwrap_or("");
-            let branch_mode = crate::continuation::normalize_branch_mode(
-                creation["branchMode"].as_str(),
-            );
-            execute(
+            let branch_mode =
+                crate::continuation::normalize_branch_mode(creation["branchMode"].as_str());
+            let workflow =
+                crate::continuation::CreationWorkflowSettings::default().patched(creation)?;
+            crate::continuation::persist_creation_settings(
                 &tx,
-                "INSERT INTO NativeCreationSettings(projectId,startChapterId,requirement,branchMode,updatedAt) VALUES(?,?,?,?,?)",
-                &[json!(project_id), start_id, json!(req), json!(branch_mode), json!(now())],
+                &project_id,
+                start_id.as_str(),
+                req,
+                branch_mode,
+                workflow,
             )?;
         }
         for row in array(input, "continuationPlans") {

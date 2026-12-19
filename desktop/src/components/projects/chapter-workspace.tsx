@@ -424,9 +424,14 @@ export function ChapterWorkspace({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" asChild>
-            <Link href={`/projects/${projectId}/analysis`}>
-              下一步：提取记忆
+            <Link href={`/projects/${projectId}/memory`}>
+              下一步：故事记忆
               <ArrowRight className="size-4" aria-hidden />
+            </Link>
+          </Button>
+          <Button variant="outline" size="sm" asChild>
+            <Link href={`/projects/${projectId}/continuation`}>
+              前往续写创作
             </Link>
           </Button>
           <DropdownMenu>

@@ -637,7 +637,7 @@ fn continuation_plans_drafts_and_issues_respect_project_and_versions() {
         .request(
             "PATCH",
             &format!("/api/projects/{project}/plans/{plan_id}"),
-            json!({"summary":"改方向"})
+            json!({"direction":"改方向"})
         )
         .unwrap_err()
         .contains("另存"));
@@ -1645,6 +1645,414 @@ fn automation_draft(title: &str) -> Value {
     json!({"title":title,"content":"主角沿着故乡的石板路向前走，远处的钟声在山间回荡。他记得临行前的约定，决定先找到旧日的同伴，再一同查明事情的经过。眼前的街巷安静如常，新的旅程从这里开始。".repeat(30)})
 }
 
+fn rolling_outline(first: usize, count: usize, status: &str) -> Value {
+    let chapters: Vec<_> = (first..first + count)
+        .map(|index| json!({"title":format!("线索 {index}"),"summary":format!("推进线索 {index}"),"beats":[],"relatedThreads":[]}))
+        .collect();
+    json!({"chapters":chapters,"notes":"","conflicts":[],"arcStatus":status})
+}
+
+fn rolling_fixture(address: &str) -> (Fixture, String, String, String) {
+    let mut f = Fixture::new();
+    let project = f.create();
+    f.import(
+        &project,
+        &format!("原著校验证据{}", "他沿着旧城墙走过长街。".repeat(1000)),
+    );
+    for (category, key, content) in [
+        ("character", "hero", "林舟一直佩剑。"),
+        ("style", "style:guide", "文风标记，第三人称限知。"),
+    ] {
+        f.request("POST", &format!("/api/projects/{project}/memory"),
+            json!({"category":category,"key":key,"title":key,"content":content,"status":"confirmed","citations":[]})).unwrap();
+    }
+    let plan = f.request("POST", &format!("/api/projects/{project}/plans"),
+        json!({"direction":"寻找旧城的线索","summary":"完整方向蓝图标记"}))
+        .unwrap()["plan"]["id"].as_str().unwrap().to_owned();
+    f.request("PATCH", &format!("/api/projects/{project}/plans/{plan}"),
+        json!({"creationRequirement":"每章红线标记"})).unwrap();
+    let profile = automation_profile(&mut f, address);
+    (f, project, plan, profile)
+}
+
+fn rolling_round(first: usize, count: usize, status: &str) -> Vec<Value> {
+    let mut outputs = vec![rolling_outline(first, count, status)];
+    outputs.extend((first..first + count).map(|chapter| {
+        json!({
+            "title": format!("线索 {chapter}"),
+            "content": format!("正文证据{chapter}。{}", "他记下当日所见，继续寻找线索。".repeat(60))
+        })
+    }));
+    outputs.push(json!({"issues":[]}));
+    outputs.push(json!({"summary":format!("本卷沉淀标记{first}"),"items":[]}));
+    outputs
+}
+
+#[test]
+fn rolling_fixed_uses_two_rounds_and_previews_request_budget() {
+    let mut outputs = rolling_round(1, 4, "concluding");
+    outputs.extend(rolling_round(5, 4, "concluding"));
+    outputs.extend([json!({"issues":[]}), json!({"issues":[]})]);
+    let (address, server) = automation_mock(outputs);
+    let (mut f, project, plan, profile) = rolling_fixture(&address);
+    f.request("PATCH", &format!("/api/projects/{project}/creation"),
+        json!({"targetDraftChars":2600})).unwrap();
+    let body = json!({"kind":"continue","profileId":profile,"planId":plan,"lengthMode":"fixed",
+        "targetChapters":8,"maxChaptersPerRun":2,"autoFixMode":"none","stageNote":"从密室开始追查"});
+    let endpoint = format!("/api/projects/{project}/workflows");
+    let estimate = f
+        .request("POST", &format!("{endpoint}/estimate"), body.clone())
+        .unwrap();
+    assert_eq!(estimate["estimatedRequestsMin"], 14);
+    assert_eq!(estimate["estimatedRequestsMax"], 14);
+    assert_eq!(estimate["estimatedRounds"], 2);
+    assert_eq!(estimate["preview"]["requestCount"], 14);
+    assert_eq!(estimate["targetChapters"], 8);
+    assert_eq!(estimate["maxChaptersPerRun"], 2);
+    assert!(estimate["legacyRequestsEstimate"].as_u64().unwrap() > 14);
+    let started = f.request("POST", &endpoint, body).unwrap();
+    let done = wait_workflow(&mut f, started["workflowId"].as_str().unwrap(), "done");
+    assert_eq!(done["round"], 2);
+    assert_eq!(done["stopReason"], "target_reached");
+    assert_eq!(done["generatedInRun"], 8);
+    assert_eq!(done["plan"]["outline"].as_array().unwrap().len(), 8);
+    assert_eq!(done["plan"]["draftCount"], 8);
+    let summaries = database::query(&f.db,"SELECT key,layer,planId FROM MemoryEntry WHERE projectId=? AND category='summary' AND isCurrent=1 ORDER BY key", &[json!(project)]).unwrap();
+    assert_eq!(
+        summaries,
+        vec![
+            json!({"key":"arc:1","layer":"creation","planId":plan}),
+            json!({"key":"arc:2","layer":"creation","planId":plan})
+        ]
+    );
+    let full_review = f.request("POST",&format!("/api/projects/{project}/analysis"),json!({
+        "taskType":"continuity-check","profileId":profile,"payload":{"planId":plan,"fullArc":true}
+    })).unwrap();
+    wait_run(&mut f,full_review["runId"].as_str().unwrap(),"done");
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 16);
+    assert!(requests[14].contains("通查全篇"));
+    assert!(requests[15].contains("通查全篇"));
+    assert!(requests[0].contains("完整方向蓝图标记"));
+    assert!(requests[0].contains("从密室开始追查"));
+    assert!(requests[7].contains("本卷沉淀标记1"));
+    for index in [1, 2, 3, 4, 8, 9, 10, 11] {
+        assert!(requests[index].contains("每章红线标记"));
+        assert!(requests[index].contains("文风标记"));
+        assert!(requests[index].contains("2600"));
+        assert!(!requests[index].contains("完整方向蓝图标记"));
+        assert!(request_prompt_chars(&requests[index]) <= 12_000);
+    }
+    assert!(requests[8].contains("正文证据4"));
+    assert!(!requests[8].contains("正文证据1"));
+}
+
+#[test]
+fn rolling_auto_arc_stops_at_cap_and_a_new_run_continues_the_plan() {
+    let mut outputs = rolling_round(1, 5, "continuing");
+    outputs.extend(rolling_round(6, 4, "continuing"));
+    outputs.extend(rolling_round(10, 4, "concluding"));
+    let (address, server) = automation_mock(outputs);
+    let (mut f, project, plan, profile) = rolling_fixture(&address);
+    let endpoint = format!("/api/projects/{project}/workflows");
+    let mut body = json!({"kind":"continue","profileId":profile,"planId":plan,"maxChaptersPerRun":5});
+    let first = f.request("POST", &endpoint, body.clone()).unwrap();
+    let capped = wait_workflow(&mut f, first["workflowId"].as_str().unwrap(), "done");
+    assert_eq!(capped["lengthMode"], "auto_arc");
+    assert_eq!(capped["generatedInRun"], 5);
+    assert_eq!(capped["arcStatus"], "continuing");
+    assert_eq!(capped["stopReason"], "safety_cap");
+    assert!(capped["workId"].is_string());
+    body["maxChaptersPerRun"] = json!(10);
+    let second = f.request("POST", &endpoint, body).unwrap();
+    let continued = wait_workflow(&mut f, second["workflowId"].as_str().unwrap(), "done");
+    assert_eq!(continued["stopReason"], "concluded");
+    assert_eq!(continued["arcStatus"], "concluding");
+    assert_eq!(continued["generatedInRun"], 8);
+    assert_eq!(continued["plan"]["draftCount"], 13);
+    assert_eq!(continued["round"], 3);
+    let requests = server.join().unwrap();
+    assert!(requests[8].contains("本卷沉淀标记1"));
+    assert!(requests[15].contains("本卷沉淀标记6"));
+}
+
+#[test]
+fn rolling_pause_resumes_the_first_unfinished_draft() {
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mut outputs = rolling_round(1, 4, "concluding");
+    outputs.insert(2, outputs[2].clone());
+    let (address, server) = automation_mock_with_hook(outputs, move |request| {
+        if request == 3 {
+            arrived_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+    });
+    let (mut f, project, plan, profile) = rolling_fixture(&address);
+    let started = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/workflows"),
+            json!({
+                "kind":"continue","profileId":profile,"planId":plan,"maxChaptersPerRun":4
+            }),
+        )
+        .unwrap();
+    let workflow = started["workflowId"].as_str().unwrap();
+    arrived_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    f.request(
+        "POST",
+        &format!("/api/workflows/{workflow}/pause"),
+        Value::Null,
+    )
+    .unwrap();
+    let paused = wait_workflow(&mut f, workflow, "paused");
+    assert_eq!(paused["generatedInRun"], 1);
+    let first = database::one(
+        &f.db,
+        "SELECT id,version FROM DraftChapter WHERE planId=?",
+        &[json!(plan)],
+    )
+    .unwrap();
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match f.request(
+            "POST",
+            &format!("/api/workflows/{workflow}/resume"),
+            Value::Null,
+        ) {
+            Ok(_) => break,
+            Err(error) => {
+                assert!(error.contains("正在停止"), "{error}");
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+    }
+    let done = wait_workflow(&mut f, workflow, "done");
+    assert_eq!(done["generatedInRun"], 4);
+    assert_eq!(done["stopReason"], "concluded");
+    assert_eq!(
+        database::one(
+            &f.db,
+            "SELECT id,version FROM DraftChapter WHERE planId=? AND \"index\"=1",
+            &[json!(plan)]
+        )
+        .unwrap(),
+        first
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 8);
+    assert_eq!(
+        request_prompt_chars(&requests[2]),
+        request_prompt_chars(&requests[3])
+    );
+}
+
+fn request_prompt_chars(request: &str) -> usize {
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["content"].as_str().unwrap().encode_utf16().count())
+        .sum()
+}
+
+#[test]
+fn style_sample_previews_three_chapters_and_accepts_one_guide() {
+    let guide = "第三人称限知。短句推进，长句留白。用词朴素。对话简洁，留有潜台词。";
+    let (address, server) = automation_mock(vec![json!({"guide":guide})]);
+    let mut f = Fixture::new();
+    let project = f.create();
+    let mut original = String::new();
+    let mut chapters = Vec::new();
+    for (index, title) in ["首章甲", "略过乙", "中章丙", "略过丁", "末章戊"].iter().enumerate() {
+        let content = "山雨敲窗，故人到了。".repeat(400);
+        let start = original.encode_utf16().count();
+        original.push_str(&content);
+        chapters.push(json!({"rawTitle":title,"normalizedIndex":index+1,"content":content,
+            "startOffset":start,"endOffset":original.encode_utf16().count(),"confidence":1.0,"flags":[]}));
+        original.push_str("\n\n");
+    }
+    let mut import = import_body(&original);
+    import["chapters"] = json!(chapters);
+    f.request("POST",&format!("/api/projects/{project}/import"),import).unwrap();
+    let profile = automation_profile(&mut f, &address);
+    let endpoint = format!("/api/projects/{project}/analysis");
+    let body = json!({"taskType":"style-sample","profileId":profile,"payload":{"autoAccept":true}});
+    let response = f
+        .request("POST", &format!("{endpoint}/preview"), body.clone())
+        .unwrap();
+    assert_eq!(response["preview"]["chapterCount"], 3);
+    assert_eq!(response["preview"]["requestCount"], 1);
+    assert!((6_000..=8_000).contains(&response["preview"]["totalChars"].as_u64().unwrap()));
+    let run = f.request("POST", &endpoint, body).unwrap();
+    wait_run(&mut f, run["runId"].as_str().unwrap(), "done");
+    let latest = f.request("GET", &endpoint, Value::Null).unwrap();
+    assert_eq!(
+        latest["taskRuns"]["style-sample"]["promptVersion"],
+        "style-sample@1"
+    );
+    let memory = database::one(
+        &f.db,
+        "SELECT category,layer,key,content FROM MemoryEntry WHERE projectId=? AND isCurrent=1",
+        &[json!(project)],
+    )
+    .unwrap();
+    assert_eq!(
+        memory,
+        json!({"category":"style","layer":"original","key":"style:guide","content":guide})
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    for title in ["首章甲", "中章丙", "末章戊"] {
+        assert!(requests[0].contains(title));
+    }
+    assert!(!requests[0].contains("略过乙"));
+}
+
+#[test]
+fn chapter_and_book_analysis_save_timeline_proposals() {
+    let (address, server) = automation_mock(vec![
+        json!({"chapters":[{"summary":"封城后，林舟决定改道","excerpt":"城门落锁",
+            "timeline":[{"title":"封城迫使改道","detail":"入夜封城，林舟因此改走水路。","excerpt":"城门落锁"}]}]}),
+        json!({"overview":"林舟设法离城。","endingState":"林舟改走水路。",
+            "timeline":[{"title":"离城路线转变","detail":"封城后改走水路，进而发现渡口。"}]}),
+    ]);
+    let mut f = Fixture::new();
+    let project = f.create();
+    f.import(&project, "城门落锁，林舟只得改走水路。");
+    f.request(
+        "PATCH",
+        "/api/settings/automation",
+        json!({"autoSynthesis":false,"autoAccept":true}),
+    )
+    .unwrap();
+    let profile = automation_profile(&mut f, &address);
+    let endpoint = format!("/api/projects/{project}/analysis");
+    for task in ["chapter-extract", "book-synthesis"] {
+        let run = f
+            .request(
+                "POST",
+                &endpoint,
+                json!({"taskType":task,"profileId":profile}),
+            )
+            .unwrap();
+        wait_run(&mut f, run["runId"].as_str().unwrap(), "done");
+    }
+    let entries = database::query(&f.db,
+        "SELECT title,sourceCitationsJson FROM MemoryEntry WHERE projectId=? AND category='timeline' AND isCurrent=1 ORDER BY length(sourceCitationsJson) DESC",
+        &[json!(project)]).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["title"], "封城迫使改道");
+    assert!(entries[0]["sourceCitationsJson"]
+        .as_str()
+        .unwrap()
+        .contains("城门落锁"));
+    assert_eq!(entries[1]["title"], "离城路线转变");
+    assert!(server
+        .join()
+        .unwrap()
+        .iter()
+        .all(|request| request.contains("timeline")));
+}
+
+#[test]
+fn rolling_batch_guard_revises_errors_and_sends_only_one_memory_request() {
+    let mut outputs = rolling_round(1, 4, "continuing");
+    outputs[5] = json!({"issues":[
+        {"draftRef":"D1","category":"设定","severity":"error","description":"第一章设定冲突","draftExcerpts":["正文证据1"],"memoryRefs":[],"draftRefs":[]},
+        {"draftRef":"D2","category":"因果","severity":"warning","description":"第二章需要核对","draftExcerpts":["正文证据2"],"memoryRefs":[],"draftRefs":[]}
+    ]});
+    let corrected = json!({"title":"线索 1","content":format!("已改正的证据。{}", "他记下当日所见，继续寻找线索。".repeat(60))});
+    outputs.insert(6, corrected);
+    outputs[7] = json!({"summary":"新一卷因果节点","items":[{"category":"timeline","key":"turn","title":"追查推进","content":"线索指向旧城。","state":"open"}]});
+    let (address, server) = automation_mock(outputs);
+    let (mut f, project, plan, profile) = rolling_fixture(&address);
+    let endpoint = format!("/api/projects/{project}/workflows");
+    let started = f
+        .request(
+            "POST",
+            &endpoint,
+            json!({"kind":"continue","profileId":profile,"planId":plan,"outlineCount":4}),
+        )
+        .unwrap();
+    let finished = wait_workflow(&mut f, started["workflowId"].as_str().unwrap(), "done");
+    assert_eq!(finished["lengthMode"], "fixed");
+    assert_eq!(finished["targetChapters"], 4);
+    let drafts = database::query(
+        &f.db,
+        "SELECT version FROM DraftChapter WHERE planId=? ORDER BY \"index\"",
+        &[json!(plan)],
+    )
+    .unwrap();
+    assert_eq!(
+        drafts
+            .iter()
+            .map(|row| row["version"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![2, 1, 1, 1]
+    );
+    let warning = database::one(
+        &f.db,
+        "SELECT status FROM ContinuityIssue WHERE projectId=? AND severity='warning'",
+        &[json!(project)],
+    )
+    .unwrap();
+    assert_eq!(warning["status"], "open");
+    let memory = database::one(
+        &f.db,
+        "SELECT content FROM MemoryEntry WHERE planId=? AND category='timeline' AND isCurrent=1",
+        &[json!(plan)],
+    )
+    .unwrap();
+    assert_eq!(memory["content"], "线索指向旧城。");
+    let batched = server.join().unwrap();
+    assert_eq!(batched.len(), 8);
+    assert!(batched[7].contains("已改正的证据"));
+
+    let mut outputs = rolling_round(1, 4, "continuing");
+    outputs.truncate(5);
+    outputs.extend((0..4).map(|_| json!({"issues":[]})));
+    outputs.extend((0..4).map(|_| json!({"items":[]})));
+    let (address, server) = automation_mock(outputs);
+    let (mut f, project, plan, profile) = rolling_fixture(&address);
+    let started = f
+        .request(
+            "POST",
+            &format!("/api/projects/{project}/workflows"),
+            json!({
+                "kind":"continue","profileId":profile,"planId":plan,"outlineCount":4,
+                "batchReview":false,"batchMemory":false,"coreMemoryFirst":false
+            }),
+        )
+        .unwrap();
+    wait_workflow(&mut f, started["workflowId"].as_str().unwrap(), "done");
+    let per_chapter = server.join().unwrap();
+    assert_eq!(per_chapter.len(), 13);
+    let prompt_units = |requests: &[String]| {
+        requests
+            .iter()
+            .map(|request| request_prompt_chars(request).div_ceil(2))
+            .sum::<usize>()
+    };
+    assert!(prompt_units(&batched) < prompt_units(&per_chapter));
+    eprintln!(
+        "Rolling mock: {} vs {} requests, {} vs {} simulated input tokens",
+        batched.len(),
+        per_chapter.len(),
+        prompt_units(&batched),
+        prompt_units(&per_chapter)
+    );
+}
+
 #[test]
 fn automatic_understanding_accepts_memory_then_synthesizes_with_one_overall_notice() {
     let (address, server) = automation_mock(vec![
@@ -1728,7 +2136,7 @@ fn automatic_continuation_retries_only_missing_work_and_keeps_draft_memory_pendi
         .request(
             "POST",
             &format!("/api/projects/{p}/workflows"),
-            json!({"kind":"continue","profileId":profile,"planId":plan,"outlineCount":2}),
+            json!({"kind":"continue","profileId":profile,"planId":plan,"outlineCount":2,"batchReview":false,"batchMemory":false}),
         )
         .unwrap();
     let workflow = started["workflowId"].as_str().unwrap();
@@ -1810,7 +2218,7 @@ fn automatic_continuation_retries_only_missing_work_and_keeps_draft_memory_pendi
     assert_eq!(f.request("GET", &format!("/api/projects/{p}/chapters"), Value::Null).unwrap()["chapters"].as_array().unwrap().len(), 3);
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 9);
-    assert!(requests[0].contains("接下来 2 章"));
+    assert!(requests[0].contains("正好 2 章"));
 }
 
 #[test]
@@ -1859,7 +2267,7 @@ fn automatic_continuation_fixes_continuity_issues_rechecks_and_auto_accepts_memo
         .request(
             "POST",
             &format!("/api/projects/{p}/workflows"),
-            json!({"kind":"continue","profileId":profile,"planId":plan,"outlineCount":2}),
+            json!({"kind":"continue","profileId":profile,"planId":plan,"outlineCount":2,"batchReview":false,"batchMemory":false}),
         )
         .unwrap();
     let workflow = started["workflowId"].as_str().unwrap();
@@ -2238,15 +2646,16 @@ fn draft_length_repairs_once_and_rejects_failed_repair_without_overwriting() {
             .unwrap()
             .to_string();
         let (address, server) = automation_mock(vec![
-            json!({"title":"未完成","content":"字".repeat(1500)}),
-            json!({"title":"修复","content":"字".repeat(if repaired {2000} else {1600})}),
+            json!({"title":"未完成","content":"字".repeat(799)}),
+            json!({"title":"修复","content":"字".repeat(if repaired {1650} else {799})}),
         ]);
         let profile = automation_profile(&mut f, &address);
         let run = f.request("POST", &format!("/api/projects/{project}/analysis"), json!({"taskType":"draft","profileId":profile,"payload":{"planId":plan,"outlineIndex":1}})).unwrap()["runId"].as_str().unwrap().to_string();
         wait_run(&mut f, &run, if repaired { "done" } else { "failed" });
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(requests[1].contains("不少于 1800 字"));
+        assert!(requests[1].contains("上一次输出无法解析"));
+        assert!(requests[1].contains("800"));
         let drafts = f
             .request(
                 "GET",
@@ -2260,7 +2669,7 @@ fn draft_length_repairs_once_and_rejects_failed_repair_without_overwriting() {
                 .unwrap()
                 .chars()
                 .count(),
-            if repaired { 2000 } else { 4 }
+            if repaired { 1650 } else { 4 }
         );
         if repaired {
             let draft = drafts["drafts"][0]["id"].as_str().unwrap();
