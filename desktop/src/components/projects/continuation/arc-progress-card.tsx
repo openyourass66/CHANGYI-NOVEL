@@ -8,7 +8,6 @@ import {
   CircleDashed,
   Compass,
   RefreshCw,
-  SlidersHorizontal,
 } from "lucide-react";
 import { notify } from "@/components/operation-prompt";
 import { Badge } from "@/components/ui/badge";
@@ -43,7 +42,6 @@ export function ArcProgressCard({
   defaultExpanded = false,
   disabled = false,
   onPlanUpdated,
-  onOpenSettings,
 }: {
   projectId?: string;
   planId?: string;
@@ -54,7 +52,6 @@ export function ArcProgressCard({
   defaultExpanded?: boolean;
   disabled?: boolean;
   onPlanUpdated?: (plan: ContinuationPlanView) => void;
-  onOpenSettings?: () => void;
 }) {
   const [syncing, setSyncing] = useState(false);
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -101,12 +98,6 @@ export function ArcProgressCard({
               >
                 <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} />
                 {syncing ? "同步中…" : "同步已有成稿进度"}
-              </Button>
-            )}
-            {onOpenSettings && (
-              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onOpenSettings}>
-                <SlidersHorizontal className="size-3.5" />
-                调整创作配置
               </Button>
             )}
           </div>
@@ -162,12 +153,6 @@ export function ArcProgressCard({
             >
               <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} />
               {syncing ? "同步中…" : "同步进度"}
-            </Button>
-          )}
-          {onOpenSettings && (
-            <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={onOpenSettings}>
-              <SlidersHorizontal className="size-3.5" />
-              创作配置
             </Button>
           )}
           <Button

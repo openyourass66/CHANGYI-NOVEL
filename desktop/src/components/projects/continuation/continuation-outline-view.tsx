@@ -33,7 +33,6 @@ export function ContinuationOutlineView({
   disabled,
   onPlanUpdated,
   onGenerateOutline,
-  onOpenSettings,
 }: {
   projectId: string;
   plan: ContinuationPlanView;
@@ -42,7 +41,6 @@ export function ContinuationOutlineView({
   disabled: boolean;
   onPlanUpdated: (plan: ContinuationPlanView) => void;
   onGenerateOutline: (options: { append: boolean; stageNote?: string }) => void;
-  onOpenSettings?: () => void;
 }) {
   const [editingItems, setEditingItems] = useState<OutlineItem[] | null>(null);
   const [saving, setSaving] = useState(false);
@@ -182,7 +180,6 @@ export function ContinuationOutlineView({
           planDone={plan.status === "done"}
           disabled={disabled}
           onPlanUpdated={onPlanUpdated}
-          onOpenSettings={onOpenSettings}
         />
       </div>
 

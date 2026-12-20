@@ -652,7 +652,6 @@ export function ContinuationPanel({
             setPlans((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
           }
           onGenerateOutline={(opts) => void handleGenerateOutline(opts)}
-          onOpenSettings={() => setSettingsOpen(true)}
         />
       ) : (
         <ContinuationReviewView
