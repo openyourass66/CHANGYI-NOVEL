@@ -2,7 +2,7 @@
 
 长忆是一款本地小说写作工具，帮助你导入长篇原文、整理人物与故事设定、规划后续情节并生成续写草稿。原文、故事记忆和续写作品分别保存，方便校对、审阅和持续创作。
 
-[下载 Windows 安装包 · v0.2.15](https://github.com/openyourass66/CHANGYI-NOVEL/releases/download/v0.2.15/Changyi_0.2.15_x64.zip) · [版本说明与校验文件](https://github.com/openyourass66/CHANGYI-NOVEL/releases/tag/v0.2.15)
+[下载 Windows 安装包 · v0.3.0](https://github.com/openyourass66/CHANGYI-NOVEL/releases/download/v0.3.0/Changyi_0.3.0_x64.zip) · [版本说明与校验文件](https://github.com/openyourass66/CHANGYI-NOVEL/releases/tag/v0.3.0)
 
 ## 功能
 
@@ -61,7 +61,7 @@ pnpm test:e2e
 cargo test --manifest-path src-tauri/Cargo.toml --no-default-features --test analysis_efficiency_acceptance -- --ignored --nocapture
 # 签名打包，更新说明路径按当前版本填写
 $env:TAURI_SIGNING_PRIVATE_KEY = "$env:USERPROFILE\.tauri\changyi-updater.key"
-pnpm release:build ./release-notes-0.2.15.txt
+pnpm release:build ./release-notes-0.3.0.txt
 ```
 
 `pnpm dev` 和 `pnpm preview` 用于界面预览，实际业务操作请启动桌面应用。安装包输出到 `desktop/src-tauri/target/release/bundle/nsis/`。测试使用隔离工作区和本地模拟模型；个人数据、密钥及构建产物不提交到 Git。
