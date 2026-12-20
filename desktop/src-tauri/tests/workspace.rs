@@ -1747,6 +1747,46 @@ fn structured_creation_settings_preview_and_round_trip() {
 }
 
 #[test]
+fn sync_progress_backfills_summary_and_draft_groups_without_resetting_goals() {
+    let mut f = Fixture::new();
+    let project = f.create();
+    f.import(&project, "第一章 旧城\n旧事从这里开始。");
+    let plans = format!("/api/projects/{project}/plans");
+    let description = "归家目标：主角回家并交还旧信";
+    let long = "后续要完成的剧情".repeat(8);
+    let created = f.request("POST", &plans, json!({"direction":"归来", "directionItems":[
+        {"id":"arc","kind":"rough_arc","content":"从旧城归乡"},
+        {"id":"goal","kind":"closing_goal","content":description},
+        {"id":"long","kind":"must_write","content":long},
+        {"id":"short","kind":"must_write","content":"交还旧信"}
+    ]})).unwrap();
+    let plan = created["plan"]["id"].as_str().unwrap();
+    let start = created["plan"]["firstChapterNumber"].as_i64().unwrap();
+    let sync = format!("{plans}/{plan}/sync-progress");
+    for index in 1..=7 {
+        database::execute(&f.db, "INSERT INTO DraftChapter(id,projectId,planId,\"index\",title,content,updatedAt)
+            VALUES(?,?,?,?,?,'正文',?)", &[json!(database::id()),json!(project),json!(plan),json!(index),
+            json!(format!("旧稿 {index}")),json!(database::now())]).unwrap();
+    }
+    let initial = f.request("POST", &sync, Value::Null).unwrap()["plan"]["arcProgress"].clone();
+    assert_eq!(initial["completedNodes"][0]["chapterNumbers"], json!((start..start+6).collect::<Vec<_>>()));
+    assert_eq!(initial["completedNodes"][1]["chapterNumbers"], json!([start+6]));
+    assert_eq!(initial["roughTrajectory"], "从旧城归乡");
+    assert_eq!(initial["pendingGoals"][0], json!({"title":"归家目标","kind":"closing_goal","note":description}));
+    assert_eq!(initial["pendingGoals"][1]["title"].as_str().unwrap().chars().count(), 33);
+    assert_eq!(initial["pendingGoals"][2], json!({"title":"交还旧信","kind":"must_write"}));
+    database::execute(&f.db, "INSERT INTO MemoryEntry(id,projectId,planId,category,layer,key,title,content,updatedAt)
+        VALUES(?,?,?,'summary','creation','arc:1',?,'卷摘要来自成稿',?)",
+        &[json!(database::id()),json!(project),json!(plan),json!(format!("第 {start} 至 {} 章卷摘要",start+3)),json!(database::now())]).unwrap();
+    let synced = f.request("POST", &sync, Value::Null).unwrap()["plan"]["arcProgress"].clone();
+    assert_eq!(synced["completedNodes"][0]["summary"], "卷摘要来自成稿");
+    assert_eq!(synced["completedNodes"][0]["chapterNumbers"], json!((start..start+4).collect::<Vec<_>>()));
+    assert_eq!(synced["completedNodes"][1]["chapterNumbers"], json!((start+4..start+7).collect::<Vec<_>>()));
+    assert_eq!(synced["roughTrajectory"], initial["roughTrajectory"]);
+    assert_eq!(synced["pendingGoals"], initial["pendingGoals"]);
+}
+
+#[test]
 fn rolling_residual_conflict_pauses_before_memory() {
     let issue = |excerpt| json!({"issues":[{"draftRef":"D1","category":"设定","severity":"error",
         "description":"违反硬要求","draftExcerpts":[excerpt],"memoryRefs":["M1"],"draftRefs":[]}]});
@@ -1785,12 +1825,23 @@ fn rolling_full_arc_gaps_continue_from_actual_progress() {
     outputs.push(json!({"issues":[],"missingGoals":[{"title":"回收钟楼伏笔"}]}));
     outputs.extend(rolling_round(5, 1, "concluding"));
     outputs.extend((0..2).map(|_| json!({"issues":[],"missingGoals":[]})));
-    let (address, server) = automation_mock(outputs);
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (address, server) = automation_mock_with_hook(outputs, move |request| {
+        if request == 6 {
+            arrived_tx.send(()).unwrap();
+            release_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        }
+    });
     let (mut f, project, plan, profile) = rolling_fixture(&address);
     f.request("PATCH", &format!("/api/projects/{project}/creation"), json!({"chaptersPerRound":2})).unwrap();
     let started = f.request("POST", &format!("/api/projects/{project}/workflows"), json!({
         "kind":"continue","planId":plan,"profileId":profile,"maxChaptersPerRun":6
     })).unwrap();
+    arrived_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let snapshot = f.request("GET", "/api/works", Value::Null).unwrap();
+    release_tx.send(()).unwrap();
+    assert_eq!(snapshot["works"][0]["chapterCount"], 2);
     let done = wait_workflow(&mut f, started["workflowId"].as_str().unwrap(), "done");
     assert_eq!(done["chaptersPerRound"], 2);
     assert_eq!(done["stopReason"], "concluded");
@@ -1895,13 +1946,9 @@ fn rolling_auto_arc_stops_at_cap_and_a_new_run_continues_the_plan() {
     assert_eq!(capped["generatedInRun"], 5);
     assert_eq!(capped["arcStatus"], "continuing");
     assert_eq!(capped["stopReason"], "safety_cap");
-    assert!(capped["workId"].is_null());
     assert_eq!(capped["plan"]["status"], "active");
     changyi_desktop::works::backfill(&f.db).unwrap();
-    assert_eq!(f.request("GET", "/api/works", Value::Null).unwrap()["works"], json!([]));
-    let snapshot = f.request("POST", "/api/works/from-plan",
-        json!({"projectId":project,"planId":plan})).unwrap();
-    let work_id = snapshot["work"]["id"].as_str().unwrap();
+    let work_id = capped["workId"].as_str().unwrap();
     let work_path = format!("/api/works/{work_id}");
     let merge_path = format!("{work_path}/merge");
     let preview_path = format!("{work_path}/merge-preview");

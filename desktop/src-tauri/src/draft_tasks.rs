@@ -942,7 +942,8 @@ pub(crate) fn append_arc_goals(db: &Connection, project: &str, plan: &str, goals
 }
 
 fn update_arc_progress(db: &Connection, project: &str, plan: &str, drafts: &[Value], payload: &Value, output: &Value) -> Result<()> {
-    crate::continuation::initialize_arc_progress(db, project, plan)?;
+    let first_index = drafts.first().and_then(|draft| draft["index"].as_i64());
+    crate::continuation::rebuild_arc_progress(db, project, plan, first_index, false)?;
     let mut progress = context::CreationGuidance::load(db, project, Some(plan))?.progress;
     let round = round_number(drafts.last().ok_or("本轮没有正文。")?, payload)?;
     let chapter_numbers = drafts.iter().map(|row| crate::chapter_titles::draft_number(db, row))
@@ -971,7 +972,7 @@ fn update_arc_progress(db: &Connection, project: &str, plan: &str, drafts: &[Val
         progress["pendingGoals"] = output["pendingGoals"].clone();
     }
     if output["concluded"] != true && progress["pendingGoals"].as_array().is_some_and(Vec::is_empty) {
-        progress["pendingGoals"] = json!([{"title":"完成本篇收束","kind":"closing_goal"}]);
+        progress["pendingGoals"] = json!([crate::continuation::pending_goal("完成本篇收束", &json!("closing_goal"))]);
     }
     progress["lastRound"] = json!(round);
     save_arc_progress(db, project, plan, progress)

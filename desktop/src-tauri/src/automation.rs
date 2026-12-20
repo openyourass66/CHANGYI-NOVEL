@@ -896,6 +896,7 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
                     if guidance.progress["lastRound"] == rolling.round
                         && guidance.progress["pendingGoals"].as_array().is_some_and(Vec::is_empty)
                     {
+                        crate::works::archive(&tx, &current, finished, through_index)?;
                         let mut steps = steps.as_array().cloned().ok_or("流程步骤无效。")?;
                         steps.push(json!({"taskType":"full-arc-check","payload":{
                             "planId":plan,"maxIndex":through_index,"fullArc":true,"rolling":true}}));
@@ -911,9 +912,7 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
                 rolling.generated_in_run = generated;
                 rolling.stop_reason = rolling.stop_reason().map(str::to_owned);
                 if rolling.stop_reason.is_none() {
-                    if rolling.target_chapters.is_some() {
-                        crate::works::archive(&tx, &current, finished, through_index)?;
-                    }
+                    crate::works::archive(&tx, &current, finished, through_index)?;
                     rolling.round += 1;
                     rolling.arc_status = None;
                     let mut steps = steps.as_array().cloned().ok_or("流程步骤无效。")?;
@@ -940,7 +939,10 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
                     execute(&tx, "UPDATE ContinuationPlan SET status='done',updatedAt=? WHERE id=? AND projectId=?",
                         &[json!(finished),json!(plan),json!(project)])?;
                 } else if rolling.stop_reason.as_deref() == Some("safety_cap") {
-                    // Legacy backfill archives done workflows on database open.
+                    if last["taskType"] == "draft-memory" {
+                        crate::works::archive(&tx, &current, finished, through_index)?;
+                    }
+                    // Keep the direction open for another run.
                     status = "paused";
                 }
                 config["rolling"] = json!(rolling);

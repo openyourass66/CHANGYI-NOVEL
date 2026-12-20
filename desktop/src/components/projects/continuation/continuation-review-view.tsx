@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { ArcProgressCard } from "@/components/projects/continuation/arc-progress-card";
 import { ISSUE_SEVERITY, ISSUE_STATUS, MEMORY_CATEGORY, type IssueStatus } from "@/lib/domain";
-import type { ArcProgressView, ContinuityIssueView, DraftChapterView } from "@/lib/continuation-view";
+import type { ArcProgressView, ContinuityIssueView, ContinuationPlanView, DraftChapterView } from "@/lib/continuation-view";
 import type { MemoryEntryView } from "@/lib/memory-view";
 import type { ProposalView } from "@/lib/ai/types";
 import { cn } from "@/lib/utils";
@@ -44,6 +44,7 @@ export function ContinuationReviewView({
   onFixAll,
   onFixIssue,
   onJumpToDraft,
+  onPlanUpdated,
   onOpenSettings,
   onRefresh,
 }: {
@@ -62,6 +63,7 @@ export function ContinuationReviewView({
   onFixAll: () => void;
   onFixIssue: (draftId: string, issueId: string) => void;
   onJumpToDraft: (draftId: string) => void;
+  onPlanUpdated?: (plan: ContinuationPlanView) => void;
   onOpenSettings?: () => void;
   onRefresh: () => void;
 }) {
@@ -375,9 +377,14 @@ export function ContinuationReviewView({
       <div className="space-y-4 lg:col-span-5">
         {arcProgress && (
           <ArcProgressCard
+            projectId={projectId}
+            planId={planId}
+            draftCount={drafts.length}
             progress={arcProgress}
             planDone={planDone}
             compact
+            disabled={disabled}
+            onPlanUpdated={onPlanUpdated}
             onOpenSettings={onOpenSettings}
           />
         )}

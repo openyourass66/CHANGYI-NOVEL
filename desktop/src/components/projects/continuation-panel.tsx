@@ -668,6 +668,9 @@ export function ContinuationPanel({
             setFocusDraftId(draftId);
             setSubTab("drafts");
           }}
+          onPlanUpdated={(updated) =>
+            setPlans((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
+          }
           onOpenSettings={() => setSettingsOpen(true)}
           onRefresh={() => setReloadKey((k) => k + 1)}
         />

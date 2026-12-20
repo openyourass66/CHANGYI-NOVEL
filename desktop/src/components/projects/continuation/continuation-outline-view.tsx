@@ -114,8 +114,13 @@ export function ContinuationOutlineView({
   return (
     <div className="space-y-4">
       <ArcProgressCard
+        projectId={projectId}
+        planId={plan.id}
+        draftCount={drafts.length}
         progress={plan.arcProgress}
         planDone={plan.status === "done"}
+        disabled={disabled}
+        onPlanUpdated={onPlanUpdated}
         onOpenSettings={onOpenSettings}
       />
 

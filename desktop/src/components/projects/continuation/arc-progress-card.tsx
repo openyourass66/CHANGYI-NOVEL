@@ -1,9 +1,11 @@
 "use client";
 
-import { CheckCircle2, CircleDashed, Compass, SlidersHorizontal } from "lucide-react";
+import { useState } from "react";
+import { CheckCircle2, CircleDashed, Compass, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { notify } from "@/components/operation-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import type { ArcProgressView } from "@/lib/continuation-view";
+import type { ArcProgressView, ContinuationPlanView } from "@/lib/continuation-view";
 
 const PENDING_KIND_LABEL: Record<string, string> = {
   mainline: "主线",
@@ -24,16 +26,48 @@ function formatChapterNumbers(nums: number[]): string {
 }
 
 export function ArcProgressCard({
+  projectId,
+  planId,
+  draftCount = 0,
   progress,
   planDone = false,
   compact = false,
+  disabled = false,
+  onPlanUpdated,
   onOpenSettings,
 }: {
+  projectId?: string;
+  planId?: string;
+  draftCount?: number;
   progress: ArcProgressView | null | undefined;
   planDone?: boolean;
   compact?: boolean;
+  disabled?: boolean;
+  onPlanUpdated?: (plan: ContinuationPlanView) => void;
   onOpenSettings?: () => void;
 }) {
+  const [syncing, setSyncing] = useState(false);
+
+  async function handleSyncProgress() {
+    if (!projectId || !planId || syncing) return;
+    setSyncing(true);
+    try {
+      const res = await fetch(`/api/projects/${projectId}/plans/${planId}/sync-progress`, {
+        method: "POST",
+      });
+      const data = (await res.json()) as { plan?: ContinuationPlanView; error?: string };
+      if (!res.ok || !data.plan) throw new Error(data.error ?? "同步篇章进度失败");
+      onPlanUpdated?.(data.plan);
+      notify.success("已根据已有成稿与卷摘要同步篇章进度");
+    } catch (e) {
+      notify.error(e instanceof Error ? e.message : "同步篇章进度失败");
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  const canSync = Boolean(projectId && planId && draftCount > 0 && onPlanUpdated);
+
   if (!progress) {
     return (
       <div className="rounded-xl border border-dashed bg-muted/20 p-4 text-xs text-muted-foreground">
@@ -42,12 +76,26 @@ export function ArcProgressCard({
             <Compass className="size-4 text-muted-foreground" />
             <span>篇章进度（由 AI 每轮维护）</span>
           </div>
-          {onOpenSettings && (
-            <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onOpenSettings}>
-              <SlidersHorizontal className="size-3.5" />
-              调整创作配置
-            </Button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {canSync && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                disabled={disabled || syncing}
+                onClick={() => void handleSyncProgress()}
+              >
+                <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} />
+                {syncing ? "同步中…" : "同步已有成稿进度"}
+              </Button>
+            )}
+            {onOpenSettings && (
+              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onOpenSettings}>
+                <SlidersHorizontal className="size-3.5" />
+                调整创作配置
+              </Button>
+            )}
+          </div>
         </div>
         <p className="mt-1.5 leading-relaxed">
           首次启动自动续写后，AI 会根据你的创作方向拟定粗略走向，并在每轮成稿通过核查后更新已完成节点、对应章号与待完成目标。
@@ -79,12 +127,26 @@ export function ArcProgressCard({
             </Badge>
           )}
         </div>
-        {onOpenSettings && (
-          <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={onOpenSettings}>
-            <SlidersHorizontal className="size-3.5" />
-            修改创作配置
-          </Button>
-        )}
+        <div className="flex items-center gap-1.5">
+          {canSync && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              disabled={disabled || syncing}
+              onClick={() => void handleSyncProgress()}
+            >
+              <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} />
+              {syncing ? "同步中…" : "同步成稿进度"}
+            </Button>
+          )}
+          {onOpenSettings && (
+            <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={onOpenSettings}>
+              <SlidersHorizontal className="size-3.5" />
+              修改创作配置
+            </Button>
+          )}
+        </div>
       </div>
 
       {progress.roughTrajectory && (
@@ -142,21 +204,25 @@ export function ArcProgressCard({
             </p>
           ) : (
             <ul className="space-y-2">
-              {pending.map((goal, idx) => (
-                <li key={`${goal.title}-${idx}`} className="space-y-0.5 text-xs">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-medium text-foreground">{goal.title}</span>
-                    {goal.kind && (
-                      <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
-                        {PENDING_KIND_LABEL[goal.kind] ?? goal.kind}
-                      </Badge>
+              {pending.map((goal, idx) => {
+                const trimmedNote = goal.note?.trim();
+                const showNote = Boolean(trimmedNote && trimmedNote !== goal.title.trim());
+                return (
+                  <li key={`${goal.title}-${idx}`} className="space-y-0.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-foreground">{goal.title}</span>
+                      {goal.kind && (
+                        <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+                          {PENDING_KIND_LABEL[goal.kind] ?? goal.kind}
+                        </Badge>
+                      )}
+                    </div>
+                    {showNote && (
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">{trimmedNote}</p>
                     )}
-                  </div>
-                  {goal.note && (
-                    <p className="text-[11px] leading-relaxed text-muted-foreground">{goal.note}</p>
-                  )}
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>

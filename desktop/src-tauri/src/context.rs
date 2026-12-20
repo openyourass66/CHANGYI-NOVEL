@@ -45,7 +45,7 @@ impl CreationScope {
     pub fn from_plan(db: &Connection, project_id: &str, plan_id: &str) -> Result<Self> {
         let plan = one(
             db,
-            "SELECT startChapterId,startChapterNumber,creationRequirement,branchMode,refEndChapterNumber FROM ContinuationPlan WHERE id=? AND projectId=?",
+            "SELECT startChapterId,startChapterNumber,creationRequirement,branchMode,refEndChapterNumber,legacyMigrated FROM ContinuationPlan WHERE id=? AND projectId=?",
             &[json!(plan_id), json!(project_id)],
         )?;
         let branch_mode =
@@ -66,7 +66,7 @@ impl CreationScope {
             start_chapter_id: plan["startChapterId"].as_str().map(str::to_string),
             start_chapter_number: plan["startChapterNumber"].as_i64().filter(|n| *n > 0),
             requirement: plan["creationRequirement"]
-                .as_str()
+                .as_str().filter(|_| plan["legacyMigrated"] != 1)
                 .unwrap_or("")
                 .trim()
                 .to_string(),
@@ -82,6 +82,7 @@ pub(crate) struct CreationGuidance {
     pub directions: Value,
     pub progress: Value,
     pub summary: String,
+    pub legacy_migrated: bool,
 }
 
 impl CreationGuidance {
@@ -90,18 +91,20 @@ impl CreationGuidance {
             serde_json::from_str(row[field].as_str().unwrap_or("")).unwrap_or(default)
         };
         if let Some(plan) = plan {
-            let row = one(db, "SELECT requirementItemsJson,directionItemsJson,arcProgressJson,summary
+            let row = one(db, "SELECT requirementItemsJson,directionItemsJson,arcProgressJson,summary,legacyMigrated
                 FROM ContinuationPlan WHERE projectId=? AND id=?", &[json!(project),json!(plan)])?;
             Ok(Self {
                 requirements: decode(&row, "requirementItemsJson", json!([])),
                 directions: decode(&row, "directionItemsJson", json!([])),
                 progress: decode(&row, "arcProgressJson", Value::Null),
                 summary: row["summary"].as_str().unwrap_or("").to_owned(),
+                legacy_migrated: row["legacyMigrated"] == 1,
             })
         } else {
             let row = crate::continuation::creation_settings_row(db, project)?.unwrap_or(Value::Null);
             Ok(Self { requirements: row["requirementItems"].clone(), directions: json!([]),
-                progress: Value::Null, summary: String::new() })
+                progress: Value::Null, summary: String::new(),
+                legacy_migrated: row["legacyRequirementMigrated"] == true })
         }
     }
 
@@ -115,6 +118,10 @@ impl CreationGuidance {
     }
 
     fn prompt(&self, requirement: &str) -> String {
+        self.prompt_with_legacy_budget(requirement, 16_000)
+    }
+
+    fn prompt_with_legacy_budget(&self, requirement: &str, budget: usize) -> String {
         let mut blocks = Vec::new();
         for (strength, heading) in [
             ("hard", "【硬要求（必须遵守）】"),
@@ -129,14 +136,30 @@ impl CreationGuidance {
                 blocks.push(format!("{heading}\n{lines}"));
             }
         }
-        let legacy = [("旧红线", requirement), ("旧蓝图", &self.summary)].into_iter()
-            .filter(|(_, value)| !value.trim().is_empty())
-            .map(|(label, value)| format!("{label}：{value}")).collect::<Vec<_>>().join("\n");
-        if !legacy.is_empty() {
-            blocks.push(format!("【补充说明（兼容原文）】\n{legacy}"));
+        if !self.legacy_migrated {
+            let allowance = budget - 40;
+            let legacy = [
+                ("旧红线", requirement, allowance * 7 / 8),
+                ("旧蓝图", self.summary.as_str(), allowance / 8),
+            ].into_iter()
+                .filter(|(_, value, _)| !value.trim().is_empty())
+                .map(|(label, value, limit)| {
+                    let value = value.trim();
+                    let excerpt = truncate_utf16(value, limit - 1);
+                    let suffix = if excerpt.len() < value.len() { "…" } else { "" };
+                    format!("{label}：{excerpt}{suffix}")
+                }).collect::<Vec<_>>().join("\n");
+            if !legacy.is_empty() {
+                blocks.push(format!("【补充说明（兼容原文）】\n{legacy}"));
+            }
         }
         if self.progress.is_object() {
-            blocks.push(format!("【当前篇章进度】\n{}", self.progress));
+            let mut progress = self.progress.clone();
+            if progress["roughTrajectory"].as_str().is_some_and(|text| text.trim() == self.summary.trim()) {
+                // Older progress seeded its trajectory from the compatibility blueprint.
+                progress["roughTrajectory"] = json!("");
+            }
+            blocks.push(format!("【当前篇章进度】\n{progress}"));
         }
         blocks.join("\n\n")
     }
@@ -566,7 +589,8 @@ pub fn build_scoped_with_budget(
     }
 
     let guidance = CreationGuidance::load(db, project_id, scope.plan_id.as_deref())?;
-    let query_focus = format!("{}\n{}\n{}", guidance.source_query(), scope.requirement, focus);
+    let legacy_focus = if guidance.legacy_migrated { "" } else { truncate_utf16(&scope.requirement, 1000) };
+    let query_focus = format!("{}\n{legacy_focus}\n{focus}", guidance.source_query());
     let combined_focus = format!(
         "{}\n{}",
         query_focus,
@@ -1226,7 +1250,9 @@ pub fn build_draft_window(
     let source_query = guidance.source_query();
     let focus = format!("{source_query}\n{focus}");
     let focus = focus.as_str();
-    let creation = guidance.prompt(&scope.requirement);
+    let creation = guidance.prompt_with_legacy_budget(
+        &scope.requirement, draft_context_char_budget(true) / 3,
+    );
     let requirement_block = if creation.is_empty() {
         String::new()
     } else {
@@ -1234,7 +1260,7 @@ pub fn build_draft_window(
     };
     let background_budget = draft_context_char_budget(true)
         .saturating_sub(requirement_block.encode_utf16().count())
-        .max(3000);
+        .max(draft_context_char_budget(true) * 2 / 3);
     let scaled = |normal: usize| normal * background_budget.min(10_650) / 10_650;
     let mut blocks = Vec::new();
     let collect = |category: &str| -> Vec<Value> {
@@ -1560,6 +1586,29 @@ mod tests {
             "AFTER_DRAFT_X",
         ] {
             assert!(!window.contains(excluded), "unexpected {excluded}");
+        }
+    }
+
+    #[test]
+    fn legacy_prompt_is_bounded_and_omitted_after_migration() {
+        let mut guidance = CreationGuidance {
+            requirements: json!([{"kind":"redline","strength":"hard","content":"结构化红线"}]),
+            directions: json!([]),
+            progress: json!({"roughTrajectory":"旧蓝图独有","completedNodes":[],"pendingGoals":[]}),
+            summary: "旧蓝图独有".into(),
+            legacy_migrated: false,
+        };
+        let requirement = "旧红线独有😀".repeat(5000);
+        let prompt = guidance.prompt_with_legacy_budget(&requirement, draft_context_char_budget(true) / 3);
+        assert!(prompt.contains("旧蓝图独有"));
+        assert!(prompt.contains("旧红线独有"));
+        assert!(prompt.contains('…'));
+        assert!(prompt.encode_utf16().count() < draft_context_char_budget(true) / 3);
+        guidance.legacy_migrated = true;
+        let prompt = guidance.prompt(&requirement);
+        assert!(prompt.contains("结构化红线"));
+        for hidden in ["补充说明（兼容原文）", "旧蓝图独有", "旧红线独有"] {
+            assert!(!prompt.contains(hidden));
         }
     }
 

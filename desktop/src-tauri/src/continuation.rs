@@ -33,6 +33,17 @@ pub fn route(
         ("POST", ["api", "projects", project_id, "plans", plan_id, "migration-preview"]) => {
             migration_preview(db, project_id, plan_id)
         }
+        ("POST", ["api", "projects", project_id, "plans", plan_id, "sync-progress"]) => {
+            let result = (|| {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| error.to_string())?;
+                rebuild_arc_progress(&tx, project_id, plan_id, None, true)?;
+                let plan = plan(&tx, project_id, plan_id)?;
+                tx.commit().map_err(|error| error.to_string())?;
+                Ok(json!({"plan":plan}))
+            })();
+            result
+        }
         ("DELETE", ["api", "projects", project_id, "plans", plan_id]) => {
             delete_plan(db, project_id, plan_id)
         }
@@ -627,24 +638,136 @@ pub(crate) fn save_plan_items(
 }
 
 pub(crate) fn initialize_arc_progress(db: &Connection, project: &str, plan: &str) -> Result<()> {
+    rebuild_arc_progress(db, project, plan, None, false)
+}
+
+pub(crate) fn pending_goal(content: &str, kind: &Value) -> Value {
+    let content = content.trim();
+    let title = content.split_once(['：', ':'])
+        .map(|(title, _)| title.trim())
+        .filter(|title| (2..=36).contains(&title.chars().count()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let prefix = content.chars().take(32).collect::<String>();
+            if prefix.len() < content.len() { format!("{prefix}…") } else { prefix }
+        });
+    let mut goal = json!({"title":title});
+    if let Some(kind) = kind.as_str() {
+        goal["kind"] = json!(kind);
+    }
+    if title != content {
+        goal["note"] = json!(content);
+    }
+    goal
+}
+
+pub(crate) fn rebuild_arc_progress(
+    db: &Connection, project: &str, plan: &str, before_index: Option<i64>, sync: bool,
+) -> Result<()> {
     let guidance = crate::context::CreationGuidance::load(db, project, Some(plan))?;
-    if guidance.progress.is_object() {
+    let mut progress = guidance.progress;
+    if progress.is_object() && !sync {
         return Ok(());
     }
-    let directions = guidance.directions.as_array().into_iter().flatten();
-    let trajectory = directions.clone()
-        .filter(|item| item["kind"] == "rough_arc")
-        .filter_map(|item| item["content"].as_str()).collect::<Vec<_>>().join("\n");
-    let pending = directions.filter(|item| item["strength"] == "hard")
-        .map(|item| json!({"title":item["label"].as_str().unwrap_or_else(|| item["content"].as_str().unwrap_or("")),
-            "kind":item["kind"],"note":item["content"]})).collect::<Vec<_>>();
-    let progress = json!({
-        "roughTrajectory":if trajectory.is_empty() { guidance.summary } else { trajectory },
-        "completedNodes":[], "pendingGoals":pending, "updatedAt":chrono::Utc::now().to_rfc3339(),
-    });
-    execute(db, "UPDATE ContinuationPlan SET arcProgressJson=? WHERE projectId=? AND id=?",
-        &[json!(progress.to_string()),json!(project),json!(plan)])?;
+    if !progress.is_object() {
+        let directions = guidance.directions.as_array().into_iter().flatten();
+        let trajectory = directions.clone()
+            .filter(|item| item["kind"] == "rough_arc")
+            .filter_map(|item| item["content"].as_str()).collect::<Vec<_>>().join("\n");
+        let pending = directions.filter(|item| item["strength"] == "hard")
+            .map(|item| pending_goal(item["content"].as_str().unwrap_or(""), &item["kind"]))
+            .collect::<Vec<_>>();
+        let trajectory = if trajectory.is_empty() && !guidance.legacy_migrated {
+            guidance.summary
+        } else {
+            trajectory
+        };
+        progress = json!({"roughTrajectory":trajectory, "pendingGoals":pending});
+    }
+    progress["completedNodes"] = json!(historical_nodes(db, project, plan, before_index)?);
+    progress["updatedAt"] = json!(chrono::Utc::now().to_rfc3339());
+    execute(db, "UPDATE ContinuationPlan SET arcProgressJson=?,updatedAt=? WHERE projectId=? AND id=?",
+        &[json!(progress.to_string()),json!(now()),json!(project),json!(plan)])?;
     Ok(())
+}
+
+fn historical_nodes(db: &Connection, project: &str, plan: &str, before_index: Option<i64>) -> Result<Vec<Value>> {
+    let mut drafts = crate::draft_tasks::scoped_drafts(db, project, plan, None, &Value::Null)?;
+    drafts.retain(|draft| draft["index"].as_i64().is_some_and(|index| before_index.is_none_or(|end| index < end)));
+    if drafts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let first = crate::chapter_titles::plan_first(db, plan)?;
+    let mut drafts = drafts.into_iter().filter_map(|draft| {
+        let index = draft["index"].as_i64()?;
+        Some((first + index - 1, crate::chapter_titles::display_title(&draft["title"])))
+    }).collect::<Vec<_>>();
+    let summaries = query(db,
+        "SELECT m.title,m.content,p.draftIndex,p.minIndex,p.maxIndex FROM MemoryEntry m
+           LEFT JOIN (
+              SELECT p.key,p.projectId,p.planId,d.\"index\" AS draftIndex,
+                     json_extract(r.inputRangeJson,'$.payload.minIndex') AS minIndex,
+                     json_extract(r.inputRangeJson,'$.payload.maxIndex') AS maxIndex,
+                     ROW_NUMBER() OVER (PARTITION BY p.projectId,p.planId,p.key ORDER BY p.updatedAt DESC,p.rowid DESC) AS rank
+              FROM MemoryProposal p JOIN DraftChapter d ON d.id=p.draftId
+              LEFT JOIN AnalysisRun r ON r.id=p.runId
+              WHERE p.projectId=?1 AND p.planId=?2 AND p.category='summary' AND p.state='accepted'
+           ) p ON p.key=m.key AND p.projectId=m.projectId AND p.planId=m.planId AND p.rank=1
+         WHERE m.projectId=?1 AND m.planId=?2 AND m.category='summary' AND m.isCurrent=1
+         ORDER BY CASE WHEN m.key GLOB 'arc:[0-9]*' THEN CAST(substr(m.key,5) AS INTEGER) END,
+                  m.key,m.createdAt,m.rowid",
+        &[json!(project),json!(plan)])?;
+    let mut nodes = Vec::new();
+    for (offset, summary) in summaries.iter().enumerate() {
+        let title = summary["title"].as_str().filter(|title| !title.trim().is_empty()).unwrap_or("卷摘要");
+        let content = summary["content"].as_str().unwrap_or("");
+        let anchor = summary["maxIndex"].as_i64().or_else(|| summary["draftIndex"].as_i64());
+        if before_index.zip(anchor).is_some_and(|(end, anchor)| anchor >= end) {
+            continue;
+        }
+        let span = anchor.map(|max| {
+            let min = summary["minIndex"].as_i64().map_or(i64::MIN, |min| first + min - 1);
+            (min, first + max - 1)
+        }).or_else(|| chapter_span(title)).or_else(|| chapter_span(content));
+        let mut chapters = Vec::new();
+        if let Some((min, max)) = span {
+            drafts.retain(|(number, _)| {
+                if (min..=max).contains(number) {
+                    chapters.push(*number);
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            let count = drafts.len().div_ceil(summaries.len() - offset).min(6);
+            chapters.extend(drafts.drain(..count).map(|(number, _)| number));
+        }
+        if !chapters.is_empty() {
+            nodes.push(json!({"title":title,"chapterNumbers":chapters,"summary":content}));
+        }
+    }
+    for group in drafts.chunks(6) {
+        let numbers = group.iter().map(|(number, _)| *number).collect::<Vec<_>>();
+        let titles = group.iter().map(|(number, title)| format!("第 {number} 章《{title}》"))
+            .collect::<Vec<_>>().join("、");
+        nodes.push(json!({"title":format!("第 {}–{} 章", numbers[0], numbers[numbers.len()-1]),
+            "chapterNumbers":numbers,"summary":titles}));
+    }
+    nodes.sort_by_key(|node| node["chapterNumbers"][0].as_i64());
+    Ok(nodes)
+}
+
+fn chapter_span(text: &str) -> Option<(i64, i64)> {
+    let mut numbers = text.match_indices('第').filter_map(|(offset, _)| {
+        let tail = &text[offset + '第'.len_utf8()..];
+        let chapter = tail.split_once('章')?.0;
+        let parts = chapter.split(['-', '–', '—', '至', '到', '~', '～']);
+        parts.map(|part| part.trim().parse::<i64>().ok().filter(|n| *n > 0))
+            .collect::<Option<Vec<_>>>()
+    }).flatten();
+    let first = numbers.next()?;
+    Some(numbers.fold((first,first), |(min,max), n| (min.min(n),max.max(n))))
 }
 
 fn migration_preview(db: &Connection, project_id: &str, plan_id: &str) -> Result<Value> {
