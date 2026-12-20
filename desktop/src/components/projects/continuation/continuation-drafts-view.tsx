@@ -3,12 +3,14 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDownUp,
   Download,
   FileText,
   MoreHorizontal,
   Pencil,
   Play,
   RotateCcw,
+  Search,
   Sparkles,
 } from "lucide-react";
 import { notify } from "@/components/operation-prompt";
@@ -19,6 +21,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import type {
   ContinuityIssueView,
@@ -67,6 +70,9 @@ export function ContinuationDraftsView({
   const [editTitle, setEditTitle] = useState("");
   const [editContent, setEditContent] = useState("");
   const [saving, setSaving] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [newestFirst, setNewestFirst] = useState(false);
+  const [onlyErrors, setOnlyErrors] = useState(false);
 
   useEffect(() => {
     if (focusDraftId && drafts.some((d) => d.id === focusDraftId)) {
@@ -117,6 +123,36 @@ export function ContinuationDraftsView({
   );
 
   const activeErrors = activeDraft ? errorIssuesByDraft.get(activeDraft.id) ?? [] : [];
+
+  const filteredDrafts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = drafts.filter((d) => {
+      if (onlyErrors && (errorIssuesByDraft.get(d.id)?.length ?? 0) === 0) return false;
+      if (!q) return true;
+      const chapNum = String(d.chapterNumber ?? d.index);
+      return (
+        chapNum.includes(q) ||
+        `第${chapNum}章`.includes(q) ||
+        (d.title ?? "").toLowerCase().includes(q)
+      );
+    });
+    return newestFirst ? [...list].reverse() : list;
+  }, [drafts, errorIssuesByDraft, newestFirst, onlyErrors, searchQuery]);
+
+  const filteredPending = useMemo(() => {
+    if (onlyErrors) return [];
+    const q = searchQuery.trim().toLowerCase();
+    const list = pendingOutline.filter((item) => {
+      if (!q) return true;
+      const chapNum = String(item.chapterNumber ?? item.index);
+      return (
+        chapNum.includes(q) ||
+        `第${chapNum}章`.includes(q) ||
+        item.title.toLowerCase().includes(q)
+      );
+    });
+    return newestFirst ? [...list].reverse() : list;
+  }, [newestFirst, onlyErrors, pendingOutline, searchQuery]);
 
   function enterEdit(draft: DraftChapterView) {
     setEditTitle(draft.title ?? "");
@@ -203,18 +239,68 @@ export function ContinuationDraftsView({
   }
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+    <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
       {/* Left Clean Chapter List */}
-      <aside className="flex flex-col rounded-xl border bg-card p-3 lg:col-span-3">
-        <div className="mb-2 flex items-center justify-between border-b px-1 pb-2 text-xs text-muted-foreground">
+      <aside className="flex min-h-0 flex-col rounded-xl border bg-card p-3 lg:col-span-3">
+        <div className="mb-2 flex shrink-0 items-center justify-between border-b px-1 pb-2 text-xs text-muted-foreground">
           <span className="font-medium">
             章节目录（{drafts.length}）
           </span>
           <span className="font-mono tabular-nums">{totalWords.toLocaleString()} 字</span>
         </div>
 
-        <div className="max-h-[64vh] space-y-0.5 overflow-y-auto pr-0.5">
-          {drafts.map((draft) => {
+        {/* Compact Search & Sort Bar */}
+        <div className="mb-2 flex shrink-0 items-center gap-1.5">
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜章号或标题…"
+              aria-label="搜索章节目录"
+              className="h-7 pl-7 pr-2 text-xs"
+            />
+          </div>
+          <Button
+            type="button"
+            variant={newestFirst ? "secondary" : "outline"}
+            size="sm"
+            className="h-7 shrink-0 gap-1 px-2 text-[11px]"
+            title={newestFirst ? "当前：最新在前，点击切换正序" : "当前：正序，点击最新在前"}
+            onClick={() => setNewestFirst((v) => !v)}
+          >
+            <ArrowDownUp className="size-3" />
+            {newestFirst ? "最新" : "正序"}
+          </Button>
+          {errorIssuesByDraft.size > 0 && (
+            <Button
+              type="button"
+              variant={onlyErrors ? "destructive" : "outline"}
+              size="sm"
+              className="h-7 shrink-0 px-2 text-[11px]"
+              title="仅显示有严重矛盾的章节"
+              onClick={() => setOnlyErrors((v) => !v)}
+            >
+              矛盾 {errorIssuesByDraft.size}
+            </Button>
+          )}
+        </div>
+
+        <div className="max-h-64 min-h-0 flex-1 space-y-0.5 overflow-y-auto pr-0.5 lg:max-h-none">
+          {newestFirst &&
+            filteredPending.map((item) => (
+              <div
+                key={`pending-${item.index}`}
+                className="flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-muted-foreground/55"
+              >
+                <span className="truncate">
+                  第 {item.chapterNumber ?? item.index} 章 · {item.title}
+                </span>
+                <span className="shrink-0 text-[11px]">待写</span>
+              </div>
+            ))}
+
+          {filteredDrafts.map((draft) => {
             const words = draft.content.replace(/\s+/g, "").length;
             const hasErr = (errorIssuesByDraft.get(draft.id)?.length ?? 0) > 0;
             const isSelected = activeDraft?.id === draft.id;
@@ -250,21 +336,28 @@ export function ContinuationDraftsView({
             );
           })}
 
-          {pendingOutline.map((item) => (
-            <div
-              key={`pending-${item.index}`}
-              className="flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-muted-foreground/55"
-            >
-              <span className="truncate">
-                第 {item.chapterNumber ?? item.index} 章 · {item.title}
-              </span>
-              <span className="shrink-0 text-[11px]">待写</span>
-            </div>
-          ))}
+          {!newestFirst &&
+            filteredPending.map((item) => (
+              <div
+                key={`pending-${item.index}`}
+                className="flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs text-muted-foreground/55"
+              >
+                <span className="truncate">
+                  第 {item.chapterNumber ?? item.index} 章 · {item.title}
+                </span>
+                <span className="shrink-0 text-[11px]">待写</span>
+              </div>
+            ))}
+
+          {filteredDrafts.length === 0 && filteredPending.length === 0 && (
+            <p className="py-6 text-center text-xs text-muted-foreground">
+              未找到匹配章节
+            </p>
+          )}
         </div>
 
         {pendingOutline.length > 0 && (
-          <div className="mt-2 border-t pt-2">
+          <div className="mt-2 shrink-0 border-t pt-2">
             <Button
               variant="outline"
               size="sm"
@@ -281,8 +374,8 @@ export function ContinuationDraftsView({
 
       {/* Right Distraction-Free Reading & Editing Surface */}
       {activeDraft && (
-        <div className="flex flex-col rounded-xl border bg-card lg:col-span-9">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-3">
+        <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border bg-card lg:col-span-9">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-5 py-3">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-semibold">
@@ -345,7 +438,7 @@ export function ContinuationDraftsView({
             </div>
           </div>
 
-          <div className="flex-1 p-5 sm:p-7">
+          <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-7">
             {editing ? (
               <div className="mx-auto max-w-3xl space-y-3">
                 <input

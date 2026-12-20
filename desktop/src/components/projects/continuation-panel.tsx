@@ -474,10 +474,13 @@ export function ContinuationPanel({
   );
 
   return (
-    <div className="mx-auto w-full max-w-7xl space-y-4 px-4 py-5 lg:px-6">
-      <ProjectNav projectId={projectId} />
+    <div className="mx-auto flex w-full max-w-7xl flex-col gap-3 px-4 py-4 lg:h-[calc(100dvh-3.5rem)] lg:overflow-hidden lg:px-6">
+      <div className="shrink-0">
+        <ProjectNav projectId={projectId} />
+      </div>
 
-      <ContinuationHeader
+      <div className="shrink-0">
+        <ContinuationHeader
         projectId={projectId}
         projectName={projectName}
         origin={origin}
@@ -508,9 +511,11 @@ export function ContinuationPanel({
         hasPendingMigration={hasPendingMigration}
         disabled={runActive || busy}
       />
+      </div>
 
       {/* Dynamic Floating Progress Bar — Completely Hidden When Idle */}
-      <ContinuationProgressBar
+      <div className="shrink-0">
+        <ContinuationProgressBar
         workflow={visibleWorkflow}
         activeRun={hookRun}
         busy={busy || workflowBusy}
@@ -529,10 +534,11 @@ export function ContinuationPanel({
           if (automationProgress) setDismissedWorkflowId(automationProgress.id);
         }}
       />
+      </div>
 
       {/* Collapsible Historical Branches Panel */}
       {showHistory && historyPlans.length > 0 && (
-        <Card>
+        <Card className="shrink-0">
           <CardContent className="space-y-3 py-4">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold">历史中间起点分支（{historyPlans.length}）</h2>
@@ -587,6 +593,7 @@ export function ContinuationPanel({
       )}
 
       {/* Main Content Area: First-Screen Direct to Work */}
+      <div className="flex min-h-0 flex-1 flex-col">
       {!selectedPlan ? (
         <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-card px-6 py-14 text-center">
           <Compass className="size-9 text-muted-foreground/60" />
@@ -652,8 +659,6 @@ export function ContinuationPanel({
           key={selectedPlan.id}
           projectId={projectId}
           planId={selectedPlan.id}
-          arcProgress={selectedPlan.arcProgress}
-          planDone={selectedPlan.status === "done"}
           drafts={drafts}
           issues={issues}
           branchMemories={branchMemories}
@@ -668,13 +673,10 @@ export function ContinuationPanel({
             setFocusDraftId(draftId);
             setSubTab("drafts");
           }}
-          onPlanUpdated={(updated) =>
-            setPlans((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
-          }
-          onOpenSettings={() => setSettingsOpen(true)}
           onRefresh={() => setReloadKey((k) => k + 1)}
         />
       )}
+      </div>
 
       {/* Slide-over Creation Settings Drawer */}
       {settingsOpen && (

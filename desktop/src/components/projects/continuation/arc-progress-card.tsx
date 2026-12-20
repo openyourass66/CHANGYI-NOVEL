@@ -1,7 +1,15 @@
 "use client";
 
 import { useState } from "react";
-import { CheckCircle2, CircleDashed, Compass, RefreshCw, SlidersHorizontal } from "lucide-react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CircleDashed,
+  Compass,
+  RefreshCw,
+  SlidersHorizontal,
+} from "lucide-react";
 import { notify } from "@/components/operation-prompt";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,6 +40,7 @@ export function ArcProgressCard({
   progress,
   planDone = false,
   compact = false,
+  defaultExpanded = false,
   disabled = false,
   onPlanUpdated,
   onOpenSettings,
@@ -42,11 +51,13 @@ export function ArcProgressCard({
   progress: ArcProgressView | null | undefined;
   planDone?: boolean;
   compact?: boolean;
+  defaultExpanded?: boolean;
   disabled?: boolean;
   onPlanUpdated?: (plan: ContinuationPlanView) => void;
   onOpenSettings?: () => void;
 }) {
   const [syncing, setSyncing] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
 
   async function handleSyncProgress() {
     if (!projectId || !planId || syncing) return;
@@ -70,13 +81,16 @@ export function ArcProgressCard({
 
   if (!progress) {
     return (
-      <div className="rounded-xl border border-dashed bg-muted/20 p-4 text-xs text-muted-foreground">
+      <div className="rounded-xl border border-dashed bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 font-medium text-foreground">
-            <Compass className="size-4 text-muted-foreground" />
-            <span>篇章进度（由 AI 每轮维护）</span>
+          <div className="flex min-w-0 items-center gap-2">
+            <Compass className="size-4 shrink-0 text-muted-foreground" />
+            <span className="font-medium text-foreground">篇章进度</span>
+            <span className="truncate text-muted-foreground">
+              首次启动自动续写后由 AI 每轮自动维护已完成节点与待完成目标
+            </span>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             {canSync && (
               <Button
                 variant="outline"
@@ -97,9 +111,6 @@ export function ArcProgressCard({
             )}
           </div>
         </div>
-        <p className="mt-1.5 leading-relaxed">
-          首次启动自动续写后，AI 会根据你的创作方向拟定粗略走向，并在每轮成稿通过核查后更新已完成节点、对应章号与待完成目标。
-        </p>
       </div>
     );
   }
@@ -110,24 +121,37 @@ export function ArcProgressCard({
   return (
     <section
       aria-label="篇章进度"
-      className="space-y-3 rounded-xl border bg-card p-4"
+      className="rounded-xl border bg-card px-4 py-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Compass className="size-4 text-primary" />
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-2 text-left"
+        >
+          <Compass className="size-4 shrink-0 text-primary" />
           <h3 className="text-sm font-semibold">篇章进度</h3>
           {progress.lastRound ? (
             <Badge variant="secondary" className="font-mono text-[11px]">
-              第 {progress.lastRound} 轮更新
+              第 {progress.lastRound} 轮
             </Badge>
           ) : null}
+          <Badge variant="outline" className="gap-1 border-emerald-500/30 bg-emerald-500/5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+            <CheckCircle2 className="size-3" />
+            已完成 {completed.length}
+          </Badge>
+          <Badge variant="outline" className="gap-1 border-amber-500/30 bg-amber-500/5 font-mono text-[11px] text-amber-700 dark:text-amber-400">
+            <CircleDashed className="size-3" />
+            待完成 {pending.length}
+          </Badge>
           {planDone && (
-            <Badge variant="outline" className="border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
+            <Badge variant="outline" className="border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-400">
               通查通过 · 已完结
             </Badge>
           )}
-        </div>
-        <div className="flex items-center gap-1.5">
+        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
           {canSync && (
             <Button
               variant="outline"
@@ -137,96 +161,126 @@ export function ArcProgressCard({
               onClick={() => void handleSyncProgress()}
             >
               <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} />
-              {syncing ? "同步中…" : "同步成稿进度"}
+              {syncing ? "同步中…" : "同步进度"}
             </Button>
           )}
           {onOpenSettings && (
             <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" onClick={onOpenSettings}>
               <SlidersHorizontal className="size-3.5" />
-              修改创作配置
+              创作配置
             </Button>
           )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? (
+              <>
+                收起
+                <ChevronUp className="size-3.5" />
+              </>
+            ) : (
+              <>
+                展开详情
+                <ChevronDown className="size-3.5" />
+              </>
+            )}
+          </Button>
         </div>
       </div>
 
-      {progress.roughTrajectory && (
-        <div className="rounded-lg border bg-muted/25 px-3 py-2.5 text-xs leading-relaxed text-foreground">
-          <span className="mr-1.5 font-medium text-muted-foreground">粗略走向：</span>
+      {!expanded && progress.roughTrajectory && (
+        <p className="mt-1.5 line-clamp-1 text-xs text-muted-foreground">
+          <span className="mr-1 font-medium text-foreground/80">粗略走向：</span>
           {progress.roughTrajectory}
-        </div>
+        </p>
       )}
 
-      <div className={compact ? "space-y-3" : "grid gap-3 md:grid-cols-2"}>
-        {/* Completed Nodes */}
-        <div className="space-y-2 rounded-lg border bg-background p-3">
-          <div className="flex items-center justify-between text-xs font-medium">
-            <span className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
-              <CheckCircle2 className="size-3.5" />
-              已完成节点
-            </span>
-            <span className="font-mono text-muted-foreground">{completed.length}</span>
-          </div>
-          {completed.length === 0 ? (
-            <p className="text-xs text-muted-foreground">尚无已完成的成稿节点</p>
-          ) : (
-            <ul className="space-y-2">
-              {completed.map((node, idx) => (
-                <li key={`${node.title}-${idx}`} className="space-y-0.5 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <span className="font-medium text-foreground">{node.title}</span>
-                    {node.chapterNumbers.length > 0 && (
-                      <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
-                        {formatChapterNumbers(node.chapterNumbers)}
-                      </span>
-                    )}
-                  </div>
-                  {node.summary && (
-                    <p className="text-[11px] leading-relaxed text-muted-foreground">{node.summary}</p>
-                  )}
-                </li>
-              ))}
-            </ul>
+      {expanded && (
+        <div className="mt-3 space-y-3 border-t pt-3">
+          {progress.roughTrajectory && (
+            <div className="rounded-lg border bg-muted/25 px-3 py-2 text-xs leading-relaxed text-foreground">
+              <span className="mr-1.5 font-medium text-muted-foreground">粗略走向：</span>
+              {progress.roughTrajectory}
+            </div>
           )}
-        </div>
 
-        {/* Pending Goals */}
-        <div className="space-y-2 rounded-lg border bg-background p-3">
-          <div className="flex items-center justify-between text-xs font-medium">
-            <span className="flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
-              <CircleDashed className="size-3.5" />
-              待完成目标
-            </span>
-            <span className="font-mono text-muted-foreground">{pending.length}</span>
-          </div>
-          {pending.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              {planDone ? "所有目标已完成并通过全篇通查。" : "当前无剩余待完成目标。"}
-            </p>
-          ) : (
-            <ul className="space-y-2">
-              {pending.map((goal, idx) => {
-                const trimmedNote = goal.note?.trim();
-                const showNote = Boolean(trimmedNote && trimmedNote !== goal.title.trim());
-                return (
-                  <li key={`${goal.title}-${idx}`} className="space-y-0.5 text-xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-medium text-foreground">{goal.title}</span>
-                      {goal.kind && (
-                        <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
-                          {PENDING_KIND_LABEL[goal.kind] ?? goal.kind}
-                        </Badge>
+          <div className={compact ? "space-y-3" : "grid gap-3 md:grid-cols-2"}>
+            {/* Completed Nodes */}
+            <div className="flex flex-col space-y-2 rounded-lg border bg-background p-3">
+              <div className="flex shrink-0 items-center justify-between text-xs font-medium">
+                <span className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="size-3.5" />
+                  已完成节点
+                </span>
+                <span className="font-mono text-muted-foreground">{completed.length}</span>
+              </div>
+              {completed.length === 0 ? (
+                <p className="text-xs text-muted-foreground">尚无已完成的成稿节点</p>
+              ) : (
+                <ul className="max-h-48 space-y-2 overflow-y-auto pr-1">
+                  {completed.map((node, idx) => (
+                    <li key={`${node.title}-${idx}`} className="space-y-0.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="font-medium text-foreground">{node.title}</span>
+                        {node.chapterNumbers.length > 0 && (
+                          <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+                            {formatChapterNumbers(node.chapterNumbers)}
+                          </span>
+                        )}
+                      </div>
+                      {node.summary && (
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">{node.summary}</p>
                       )}
-                    </div>
-                    {showNote && (
-                      <p className="text-[11px] leading-relaxed text-muted-foreground">{trimmedNote}</p>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {/* Pending Goals */}
+            <div className="flex flex-col space-y-2 rounded-lg border bg-background p-3">
+              <div className="flex shrink-0 items-center justify-between text-xs font-medium">
+                <span className="flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
+                  <CircleDashed className="size-3.5" />
+                  待完成目标
+                </span>
+                <span className="font-mono text-muted-foreground">{pending.length}</span>
+              </div>
+              {pending.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {planDone ? "所有目标已完成并通过全篇通查。" : "当前无剩余待完成目标。"}
+                </p>
+              ) : (
+                <ul className="max-h-48 space-y-2 overflow-y-auto pr-1">
+                  {pending.map((goal, idx) => {
+                    const trimmedNote = goal.note?.trim();
+                    const showNote = Boolean(trimmedNote && trimmedNote !== goal.title.trim());
+                    return (
+                      <li key={`${goal.title}-${idx}`} className="space-y-0.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-foreground">{goal.title}</span>
+                          {goal.kind && (
+                            <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+                              {PENDING_KIND_LABEL[goal.kind] ?? goal.kind}
+                            </Badge>
+                          )}
+                        </div>
+                        {showNote && (
+                          <p className="text-[11px] leading-relaxed text-muted-foreground">{trimmedNote}</p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          </div>
         </div>
-      </div>
+      )}
     </section>
   );
 }
