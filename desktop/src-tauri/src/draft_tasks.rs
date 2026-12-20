@@ -343,10 +343,11 @@ pub fn run_batch(
             .ok_or("连续性检查结果格式无效。")?;
         let mut by_draft = HashMap::<usize, Vec<Value>>::new();
         for issue in issues {
-            let offset = draft_reference(issue["draftRef"].as_str().unwrap_or(""))
-                .or_else(|| (end - start == 1 && issue["draftRef"].is_null()).then_some(start))
-                .filter(|offset| (start..end).contains(offset))
-                .ok_or("批量连续性问题未指向本批次草稿。")?;
+            let Some(offset) = resolve_batch_issue_offset(
+                issue, &drafts, &references, start, end, first,
+            ) else {
+                continue;
+            };
             by_draft.entry(offset).or_default().push(issue.clone());
         }
         let mut produced = 0;
@@ -545,11 +546,86 @@ fn same_draft_snapshots(current: &[Value], original: &[Value]) -> bool {
 fn draft_reference(reference: &str) -> Option<usize> {
     reference
         .trim()
+        .trim_matches(|character| character == '[' || character == ']')
+        .trim()
         .to_ascii_uppercase()
         .strip_prefix('D')?
         .parse::<usize>()
         .ok()?
         .checked_sub(1)
+}
+
+fn resolve_batch_issue_offset(
+    issue: &Value,
+    drafts: &[Value],
+    references: &[Value],
+    start: usize,
+    end: usize,
+    first_chapter_number: i64,
+) -> Option<usize> {
+    let draft_ref = issue["draftRef"].as_str().unwrap_or("").trim();
+    if let Some(offset) = draft_reference(draft_ref).filter(|offset| (start..end).contains(offset)) {
+        return Some(offset);
+    }
+
+    let numbers = draft_ref
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<i64>().ok())
+        .collect::<Vec<_>>();
+    let matches = (start..end)
+        .filter(|offset| {
+            let Some(draft) = drafts.get(*offset) else { return false };
+            let Some(index) = draft["index"].as_i64() else { return false };
+            numbers.contains(&(first_chapter_number + index - 1)) || numbers.contains(&index)
+        })
+        .collect::<Vec<_>>();
+    if matches.len() == 1 {
+        return matches.first().copied();
+    }
+
+    let title = draft_ref;
+    let matches = (start..end)
+        .filter(|offset| drafts.get(*offset).and_then(|draft| draft["title"].as_str())
+            .map(|candidate| crate::chapter_titles::display_title(&json!(candidate)))
+            .is_some_and(|candidate| !candidate.is_empty() && title.contains(&candidate)))
+        .collect::<Vec<_>>();
+    if matches.len() == 1 {
+        return matches.first().copied();
+    }
+
+    let mut excerpt_matches = Vec::new();
+    for excerpt in issue["draftExcerpts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let excerpt = excerpt.trim();
+        if excerpt.is_empty() { continue; }
+        let matched = (start..end).filter(|offset| drafts.get(*offset)
+            .and_then(|draft| draft["content"].as_str())
+            .is_some_and(|content| content.contains(excerpt))).collect::<Vec<_>>();
+        if excerpt.chars().count() >= 6 || matched.len() == 1 {
+            excerpt_matches.extend(matched);
+        }
+    }
+    excerpt_matches.sort_unstable();
+    excerpt_matches.dedup();
+    if excerpt_matches.len() == 1 {
+        return excerpt_matches.first().copied();
+    }
+
+    let mut reverse_matches = issue["draftRefs"].as_array().into_iter().flatten()
+        .filter_map(|reference| reference["ref"].as_str())
+        .filter_map(draft_reference)
+        .filter(|offset| (start..end).contains(offset) && references.iter().any(|draft| {
+            draft["index"].as_i64().is_some()
+                && drafts.get(*offset).and_then(|target| target["index"].as_i64()).is_some()
+        }))
+        .collect::<Vec<_>>();
+    reverse_matches.sort_unstable();
+    reverse_matches.dedup();
+    if reverse_matches.len() == 1 {
+        return reverse_matches.first().copied();
+    }
+
+    (end - start == 1 && draft_ref.is_empty()).then_some(start)
 }
 
 pub fn apply_result(
@@ -1295,6 +1371,29 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn batch_issue_reference_resolution_handles_model_variants_and_skips_references() {
+        let drafts = vec![
+            json!({"id":"a","index":70,"title":"第一章标题","content":"本章包含独特逐字摘录内容。"}),
+            json!({"id":"b","index":71,"title":"归乡与旧信","content":"第二章另一段独特摘录。"}),
+            json!({"id":"c","index":72,"title":"对照章节","content":"这段是纯对照章节的内容。"}),
+        ];
+        let references = vec![drafts[2].clone()];
+        let resolve = |issue: Value, start: usize, end: usize| {
+            resolve_batch_issue_offset(&issue, &drafts, &references, start, end, 144)
+        };
+
+        assert_eq!(draft_reference(" [D1] "), Some(0));
+        assert_eq!(draft_reference("[d2]"), Some(1));
+        assert_eq!(resolve(json!({"draftRef":"第214章"}), 0, 2), Some(1));
+        assert_eq!(resolve(json!({"draftRef":"D71"}), 0, 2), Some(1));
+        assert_eq!(resolve(json!({"draftRef":""}), 0, 2), None);
+        assert_eq!(resolve(json!({"draftRef":"错写编号","draftExcerpts":["独特逐字摘录内容"]}), 0, 2), Some(0));
+        assert_eq!(resolve(json!({"draftRef":"D3","draftRefs":[{"ref":"[D2]"}]}), 0, 2), Some(1));
+        assert_eq!(resolve(json!({"draftRef":"D3","draftExcerpts":["纯对照章节的内容"]}), 0, 2), None);
+        assert_eq!(resolve(json!({"draftRef":null}), 1, 2), Some(1));
     }
 
     #[test]
