@@ -10,8 +10,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <TooltipProvider delayDuration={300}>
       <div className="flex min-h-dvh flex-col">
-        <header className="sticky top-0 z-40 border-b bg-background/85 backdrop-blur-sm">
-          <div className="app-titlebar flex h-14 items-center gap-4 px-4 lg:px-6">
+        <header className="sticky top-0 z-40 h-14 border-b bg-background/85 backdrop-blur-sm">
+          <div className="app-titlebar flex h-full items-center gap-4 px-4 lg:px-6">
             <Link
               href="/"
               aria-label="长忆，返回项目库"
