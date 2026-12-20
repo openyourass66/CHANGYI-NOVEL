@@ -298,6 +298,7 @@ export function ContinuationPanel({
         planId: selectedPlan.id,
         profileId,
         lengthMode,
+        chaptersPerRound: guardrails.chaptersPerRound,
         targetChapters: lengthMode === "fixed" ? targetChapters : null,
         maxChaptersPerRun: guardrails.maxChaptersPerRun,
         autoFixMode: guardrails.autoFixMode,
@@ -465,6 +466,13 @@ export function ContinuationPanel({
       ? automationProgress
       : null;
 
+  const hasPendingMigration = Boolean(
+    selectedPlan &&
+      !selectedPlan.legacyMigrated &&
+      ((selectedPlan.creationRequirement ?? creation?.requirement ?? "").trim().length > 0 ||
+        (selectedPlan.summary ?? "").trim().length > 0),
+  );
+
   return (
     <div className="mx-auto w-full max-w-7xl space-y-4 px-4 py-5 lg:px-6">
       <ProjectNav projectId={projectId} />
@@ -497,6 +505,7 @@ export function ContinuationPanel({
         onSaveWork={() => void handleSaveWork()}
         onOpenSettings={() => setSettingsOpen(true)}
         onStartAutoContinue={() => void handleStartAutoContinue()}
+        hasPendingMigration={hasPendingMigration}
         disabled={runActive || busy}
       />
 
@@ -511,6 +520,11 @@ export function ContinuationPanel({
         onResumeRun={() => void resume()}
         onFullArcReview={() => void handleRunCheck(true)}
         onContinueAfterCap={() => void handleStartAutoContinue()}
+        onJumpToDraft={(draftId) => {
+          setFocusDraftId(draftId);
+          setSubTab("drafts");
+        }}
+        onOpenReview={() => setSubTab("review")}
         onDismiss={() => {
           if (automationProgress) setDismissedWorkflowId(automationProgress.id);
         }}
@@ -625,17 +639,21 @@ export function ContinuationPanel({
           projectId={projectId}
           plan={selectedPlan}
           drafts={drafts}
+          chaptersPerRound={guardrails.chaptersPerRound}
           disabled={runActive || busy}
           onPlanUpdated={(updated) =>
             setPlans((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
           }
           onGenerateOutline={(opts) => void handleGenerateOutline(opts)}
+          onOpenSettings={() => setSettingsOpen(true)}
         />
       ) : (
         <ContinuationReviewView
           key={selectedPlan.id}
           projectId={projectId}
           planId={selectedPlan.id}
+          arcProgress={selectedPlan.arcProgress}
+          planDone={selectedPlan.status === "done"}
           drafts={drafts}
           issues={issues}
           branchMemories={branchMemories}
@@ -650,6 +668,7 @@ export function ContinuationPanel({
             setFocusDraftId(draftId);
             setSubTab("drafts");
           }}
+          onOpenSettings={() => setSettingsOpen(true)}
           onRefresh={() => setReloadKey((k) => k + 1)}
         />
       )}

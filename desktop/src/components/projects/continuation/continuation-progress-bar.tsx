@@ -1,6 +1,7 @@
 "use client";
 
-import { AlertTriangle, CheckCircle2, Pause, Play, Sparkles, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FileWarning, Pause, Play, ShieldAlert, Sparkles, X } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { taskLabels, workflowProgress } from "@/workflow-progress";
 import type { AutomaticContinuationProgress } from "@/lib/continuation-view";
@@ -16,6 +17,8 @@ export function ContinuationProgressBar({
   onResumeRun,
   onFullArcReview,
   onContinueAfterCap,
+  onJumpToDraft,
+  onOpenReview,
   onDismiss,
 }: {
   workflow?: AutomaticContinuationProgress | null;
@@ -27,6 +30,8 @@ export function ContinuationProgressBar({
   onResumeRun?: () => void;
   onFullArcReview?: () => void;
   onContinueAfterCap?: () => void;
+  onJumpToDraft?: (draftId: string) => void;
+  onOpenReview?: () => void;
   onDismiss?: () => void;
 }) {
   const showWorkflow =
@@ -53,6 +58,8 @@ export function ContinuationProgressBar({
   if (showWorkflow && workflow) {
     const isRunning = workflow.status === "running";
     const isPaused = workflow.status === "paused";
+    const isConflictPaused = isPaused && workflow.pauseReason === "unresolved_conflict";
+    const conflicts = workflow.conflictDetails ?? [];
     const isFailed = workflow.status === "failed" || workflow.status === "stalled";
     const isDone = workflow.status === "done";
     const progress = workflowProgress({ ...workflow, kind: "continue" });
@@ -66,21 +73,27 @@ export function ContinuationProgressBar({
 
     const title = isRunning
       ? saving ? "正在保存到作品库" : `${roundPrefix}${taskName}进行中${detail}`
-      : isPaused
-        ? `自动续写已暂停，已保留 ${workflow.generatedInRun ?? 0} 章进度`
-        : isDone && workflow.stopReason === "safety_cap"
-          ? `已达单次安全上限（${workflow.maxChaptersPerRun ?? 30} 章）并保存断点`
-          : isDone && workflow.stopReason === "concluded"
-            ? "本篇已按蓝图自然收束并保存"
-            : workflow.status === "stalled"
-              ? "自动续写已中断，可从断点继续"
-              : `自动续写暂停：${run?.error ?? "发生错误，可重试未完成部分"}`;
+      : isConflictPaused
+        ? `自动修订并复查后仍有 ${conflicts.length || 1} 处实质冲突，已暂停续写`
+        : isPaused
+          ? `自动续写已暂停，已保留 ${workflow.generatedInRun ?? 0} 章进度`
+          : isDone && workflow.stopReason === "safety_cap"
+            ? `已达单次运行上限（${workflow.maxChaptersPerRun ?? 30} 章）并保留进度`
+            : isDone && workflow.stopReason === "concluded"
+              ? "本篇已通过全篇通查并自动完结"
+              : workflow.status === "stalled"
+                ? "自动续写已中断，可从断点继续"
+                : `自动续写暂停：${run?.error ?? "发生错误，可重试未完成部分"}`;
 
     return (
       <div
         role="status"
         aria-live="polite"
-        className="rounded-xl border bg-card px-4 py-3 shadow-xs"
+        className={
+          isConflictPaused
+            ? "space-y-3 rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-3 shadow-xs"
+            : "rounded-xl border bg-card px-4 py-3 shadow-xs"
+        }
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -88,6 +101,8 @@ export function ContinuationProgressBar({
               <span className="size-2.5 shrink-0 animate-pulse rounded-full bg-primary" />
             ) : isDone ? (
               <CheckCircle2 className="size-4 shrink-0 text-success" />
+            ) : isConflictPaused ? (
+              <ShieldAlert className="size-4 shrink-0 text-destructive" />
             ) : (
               <AlertTriangle className="size-4 shrink-0 text-destructive" />
             )}
@@ -119,10 +134,16 @@ export function ContinuationProgressBar({
                 暂停并保留进度
               </Button>
             )}
+            {isConflictPaused && onOpenReview && (
+              <Button variant="outline" size="sm" onClick={onOpenReview}>
+                <FileWarning className="size-3.5" />
+                查看审查详情
+              </Button>
+            )}
             {(isPaused || isFailed) && onResumeWorkflow && (
               <Button size="sm" disabled={busy} onClick={onResumeWorkflow}>
                 <Play className="size-3.5" />
-                断点续跑
+                {isConflictPaused ? "处理后继续" : "断点续跑"}
               </Button>
             )}
             {isDone && workflow.stopReason === "safety_cap" && onContinueAfterCap && (
@@ -134,7 +155,7 @@ export function ContinuationProgressBar({
             {isDone && workflow.stopReason === "concluded" && onFullArcReview && (
               <Button size="sm" variant="outline" disabled={busy} onClick={onFullArcReview}>
                 <Sparkles className="size-3.5" />
-                发起全篇通查
+                重新全篇通查
               </Button>
             )}
             {!isRunning && onDismiss && (
@@ -144,6 +165,58 @@ export function ContinuationProgressBar({
             )}
           </div>
         </div>
+
+        {/* Structured Conflict Details when paused due to unresolved_conflict */}
+        {isConflictPaused && conflicts.length > 0 && (
+          <div className="space-y-2 border-t border-destructive/20 pt-2.5">
+            {conflicts.slice(0, 4).map((c) => (
+              <div
+                key={c.issueId}
+                className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-destructive/25 bg-background p-2.5 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold text-foreground">
+                      第 {c.chapterNumber} 章 · {c.chapterTitle || "未命名章节"}
+                    </span>
+                    <Badge
+                      variant="outline"
+                      className="h-4 border-destructive/40 bg-destructive/10 px-1.5 text-[10px] text-destructive"
+                    >
+                      {c.category}
+                    </Badge>
+                    {c.targetRef && (
+                      <span className="text-[11px] text-muted-foreground">
+                        涉及：{c.targetRef}
+                      </span>
+                    )}
+                  </div>
+                  <p className="leading-relaxed text-foreground">{c.description}</p>
+                  {c.excerpt && (
+                    <p className="border-l-2 border-destructive/30 pl-2 text-[11px] text-muted-foreground">
+                      正文证据：{c.excerpt}
+                    </p>
+                  )}
+                </div>
+                {onJumpToDraft && c.draftId && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 shrink-0 px-2 text-xs"
+                    onClick={() => onJumpToDraft(c.draftId)}
+                  >
+                    去正文修改
+                  </Button>
+                )}
+              </div>
+            ))}
+            {conflicts.length > 4 && (
+              <p className="text-[11px] text-muted-foreground">
+                还有 {conflicts.length - 4} 处冲突，点击「查看审查详情」查看全部。
+              </p>
+            )}
+          </div>
+        )}
       </div>
     );
   }

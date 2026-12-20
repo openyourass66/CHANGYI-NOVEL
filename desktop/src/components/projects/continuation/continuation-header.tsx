@@ -3,36 +3,46 @@
 import { Link } from "react-router-dom";
 import {
   BookOpen,
+  Check,
+  ChevronsUpDown,
+  Compass,
+  ExternalLink,
   History,
   Loader2,
-  MoreHorizontal,
   Play,
   Plus,
   Save,
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { ProjectFork, type ForkOrigin } from "@/components/projects/project-fork";
 import type { ChapterSummary } from "@/lib/chapters-view";
-import type { ContinuationPlanView } from "@/lib/continuation-view";
+import type { ContinuationPlanView, PlanStatus } from "@/lib/continuation-view";
 import { cn } from "@/lib/utils";
 
 export type WorkbenchSubTab = "drafts" | "outline" | "review";
+
+function planStatusDot(status: PlanStatus) {
+  if (status === "done") return "bg-emerald-500";
+  if (status === "active") return "bg-primary";
+  return "bg-muted-foreground/50";
+}
+
+function planStatusShortLabel(status: PlanStatus) {
+  if (status === "done") return "已完结";
+  if (status === "active") return "进行中";
+  return "候选";
+}
 
 export function ContinuationHeader({
   projectId,
@@ -60,6 +70,7 @@ export function ContinuationHeader({
   onSaveWork,
   onOpenSettings,
   onStartAutoContinue,
+  hasPendingMigration = false,
   disabled,
 }: {
   projectId: string;
@@ -87,6 +98,7 @@ export function ContinuationHeader({
   onSaveWork: () => void;
   onOpenSettings: () => void;
   onStartAutoContinue: () => void;
+  hasPendingMigration?: boolean;
   disabled: boolean;
 }) {
   const activePlans = plans.filter((p) => !p.isBranch);
@@ -98,87 +110,180 @@ export function ContinuationHeader({
 
   return (
     <div className="space-y-3 border-b pb-3">
-      {/* Row 1: Clean Title + Direction + Only 3 Primary Controls */}
+      {/* Row 1: Breadcrumb Title + Rich Direction Switcher + Primary Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="truncate text-lg font-semibold tracking-tight">
-                {projectName}
-              </h1>
-              {activePlans.length > 0 && (
-                <Select
-                  value={selectedPlan?.id ?? ""}
-                  onValueChange={onSelectPlan}
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="max-w-xs truncate text-lg font-semibold tracking-tight text-foreground">
+              {projectName}
+            </h1>
+
+            <span className="select-none text-base font-light text-muted-foreground/40" aria-hidden="true">
+              /
+            </span>
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
                   disabled={disabled}
+                  aria-label="选择当前方向"
+                  className={cn(
+                    "group inline-flex h-8 max-w-full cursor-pointer items-center gap-2 rounded-lg border border-border/75 bg-muted/40 px-2.5 text-left text-xs transition-all",
+                    "hover:border-border hover:bg-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1",
+                    "disabled:pointer-events-none disabled:opacity-50",
+                  )}
                 >
-                  <SelectTrigger
-                    className="h-8 max-w-52 text-xs font-medium"
-                    aria-label="选择当前方向"
-                  >
-                    <SelectValue placeholder="选择方向" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {activePlans.map((plan) => (
-                      <SelectItem key={plan.id} value={plan.id}>
-                        {plan.direction}
-                      </SelectItem>
-                    ))}
-                    {selectedPlan?.isBranch && (
-                      <SelectItem value={selectedPlan.id}>
-                        [历史分支] {selectedPlan.direction}
-                      </SelectItem>
-                    )}
-                  </SelectContent>
-                </Select>
-              )}
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label="更多方向操作"
-                    disabled={disabled}
-                  >
-                    <MoreHorizontal className="size-4" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start">
-                  <DropdownMenuItem onSelect={onNewDirection}>
-                    <Plus className="size-4" />
-                    新建自定义方向
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    disabled={!hasProfile}
-                    onSelect={onGenerateDirections}
-                  >
-                    <Sparkles className="size-4" />
-                    AI 推荐候选方向
-                  </DropdownMenuItem>
-                  {historyCount > 0 && (
+                  {selectedPlan ? (
                     <>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem onSelect={onToggleHistory}>
-                        <History className="size-4" />
-                        {showHistory ? "收起历史分支" : `查看历史分支（${historyCount}）`}
-                      </DropdownMenuItem>
+                      <span
+                        className={cn(
+                          "size-2 shrink-0 rounded-full ring-2 ring-background",
+                          planStatusDot(selectedPlan.status),
+                        )}
+                        aria-hidden="true"
+                      />
+                      <span className="max-w-44 truncate font-medium text-foreground sm:max-w-56">
+                        {selectedPlan.isBranch ? `[历史] ${selectedPlan.direction}` : selectedPlan.direction}
+                      </span>
+                      <span className="hidden shrink-0 rounded-md bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground ring-1 ring-border/50 sm:inline-block">
+                        {selectedPlan.status === "done"
+                          ? "已完结"
+                          : `${selectedPlan.draftCount} 章`}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Compass className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="font-medium text-muted-foreground">选择或新建方向</span>
                     </>
                   )}
-                  {origin?.sourceExists && (
-                    <>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem asChild>
-                        <Link to={`/projects/${origin.sourceProjectId}/continuation`}>
-                          查看原项目
-                        </Link>
-                      </DropdownMenuItem>
-                    </>
-                  )}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
-            <p className="text-xs text-muted-foreground">{subtitle}</p>
+                  <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-foreground" />
+                </button>
+              </DropdownMenuTrigger>
+
+              <DropdownMenuContent align="start" sideOffset={6} className="w-80 p-1.5">
+                <DropdownMenuLabel className="flex items-center justify-between px-2 py-1.5 text-[11px] font-medium text-muted-foreground">
+                  <span>续写方向</span>
+                  <span className="font-mono">{activePlans.length} 个</span>
+                </DropdownMenuLabel>
+
+                {activePlans.length === 0 ? (
+                  <div className="px-2.5 py-3 text-center text-xs text-muted-foreground">
+                    暂无续写方向，点击下方新建或让 AI 推荐
+                  </div>
+                ) : (
+                  <div className="max-h-64 space-y-0.5 overflow-y-auto">
+                    {activePlans.map((plan) => {
+                      const isSelected = selectedPlan?.id === plan.id;
+                      const pendingGoals = plan.arcProgress?.pendingGoals?.length ?? 0;
+                      const dirItemsCount = plan.directionItems?.length ?? 0;
+                      return (
+                        <DropdownMenuItem
+                          key={plan.id}
+                          onSelect={() => onSelectPlan(plan.id)}
+                          className={cn(
+                            "flex cursor-pointer items-start gap-2.5 rounded-md px-2.5 py-2",
+                            isSelected && "bg-accent/70",
+                          )}
+                        >
+                          <span
+                            className={cn(
+                              "mt-1.5 size-2 shrink-0 rounded-full",
+                              planStatusDot(plan.status),
+                            )}
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-xs font-medium text-foreground">
+                                {plan.direction}
+                              </span>
+                              {isSelected && (
+                                <Check className="size-3.5 shrink-0 text-primary" />
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                              <span>{planStatusShortLabel(plan.status)}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono">{plan.draftCount} 章正文</span>
+                              {dirItemsCount > 0 && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{dirItemsCount} 条方向</span>
+                                </>
+                              )}
+                              {pendingGoals > 0 && plan.status !== "done" && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-amber-600 dark:text-amber-400">
+                                    待完成 {pendingGoals} 项
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {selectedPlan?.isBranch && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                      当前查看的历史分支
+                    </DropdownMenuLabel>
+                    <DropdownMenuItem
+                      onSelect={() => onSelectPlan(selectedPlan.id)}
+                      className="flex items-center justify-between gap-2 rounded-md bg-accent/50 px-2.5 py-2 text-xs"
+                    >
+                      <span className="truncate font-medium">{selectedPlan.direction}</span>
+                      <Badge variant="secondary" className="shrink-0 text-[10px]">
+                        历史分支
+                      </Badge>
+                    </DropdownMenuItem>
+                  </>
+                )}
+
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={onNewDirection} className="cursor-pointer text-xs">
+                  <Plus className="size-3.5" />
+                  新建自定义方向
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  disabled={!hasProfile}
+                  onSelect={onGenerateDirections}
+                  className="cursor-pointer text-xs"
+                >
+                  <Sparkles className="size-3.5" />
+                  AI 推荐候选方向
+                </DropdownMenuItem>
+                {historyCount > 0 && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onSelect={onToggleHistory} className="cursor-pointer text-xs">
+                      <History className="size-3.5" />
+                      {showHistory ? "收起历史分支" : `查看历史分支（${historyCount}）`}
+                    </DropdownMenuItem>
+                  </>
+                )}
+                {origin?.sourceExists && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem asChild className="cursor-pointer text-xs">
+                      <Link to={`/projects/${origin.sourceProjectId}/continuation`}>
+                        <ExternalLink className="size-3.5" />
+                        查看原项目
+                      </Link>
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
+          <p className="text-xs text-muted-foreground">{subtitle}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -195,9 +300,16 @@ export function ContinuationHeader({
             size="sm"
             onClick={onOpenSettings}
             aria-label="打开创作设置"
+            className="relative"
           >
             <SlidersHorizontal className="size-3.5" />
             创作设置
+            {hasPendingMigration && (
+              <span
+                className="ml-0.5 size-1.5 rounded-full bg-amber-500"
+                title="有旧版红线或蓝图可预览拆分迁移"
+              />
+            )}
           </Button>
           {savedWorkId && (
             <Button asChild variant="outline" size="sm">
@@ -239,7 +351,7 @@ export function ContinuationHeader({
           aria-selected={subTab === "drafts"}
           onClick={() => onSubTabChange("drafts")}
           className={cn(
-            "border-b-2 pb-1.5 transition-colors",
+            "cursor-pointer border-b-2 pb-1.5 transition-colors",
             subTab === "drafts"
               ? "border-primary font-semibold text-foreground"
               : "border-transparent text-muted-foreground hover:text-foreground",
@@ -257,13 +369,13 @@ export function ContinuationHeader({
           aria-selected={subTab === "outline"}
           onClick={() => onSubTabChange("outline")}
           className={cn(
-            "border-b-2 pb-1.5 transition-colors",
+            "cursor-pointer border-b-2 pb-1.5 transition-colors",
             subTab === "outline"
               ? "border-primary font-semibold text-foreground"
               : "border-transparent text-muted-foreground hover:text-foreground",
           )}
         >
-          章纲规划 <span className="font-mono text-xs opacity-70">{outlineCount}章</span>
+          章纲与进度 <span className="font-mono text-xs opacity-70">{outlineCount}章</span>
         </button>
 
         <button
@@ -272,7 +384,7 @@ export function ContinuationHeader({
           aria-selected={subTab === "review"}
           onClick={() => onSubTabChange("review")}
           className={cn(
-            "flex items-center gap-1.5 border-b-2 pb-1.5 transition-colors",
+            "flex cursor-pointer items-center gap-1.5 border-b-2 pb-1.5 transition-colors",
             subTab === "review"
               ? "border-primary font-semibold text-foreground"
               : "border-transparent text-muted-foreground hover:text-foreground",

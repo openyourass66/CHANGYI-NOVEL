@@ -1684,8 +1684,127 @@ fn rolling_round(first: usize, count: usize, status: &str) -> Vec<Value> {
         })
     }));
     outputs.push(json!({"issues":[]}));
-    outputs.push(json!({"summary":format!("本卷沉淀标记{first}"),"items":[]}));
+    outputs.push(json!({"summary":format!("本卷沉淀标记{first}"),"items":[],
+        "concluded":status == "concluding","pendingGoals":[]}));
     outputs
+}
+
+#[test]
+fn structured_creation_settings_preview_and_round_trip() {
+    let mut f = Fixture::new();
+    let project = f.create();
+    let base = format!("/api/projects/{project}");
+    let creation = format!("{base}/creation");
+    let plans = format!("{base}/plans");
+    let requirement = "禁止改写结局；必须保留旧城。\n参照原著钟楼\n文风克制";
+    let summary = "主题：归乡\n1. 起点：旧城\n2. 必写见面\n收束：接回主线";
+    assert_eq!(f.request("GET", &creation, Value::Null).unwrap()["creation"]["chaptersPerRound"], 4);
+    let saved = f.request("PATCH", &creation, json!({
+        "chaptersPerRound":3, "requirement":requirement,
+        "requirementItems":[
+            {"id":"one","kind":"redline","content":"禁止改写结局","strength":"reference"},
+            {"id":"two","kind":"source_reference","content":"钟楼","strength":"hard"},
+            {"id":"three","kind":"custom","content":"保留路标","strength":"hard"},
+            {"id":"four","kind":"custom","content":"参考手稿"}
+        ]
+    })).unwrap()["creation"].clone();
+    assert!(f.request("PATCH", &creation, json!({"chaptersPerRound":11})).is_err());
+    for (index, strength) in ["hard", "reference", "hard", "reference"].into_iter().enumerate() {
+        assert_eq!(saved["requirementItems"][index]["strength"], strength);
+    }
+    let plan = f.request("POST", &plans, json!({"summary":summary})).unwrap()["plan"].clone();
+    assert_eq!(plan["requirementItems"], saved["requirementItems"]);
+    assert!(plan["arcProgress"].is_null());
+    assert!(plan.get("requirementItemsJson").is_none());
+    let path = format!("{plans}/{}", plan["id"].as_str().unwrap());
+    let preview = f.request("POST", &format!("{path}/migration-preview"), Value::Null).unwrap();
+    assert_eq!(preview["legacyRequirement"], requirement);
+    assert_eq!(preview["legacySummary"], summary);
+    let kinds = |field: &str| preview[field].as_array().unwrap().iter()
+        .map(|item| item["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(kinds("requirementCandidates"), ["redline","must_preserve","source_reference","style_preference"]);
+    assert_eq!(kinds("directionCandidates"), ["theme","starting_point","must_write","closing_goal"]);
+    assert_eq!(f.request("GET", &path, Value::Null).unwrap()["plan"], plan);
+    let edited = f.request("PATCH", &creation, json!({
+        "legacyRequirementMigrated":true, "plan":{"id":plan["id"],"version":plan["version"],
+        "directionItems":preview["directionCandidates"],"legacyMigrated":true}
+    })).unwrap();
+    assert_eq!(edited["plan"]["summary"], summary);
+    assert_eq!(edited["plan"]["creationRequirement"], requirement);
+    assert_eq!(edited["plan"]["directionItems"][2]["strength"], "hard");
+    assert_eq!(edited["plan"]["legacyMigrated"], true);
+    assert_eq!(edited["creation"]["legacyRequirementMigrated"], true);
+    let exported = f.request("GET", &format!("{base}/export"), Value::Null).unwrap();
+    let backup: Value = serde_json::from_str(exported["text"].as_str().unwrap()).unwrap();
+    let restored = f.request("POST", "/api/projects/restore", backup).unwrap();
+    let restored = restored["project"]["id"].as_str().unwrap();
+    let settings = f.request("GET", &format!("/api/projects/{restored}/creation"), Value::Null).unwrap();
+    assert_eq!(settings["creation"]["chaptersPerRound"], 3);
+    assert_eq!(settings["creation"]["requirementItems"], saved["requirementItems"]);
+    let plans = f.request("GET", &format!("/api/projects/{restored}/plans"), Value::Null).unwrap();
+    assert_eq!(plans["plans"][0]["directionItems"], edited["plan"]["directionItems"]);
+    assert_eq!(plans["plans"][0]["legacyMigrated"], true);
+}
+
+#[test]
+fn rolling_residual_conflict_pauses_before_memory() {
+    let issue = |excerpt| json!({"issues":[{"draftRef":"D1","category":"设定","severity":"error",
+        "description":"违反硬要求","draftExcerpts":[excerpt],"memoryRefs":["M1"],"draftRefs":[]}]});
+    let mut outputs = rolling_round(1, 1, "concluding");
+    outputs.truncate(2);
+    outputs.push(issue("正文证据1"));
+    outputs.push(automation_draft("修订后"));
+    outputs.push(issue("主角沿着故乡的石板路"));
+    let (address, server) = automation_mock(outputs);
+    let (mut f, project, plan, profile) = rolling_fixture(&address);
+    f.request("PATCH", &format!("/api/projects/{project}/plans/{plan}"), json!({
+        "requirementItems":[{"id":"red","kind":"redline","content":"不得改写城门设定"}]
+    })).unwrap();
+    let started = f.request("POST", &format!("/api/projects/{project}/workflows"), json!({
+        "kind":"continue","planId":plan,"profileId":profile,"chaptersPerRound":1,
+    })).unwrap();
+    let paused = wait_workflow(&mut f, started["workflowId"].as_str().unwrap(), "paused");
+    assert_eq!(paused["pauseReason"], "unresolved_conflict");
+    assert_eq!(paused["chaptersPerRound"], 1);
+    assert_eq!(paused["conflictDetails"][0]["chapterTitle"], "修订后");
+    assert_eq!(paused["conflictDetails"][0]["excerpt"], "主角沿着故乡的石板路");
+    assert!(paused["conflictDetails"][0]["chapterNumber"].as_i64().unwrap() > 0);
+    assert_eq!(paused["plan"]["arcProgress"]["completedNodes"], json!([]));
+    assert!(paused["workId"].is_null());
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[4].contains("不得改写城门设定"));
+}
+
+#[test]
+fn rolling_full_arc_gaps_continue_from_actual_progress() {
+    let mut outputs = rolling_round(1, 2, "concluding");
+    outputs[4]["concluded"] = json!(false);
+    outputs[4]["pendingGoals"] = json!([{"title":"确认归乡结局"}]);
+    outputs.extend(rolling_round(3, 2, "concluding"));
+    outputs.push(json!({"issues":[],"missingGoals":[{"title":"回收钟楼伏笔"}]}));
+    outputs.extend(rolling_round(5, 1, "concluding"));
+    outputs.extend((0..2).map(|_| json!({"issues":[],"missingGoals":[]})));
+    let (address, server) = automation_mock(outputs);
+    let (mut f, project, plan, profile) = rolling_fixture(&address);
+    f.request("PATCH", &format!("/api/projects/{project}/creation"), json!({"chaptersPerRound":2})).unwrap();
+    let started = f.request("POST", &format!("/api/projects/{project}/workflows"), json!({
+        "kind":"continue","planId":plan,"profileId":profile,"maxChaptersPerRun":6
+    })).unwrap();
+    let done = wait_workflow(&mut f, started["workflowId"].as_str().unwrap(), "done");
+    assert_eq!(done["chaptersPerRound"], 2);
+    assert_eq!(done["stopReason"], "concluded");
+    assert_eq!(done["plan"]["status"], "done");
+    assert_eq!(done["plan"]["draftCount"], 5);
+    assert_eq!(done["plan"]["arcProgress"]["lastRound"], 3);
+    assert_eq!(done["plan"]["arcProgress"]["pendingGoals"], json!([]));
+    let first = done["plan"]["firstChapterNumber"].as_i64().unwrap();
+    assert_eq!(done["plan"]["arcProgress"]["completedNodes"][2]["chapterNumbers"], json!([first + 4]));
+    assert_eq!(done["taskRuns"]["full-arc-check"]["status"], "done");
+    assert!(done["workId"].is_string());
+    let requests = server.join().unwrap();
+    assert!(requests[5].contains("确认归乡结局"));
+    assert!(requests[11].contains("回收钟楼伏笔"));
 }
 
 #[test]
@@ -1705,7 +1824,7 @@ fn rolling_fixed_uses_two_rounds_and_previews_request_budget() {
     f.request("PATCH", &format!("/api/projects/{project}/creation"),
         json!({"targetDraftChars":2600})).unwrap();
     let body = json!({"kind":"continue","profileId":profile,"planId":plan,"lengthMode":"fixed",
-        "targetChapters":8,"maxChaptersPerRun":2,"autoFixMode":"none","stageNote":"从密室开始追查"});
+        "targetChapters":8,"maxChaptersPerRun":8,"autoFixMode":"none","stageNote":"从密室开始追查"});
     let endpoint = format!("/api/projects/{project}/workflows");
     let estimate = f
         .request("POST", &format!("{endpoint}/estimate"), body.clone())
@@ -1715,7 +1834,7 @@ fn rolling_fixed_uses_two_rounds_and_previews_request_budget() {
     assert_eq!(estimate["estimatedRounds"], 2);
     assert_eq!(estimate["preview"]["requestCount"], 14);
     assert_eq!(estimate["targetChapters"], 8);
-    assert_eq!(estimate["maxChaptersPerRun"], 2);
+    assert_eq!(estimate["maxChaptersPerRun"], 8);
     assert!(estimate["legacyRequestsEstimate"].as_u64().unwrap() > 14);
     let started = f.request("POST", &endpoint, body).unwrap();
     arrived_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
@@ -1753,7 +1872,7 @@ fn rolling_fixed_uses_two_rounds_and_previews_request_budget() {
         assert!(requests[index].contains("每章红线标记"));
         assert!(requests[index].contains("文风标记"));
         assert!(requests[index].contains("2600"));
-        assert!(!requests[index].contains("完整方向蓝图标记"));
+        assert!(requests[index].contains("完整方向蓝图标记"));
         assert!(request_prompt_chars(&requests[index]) <= 12_000);
     }
     assert!(requests[8].contains("正文证据4"));
@@ -1765,18 +1884,24 @@ fn rolling_auto_arc_stops_at_cap_and_a_new_run_continues_the_plan() {
     let mut outputs = rolling_round(1, 5, "continuing");
     outputs.extend(rolling_round(6, 4, "continuing"));
     outputs.extend(rolling_round(10, 4, "concluding"));
+    outputs.extend((0..4).map(|_| json!({"issues":[],"missingGoals":[]})));
     let (address, server) = automation_mock(outputs);
     let (mut f, project, plan, profile) = rolling_fixture(&address);
     let endpoint = format!("/api/projects/{project}/workflows");
-    let mut body = json!({"kind":"continue","profileId":profile,"planId":plan,"maxChaptersPerRun":5});
+    let mut body = json!({"kind":"continue","profileId":profile,"planId":plan,"maxChaptersPerRun":5,"chaptersPerRound":5});
     let first = f.request("POST", &endpoint, body.clone()).unwrap();
-    let capped = wait_workflow(&mut f, first["workflowId"].as_str().unwrap(), "done");
+    let capped = wait_workflow(&mut f, first["workflowId"].as_str().unwrap(), "paused");
     assert_eq!(capped["lengthMode"], "auto_arc");
     assert_eq!(capped["generatedInRun"], 5);
     assert_eq!(capped["arcStatus"], "continuing");
     assert_eq!(capped["stopReason"], "safety_cap");
-    assert!(capped["workId"].is_string());
-    let work_id = capped["workId"].as_str().unwrap();
+    assert!(capped["workId"].is_null());
+    assert_eq!(capped["plan"]["status"], "active");
+    changyi_desktop::works::backfill(&f.db).unwrap();
+    assert_eq!(f.request("GET", "/api/works", Value::Null).unwrap()["works"], json!([]));
+    let snapshot = f.request("POST", "/api/works/from-plan",
+        json!({"projectId":project,"planId":plan})).unwrap();
+    let work_id = snapshot["work"]["id"].as_str().unwrap();
     let work_path = format!("/api/works/{work_id}");
     let merge_path = format!("{work_path}/merge");
     let preview_path = format!("{work_path}/merge-preview");
@@ -1789,6 +1914,7 @@ fn rolling_auto_arc_stops_at_cap_and_a_new_run_continues_the_plan() {
     f.request("PATCH", &format!("/api/chapters/{}", chapter["id"].as_str().unwrap()),
         json!({"rawTitle":"人工校对的标题"})).unwrap();
     body["maxChaptersPerRun"] = json!(10);
+    body["chaptersPerRound"] = json!(4);
     let second = f.request("POST", &endpoint, body).unwrap();
     let continued = wait_workflow(&mut f, second["workflowId"].as_str().unwrap(), "done");
     assert_eq!(continued["stopReason"], "concluded");
@@ -1796,7 +1922,8 @@ fn rolling_auto_arc_stops_at_cap_and_a_new_run_continues_the_plan() {
     assert_eq!(continued["generatedInRun"], 8);
     assert_eq!(continued["plan"]["draftCount"], 13);
     assert_eq!(continued["round"], 3);
-    assert_eq!(continued["workId"], capped["workId"]);
+    assert_eq!(continued["workId"], work_id);
+    assert_eq!(continued["plan"]["status"], "done");
     let works = f.request("GET", "/api/works", Value::Null).unwrap();
     assert_eq!(works["works"].as_array().unwrap().len(), 1);
     assert_eq!(works["works"][0]["mergedChapterCount"], 5);
@@ -1820,7 +1947,7 @@ fn rolling_auto_arc_stops_at_cap_and_a_new_run_continues_the_plan() {
     assert_eq!(originals_after["chapters"][1]["id"], chapter["id"]);
     assert_eq!(originals_after["chapters"][1]["rawTitle"], "人工校对的标题");
     let saved = f.request("POST", "/api/works/from-plan", json!({"projectId":project,"planId":plan})).unwrap();
-    assert_eq!(saved["work"]["id"], capped["workId"]);
+    assert_eq!(saved["work"]["id"], work_id);
     assert_eq!(saved["addedChapters"], 0);
     let requests = server.join().unwrap();
     assert!(requests[8].contains("本卷沉淀标记1"));
@@ -1866,6 +1993,7 @@ fn rolling_pause_resumes_the_first_unfinished_draft() {
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let mut outputs = rolling_round(1, 4, "concluding");
     outputs.insert(2, outputs[2].clone());
+    outputs.push(json!({"issues":[],"missingGoals":[]}));
     let (address, server) = automation_mock_with_hook(outputs, move |request| {
         if request == 3 {
             arrived_tx.send(()).unwrap();
@@ -1931,7 +2059,7 @@ fn rolling_pause_resumes_the_first_unfinished_draft() {
         first
     );
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 8);
+    assert_eq!(requests.len(), 9);
     assert_eq!(
         request_prompt_chars(&requests[2]),
         request_prompt_chars(&requests[3])
@@ -2057,7 +2185,8 @@ fn rolling_batch_guard_revises_errors_and_sends_only_one_memory_request() {
     ]});
     let corrected = json!({"title":"线索 1","content":format!("已改正的证据。{}", "他记下当日所见，继续寻找线索。".repeat(60))});
     outputs.insert(6, corrected);
-    outputs[7] = json!({"summary":"新一卷因果节点","items":[{"category":"timeline","key":"turn","title":"追查推进","content":"线索指向旧城。","state":"open"}]});
+    outputs.insert(7, json!({"issues":[]}));
+    outputs[8] = json!({"summary":"新一卷因果节点","items":[{"category":"timeline","key":"turn","title":"追查推进","content":"线索指向旧城。","state":"open"}]});
     let (address, server) = automation_mock(outputs);
     let (mut f, project, plan, profile) = rolling_fixture(&address);
     let endpoint = format!("/api/projects/{project}/workflows");
@@ -2099,13 +2228,14 @@ fn rolling_batch_guard_revises_errors_and_sends_only_one_memory_request() {
     .unwrap();
     assert_eq!(memory["content"], "线索指向旧城。");
     let batched = server.join().unwrap();
-    assert_eq!(batched.len(), 8);
-    assert!(batched[7].contains("已改正的证据"));
+    assert_eq!(batched.len(), 9);
+    assert!(batched[8].contains("已改正的证据"));
 
     let mut outputs = rolling_round(1, 4, "continuing");
     outputs.truncate(5);
     outputs.extend((0..4).map(|_| json!({"issues":[]})));
     outputs.extend((0..4).map(|_| json!({"items":[]})));
+    outputs.push(json!({"summary":"本轮推进追查","items":[]}));
     let (address, server) = automation_mock(outputs);
     let (mut f, project, plan, profile) = rolling_fixture(&address);
     let started = f
@@ -2120,7 +2250,7 @@ fn rolling_batch_guard_revises_errors_and_sends_only_one_memory_request() {
         .unwrap();
     wait_workflow(&mut f, started["workflowId"].as_str().unwrap(), "done");
     let per_chapter = server.join().unwrap();
-    assert_eq!(per_chapter.len(), 13);
+    assert_eq!(per_chapter.len(), 14);
     let prompt_units = |requests: &[String]| {
         requests
             .iter()
@@ -2194,6 +2324,7 @@ fn automatic_continuation_retries_only_missing_work_and_keeps_draft_memory_pendi
         json!({"issues":[]}),
         json!({"items":[{"category":"chapter-note","key":"","title":"","content":"主角出发寻找同伴。"}]}),
         json!({"items":[{"category":"chapter-note","key":"","title":"","content":"主角和同伴归来。"}]}),
+        json!({"summary":"本轮情节已推进","items":[]}),
     ]);
     let mut f = Fixture::new();
     f.request(
@@ -2301,7 +2432,7 @@ fn automatic_continuation_retries_only_missing_work_and_keeps_draft_memory_pendi
     assert_eq!(again["alreadyMerged"], true);
     assert_eq!(f.request("GET", &format!("/api/projects/{p}/chapters"), Value::Null).unwrap()["chapters"].as_array().unwrap().len(), 3);
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 10);
     assert!(requests[0].contains("正好 2 章"));
 }
 
@@ -2326,6 +2457,7 @@ fn automatic_continuation_fixes_continuity_issues_rechecks_and_auto_accepts_memo
         // 8-9. draft-memory chapter 1 & 2 (auto-accepted by default)
         json!({"items":[{"category":"character","key":"林舟武器","title":"林舟武器","content":"林舟手持长剑入城。","state":"open"}]}),
         json!({"items":[{"category":"thread","key":"城东密议","title":"城东密议","content":"林舟与苏青在客栈商议对策。","state":"open"}]}),
+        json!({"summary":"本轮情节已推进","items":[]}),
     ]);
     let mut f = Fixture::new();
     let p = f.create();
@@ -2397,7 +2529,7 @@ fn automatic_continuation_fixes_continuity_issues_rechecks_and_auto_accepts_memo
         .unwrap()
         .contains("林舟手持长剑踏入城门"));
     let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 10);
 }
 
 fn merge_fixture() -> (Fixture, String, String, String) {

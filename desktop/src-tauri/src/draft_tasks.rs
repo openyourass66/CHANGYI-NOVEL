@@ -20,7 +20,7 @@ fn strings(value: &Value, field: &str, limit: usize) -> Vec<String> {
         .collect()
 }
 
-fn scoped_drafts(
+pub(crate) fn scoped_drafts(
     db: &Connection,
     project_id: &str,
     plan_id: &str,
@@ -39,6 +39,11 @@ fn scoped_drafts(
     query(db,
         "SELECT * FROM DraftChapter WHERE projectId=? AND planId=? AND (? IS NULL OR \"index\">=?) AND (? IS NULL OR \"index\"<=?) ORDER BY \"index\"",
         &[json!(project_id), json!(plan_id), json!(min), json!(min), json!(max), json!(max)])
+}
+
+fn plan_version(db: &Connection, project: &str, plan: &str) -> Result<Value> {
+    Ok(one(db, "SELECT version FROM ContinuationPlan WHERE projectId=? AND id=?",
+        &[json!(project), json!(plan)])?["version"].clone())
 }
 
 fn task_drafts(
@@ -61,11 +66,17 @@ fn task_drafts(
         }
         return scoped_drafts(db, project_id, plan_id, None, &Value::Null);
     }
-    scoped_drafts(db, project_id, plan_id, draft_id, payload)
+    let mut drafts = scoped_drafts(db, project_id, plan_id, draft_id, payload)?;
+    if let Some(ids) = payload["draftIds"].as_array() {
+        drafts.retain(|draft| ids.contains(&draft["id"]));
+    }
+    Ok(drafts)
 }
 
-fn batch_count(drafts: usize, check: bool) -> usize {
-    if check && drafts > 6 {
+fn batch_count(drafts: usize, check: bool, payload: &Value) -> usize {
+    if check && payload["arcReview"] == true {
+        drafts.div_ceil(4)
+    } else if check && drafts > 6 {
         2
     } else {
         1
@@ -99,7 +110,7 @@ pub fn planned_units(
             .unwrap_or(check && drafts.len() > 1);
     if batch {
         let plan = drafts[0]["planId"].as_str().ok_or("草稿方向无效。")?;
-        let count = batch_count(drafts.len(), check);
+        let count = batch_count(drafts.len(), check, payload);
         let label = if check && payload["fullArc"] == true {
             "全篇通查"
         } else if check {
@@ -124,13 +135,18 @@ pub fn planned_units(
             })
         }).collect());
     }
-    drafts.into_iter().map(|row| {
+    let mut units = drafts.into_iter().map(|row| {
         let number = crate::chapter_titles::draft_number(db, &row)?;
         let title = crate::chapter_titles::display_title(&row["title"]);
         let id = row["id"].as_str().ok_or("草稿编号无效。")?;
         Ok(json!({"id":format!("{prefix}-{id}"),"rawTitle":format!("第 {number} 章 · {title}"),
             "content":row["content"],"planId":row["planId"],"index":row["index"],"outlineItemJson":row["outlineItemJson"]}))
-    }).collect()
+    }).collect::<Result<Vec<_>>>()?;
+    if !check && payload["rolling"] == true {
+        units.push(json!({"id":"memo-batch-1","rawTitle":"提取本轮卷摘要与篇章进度",
+            "planId":units[0]["planId"],"content":"","batchChapterCount":units.len()}));
+    }
+    Ok(units)
 }
 
 pub fn run_batch(
@@ -159,17 +175,29 @@ pub fn run_batch(
         .or(fallback_plan.as_str())
         .unwrap_or("");
     let drafts = task_drafts(db, project_id, plan, draft_id, payload, check)?;
+    let scoped_check = check && payload["draftIds"].is_array();
+    let comparison = if check && payload["rolling"] == true && payload["fullArc"] != true {
+        scoped_drafts(db, project_id, plan, None, &Value::Null)?
+    } else {
+        Vec::new()
+    };
     let plan_id = drafts
         .first()
         .and_then(|row| row["planId"].as_str())
         .ok_or("这个方向还没有草稿。")?;
-    let count = batch_count(drafts.len(), check);
+    let count = batch_count(drafts.len(), check, payload);
     if part >= count {
         return Err("批量草稿任务编号无效。".into());
     }
     let start = part * drafts.len() / count;
     let end = (part + 1) * drafts.len() / count;
     let anchor = drafts.last().ok_or("这个方向还没有草稿。")?;
+    if !check && payload["rolling"] == true && payload["batchMode"] == false {
+        let guidance = context::CreationGuidance::load(db, project_id, Some(plan_id))?;
+        if guidance.progress["lastRound"] == round_number(anchor, payload)? {
+            return Ok((0, json!({})));
+        }
+    }
     if check {
         let saved = drafts[start..end]
             .iter()
@@ -188,7 +216,13 @@ pub fn run_batch(
     {
         return Ok((count, json!({})));
     }
+    let version = plan_version(db, project_id, plan_id)?;
     let scope = context::CreationScope::from_plan(db, project_id, plan_id)?;
+    let arc_review = payload["arcReview"] == true;
+    let rolling = payload["rolling"] == true;
+    if rolling && !check {
+        ensure_checked(&drafts, None)?;
+    }
     let focus = drafts[start..end]
         .iter()
         .map(|row| {
@@ -201,7 +235,9 @@ pub fn run_batch(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let task = if check {
+    let task = if arc_review {
+        "full-arc-check"
+    } else if check {
         "continuity-check"
     } else {
         "draft-memory"
@@ -221,7 +257,12 @@ pub fn run_batch(
         let limit = batch_excerpt_limit(target, drafts.len(), end - start);
         let number = first + draft["index"].as_i64().ok_or("草稿章序无效。")? - 1;
         let title = crate::chapter_titles::display_title(&draft["title"]);
-        let text = context::excerpt(draft["content"].as_str().unwrap_or(""), &focus, limit);
+        let content = draft["content"].as_str().unwrap_or("");
+        let text = if target && (rolling || arc_review) {
+            content.to_owned()
+        } else {
+            context::excerpt(content, &focus, limit)
+        };
         let role = if target {
             "当前批次"
         } else {
@@ -232,11 +273,30 @@ pub fn run_batch(
             i + 1
         ));
     }
+    let mut references = drafts.clone();
+    if let (Some(first_target), Some(last_target)) =
+        (drafts[start]["index"].as_i64(), drafts[end - 1]["index"].as_i64())
+    {
+        let others = |draft: &&Value| !drafts.iter().any(|target| target["id"] == draft["id"]);
+        let before = comparison.iter().filter(others)
+            .filter(|draft| draft["index"].as_i64().is_some_and(|index| index < first_target))
+            .rev().take(2);
+        let after = comparison.iter().filter(others)
+            .filter(|draft| draft["index"].as_i64().is_some_and(|index| index > last_target))
+            .take(2);
+        for draft in before.chain(after) {
+            references.push(draft.clone());
+            blocks.push(format!("[D{}] 第 {} 章《{}》（对照章节）\n{}", references.len(),
+                crate::chapter_titles::draft_number(db, draft)?,
+                crate::chapter_titles::display_title(&draft["title"]),
+                context::excerpt(draft["content"].as_str().unwrap_or(""), &focus, 1800)));
+        }
+    }
     let (system, instructions, format) = if check {
         let instructions = if payload["fullArc"] == true {
-            "通查全篇主线因果、时间线、伏笔回收、人物关系和认知进度，结合创作要求核对主线衔接。"
+            "通查全篇主线因果、时间线、伏笔回收、人物关系和认知进度，核对必写情节、收束目标和本篇应回收伏笔。正文中已发生的违反硬要求按 error 报告。"
         } else {
-            "仅核对时间线、因果、人物认知、设定规则和创作红线等明确硬伤。"
+            "仅核对时间线、因果、人物认知、设定规则和创作红线等明确硬伤。任何已发生的正文违反硬要求，均按 error 报告。参考条目和补充说明用于理解背景。尚可在后续章节完成的阶段目标交给篇章进度。"
         };
         (
             "你是一名小说编辑，只报告可用逐字证据证明的连续性问题。起点之后的原著仅供参考。请区分合理状态变化与事实矛盾，节选不完整时不要猜测。",
@@ -250,6 +310,15 @@ pub fn run_batch(
             r#"{"summary":string,"items":[{"category":"character|story-bible|timeline|thread|glossary","key":string,"title":string,"content":string,"state":"open|advanced|resolved|uncertain"}]}"#,
         )
     };
+    let (instructions, format) = if arc_review {
+        (format!("{instructions}以全篇正文及成稿进度为依据，在 missingGoals 列出全篇遗漏目标，填写 title、kind 和 note。结合全部卷摘要判断跨章节目标，证据不足的目标仍需核验。没有缺口时返回空数组。"),
+            format!("{},\"missingGoals\":[{{\"title\":string,\"kind\":string,\"note\":string}}]}}", format.trim_end_matches('}')))
+    } else if rolling && !check {
+        (format!("{instructions}根据实际正文更新全部待完成目标（含前轮待完成项）。只在正文实际达成主线及收束目标后填写 concluded=true。未达成的必写情节、收束目标和待回收伏笔写入 pendingGoals。roughTrajectory 概括当前走向，completedNodes 记录本轮已发生的实质节点，chapterNumbers 仅填写本轮正文标注的实际章号。"),
+            format!("{},\"pendingGoals\":[{{\"title\":string,\"kind\":string,\"note\":string}}],\"concluded\":boolean,\"roughTrajectory\":string,\"completedNodes\":[{{\"title\":string,\"chapterNumbers\":[number],\"summary\":string}}]}}", format.trim_end_matches('}')))
+    } else {
+        (instructions, format.to_owned())
+    };
     let prompt = format!(
         "{}\n\n【已有记忆】\n{}\n\n【续写正文】\n{}\n\n{instructions}\n只返回 JSON：{format}",
         ctx.text,
@@ -260,7 +329,12 @@ pub fn run_batch(
     let tx = db.transaction().map_err(|e| e.to_string())?;
     ensure_active(&tx, run_id)?;
     let latest = task_drafts(&tx, project_id, plan_id, draft_id, payload, check)?;
-    if !same_draft_snapshots(&latest, &drafts) {
+    if plan_version(&tx, project_id, plan_id)? != version {
+        return Err("方向配置已修改，请重新运行。".into());
+    }
+    if !same_draft_snapshots(&latest, &drafts) || (!comparison.is_empty() &&
+        !same_draft_snapshots(&scoped_drafts(&tx, project_id, plan, None, &Value::Null)?, &comparison))
+    {
         return Err("同方向正文已修改，请重新运行。".into());
     }
     let produced = if check {
@@ -284,14 +358,29 @@ pub fn run_batch(
                 project_id,
                 draft,
                 issues,
-                &drafts,
+                &references,
                 &refs,
-                "continuity-check@batch-1",
+                if rolling || arc_review || scoped_check { "continuity-check@strict" } else { "continuity-check@batch-1" },
             )?;
+        }
+        if arc_review && payload["rolling"] == true {
+            append_arc_goals(&tx, project_id, plan_id, output["missingGoals"].as_array().ok_or("全篇通查缺少目标检查结果。")?)?;
         }
         produced
     } else {
-        persist_round_memory(&tx, run_id, project_id, plan_id, anchor, payload, &output)?
+        let produced = if rolling && payload["batchMode"] == false {
+            if output["summary"].as_str().is_none_or(|value| value.trim().is_empty()) {
+                return Err("本轮卷摘要缺失。".into());
+            }
+            0
+        } else {
+            persist_round_memory(&tx, run_id, project_id, plan_id, anchor, payload, &output)?
+        };
+        if rolling {
+            ensure_checked(&latest, None)?;
+            update_arc_progress(&tx, project_id, plan_id, &latest, payload, &output)?;
+        }
+        produced
     };
     tx.commit().map_err(|e| e.to_string())?;
     Ok((produced, usage))
@@ -299,6 +388,7 @@ pub fn run_batch(
 
 pub struct PreparedDraftTask {
     draft_id: String,
+    version: Value,
     draft: Value,
     focus: String,
     history: context::DraftContext,
@@ -335,6 +425,7 @@ pub fn prepare_and_request(
         &[json!(draft_id), json!(project_id)],
     )?;
     let plan_id = draft["planId"].as_str().ok_or("草稿方向无效。")?;
+    let version = plan_version(db, project_id, plan_id)?;
     let scope = context::CreationScope::from_plan(db, project_id, plan_id)?;
     let focus = format!(
         "{}\n{}\n{}\n{}",
@@ -381,10 +472,11 @@ pub fn prepare_and_request(
     let prompt=format!("{}\n\n【可引用的记忆编号】\n{}\n\n【同方向其他续写正文（带章序，可能节选）】\n{}\n\n【本章章纲】\n{}\n\n【续写草稿：第 {} 章《{}》】\n{}\n\n只返回 JSON：{}。{}",
         ctx.text,lines.join("\n"),history.text,draft["outlineItemJson"].as_str().unwrap_or("{}"),
         crate::chapter_titles::draft_number(db, &draft)?,crate::chapter_titles::display_title(&draft["title"]),draft["content"].as_str().unwrap_or(""),
-        format,if check{"最多 12 个问题，未发现冲突时 issues 为空数组。"}else{"最多 20 条。非悬念条目将标为推断，作者确认后才写入记忆。没有变化时 items 为空数组。"});
+        format,if check{"硬要求必须核对，正文中已发生的违反硬要求按 error 报告。参考条目与补充说明用于理解背景，尚可在后续完成的目标留待篇章进度核对。最多 12 个问题，未发现冲突时 issues 为空数组。"}else{"最多 20 条。非悬念条目将标为推断，作者确认后才写入记忆。没有变化时 items 为空数组。"});
     let (output, usage) = model::request_tracked(db, run_id, profile, system, &prompt, 4096, task)?;
     Ok(PreparedDraftTask {
         draft_id: draft_id.to_string(),
+        version,
         draft,
         focus,
         history,
@@ -469,6 +561,7 @@ pub fn apply_result(
 ) -> Result<(usize, Value)> {
     let PreparedDraftTask {
         draft_id,
+        version,
         draft,
         focus,
         history,
@@ -480,6 +573,9 @@ pub fn apply_result(
     let plan_id = draft["planId"].as_str().ok_or("草稿方向无效。")?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
     ensure_active(&tx, run_id)?;
+    if plan_version(&tx, project_id, plan_id)? != version {
+        return Err("方向配置已修改，请重新运行。".into());
+    }
     let current = one(
         &tx,
         "SELECT version,content FROM DraftChapter WHERE id=? AND projectId=?",
@@ -500,6 +596,7 @@ pub fn apply_result(
     if latest.drafts != history.drafts {
         return Err("同方向正文已修改，请重新运行。".into());
     }
+    let stored = one(&tx, "SELECT json_extract(inputRangeJson,'$.payload.rolling') AS rolling FROM AnalysisRun WHERE id=?", &[json!(run_id)])?;
     let count = if check {
         let issues = output["issues"]
             .as_array()
@@ -513,7 +610,7 @@ pub fn apply_result(
             issues,
             &history.drafts,
             &refs,
-            "continuity-check@3",
+            if stored["rolling"] == 1 { "continuity-check@strict" } else { "continuity-check@3" },
         )?
     } else {
         persist_memory_proposals(&tx, run_id, project_id, plan_id, &draft, &output, false)?
@@ -556,6 +653,9 @@ fn persist_issues(
         }
         // 每个问题必须有本章逐字证据，拒绝虚构片段。
         if evidence.is_empty() {
+            if severity == "error" && prompt_version == "continuity-check@strict" {
+                return Err("严重冲突缺少当前正文的逐字证据，请重新检查。".into());
+            }
             continue;
         }
         for reference in item["draftRefs"].as_array().into_iter().flatten() {
@@ -808,6 +908,75 @@ fn persist_round_memory(
     Ok(count + 1)
 }
 
+pub(crate) fn ensure_checked(drafts: &[Value], run_id: Option<&str>) -> Result<()> {
+    for draft in drafts {
+        let saved: Value = serde_json::from_str(draft["continuityCheckJson"].as_str().unwrap_or(""))
+            .unwrap_or(Value::Null);
+        if saved["draftVersion"] != draft["version"] || run_id.is_some_and(|id| saved["runId"] != id) {
+            return Err("正文已更新，请重新核查。".into());
+        }
+    }
+    Ok(())
+}
+
+fn save_arc_progress(db: &Connection, project: &str, plan: &str, mut progress: Value) -> Result<()> {
+    progress["updatedAt"] = json!(chrono::Utc::now().to_rfc3339());
+    execute(db, "UPDATE ContinuationPlan SET arcProgressJson=?,updatedAt=? WHERE projectId=? AND id=?",
+        &[json!(progress.to_string()),json!(now()),json!(project),json!(plan)])?;
+    Ok(())
+}
+
+pub(crate) fn append_arc_goals(db: &Connection, project: &str, plan: &str, goals: &[Value]) -> Result<()> {
+    if goals.is_empty() {
+        return Ok(());
+    }
+    crate::continuation::initialize_arc_progress(db, project, plan)?;
+    let mut progress = context::CreationGuidance::load(db, project, Some(plan))?.progress;
+    let pending = progress["pendingGoals"].as_array_mut().ok_or("篇章进度格式无效。")?;
+    for goal in goals {
+        if !pending.contains(goal) {
+            pending.push(goal.clone());
+        }
+    }
+    save_arc_progress(db, project, plan, progress)
+}
+
+fn update_arc_progress(db: &Connection, project: &str, plan: &str, drafts: &[Value], payload: &Value, output: &Value) -> Result<()> {
+    crate::continuation::initialize_arc_progress(db, project, plan)?;
+    let mut progress = context::CreationGuidance::load(db, project, Some(plan))?.progress;
+    let round = round_number(drafts.last().ok_or("本轮没有正文。")?, payload)?;
+    let chapter_numbers = drafts.iter().map(|row| crate::chapter_titles::draft_number(db, row))
+        .collect::<Result<Vec<_>>>()?;
+    let completed = output["completedNodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let nodes = progress["completedNodes"].as_array_mut().ok_or("篇章进度格式无效。")?;
+    if completed.is_empty() {
+        nodes.push(json!({"title":format!("第 {round} 轮"),"chapterNumbers":chapter_numbers,"summary":output["summary"]}));
+    } else {
+        for node in completed {
+            let numbers = node["chapterNumbers"].as_array().ok_or("篇章节点缺少章号。")?;
+            if numbers.iter().any(|number| !number.as_i64().is_some_and(|number| chapter_numbers.contains(&number))) {
+                return Err("篇章节点章号须来自本轮已通过核查的正文。".into());
+            }
+            let mut saved = json!({"title":node["title"],"chapterNumbers":numbers});
+            if let Some(summary) = node["summary"].as_str() {
+                saved["summary"] = json!(summary);
+            }
+            nodes.push(saved);
+        }
+    }
+    if let Some(trajectory) = output["roughTrajectory"].as_str() {
+        progress["roughTrajectory"] = json!(trajectory);
+    }
+    if output["pendingGoals"].is_array() {
+        progress["pendingGoals"] = output["pendingGoals"].clone();
+    }
+    if output["concluded"] != true && progress["pendingGoals"].as_array().is_some_and(Vec::is_empty) {
+        progress["pendingGoals"] = json!([{"title":"完成本篇收束","kind":"closing_goal"}]);
+    }
+    progress["lastRound"] = json!(round);
+    save_arc_progress(db, project, plan, progress)
+}
+
 fn draft_evidence(row: &Value, excerpt: &str) -> Option<Value> {
     if excerpt.is_empty() {
         return None;
@@ -958,6 +1127,7 @@ pub fn fix(
         return Ok((0, json!({})));
     }
     let plan_id = draft["planId"].as_str().ok_or("草稿方向无效。")?;
+    let version = plan_version(db, project_id, plan_id)?;
     let scope = context::CreationScope::from_plan(db, project_id, plan_id)?;
 
     let mut issue_lines = Vec::new();
@@ -1061,10 +1231,16 @@ pub fn fix(
 
     let auto_recheck = payload["autoRecheck"].as_bool().unwrap_or(true);
     if !auto_recheck && draft["content"].as_str() == Some(new_content) {
+        if payload["rolling"] == true {
+            return Ok((0, fix_usage));
+        }
         return Err("修订结果未改动正文，已保留待处理问题。".into());
     }
     let tx = db.transaction().map_err(|e| e.to_string())?;
     ensure_active(&tx, run_id)?;
+    if plan_version(&tx, project_id, plan_id)? != version {
+        return Err("方向配置已修改，请重新运行。".into());
+    }
     let current = one(
         &tx,
         "SELECT version,content FROM DraftChapter WHERE id=? AND projectId=?",

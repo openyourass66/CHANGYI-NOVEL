@@ -77,6 +77,71 @@ impl CreationScope {
     }
 }
 
+pub(crate) struct CreationGuidance {
+    pub requirements: Value,
+    pub directions: Value,
+    pub progress: Value,
+    pub summary: String,
+}
+
+impl CreationGuidance {
+    pub(crate) fn load(db: &Connection, project: &str, plan: Option<&str>) -> Result<Self> {
+        let decode = |row: &Value, field: &str, default: Value| {
+            serde_json::from_str(row[field].as_str().unwrap_or("")).unwrap_or(default)
+        };
+        if let Some(plan) = plan {
+            let row = one(db, "SELECT requirementItemsJson,directionItemsJson,arcProgressJson,summary
+                FROM ContinuationPlan WHERE projectId=? AND id=?", &[json!(project),json!(plan)])?;
+            Ok(Self {
+                requirements: decode(&row, "requirementItemsJson", json!([])),
+                directions: decode(&row, "directionItemsJson", json!([])),
+                progress: decode(&row, "arcProgressJson", Value::Null),
+                summary: row["summary"].as_str().unwrap_or("").to_owned(),
+            })
+        } else {
+            let row = crate::continuation::creation_settings_row(db, project)?.unwrap_or(Value::Null);
+            Ok(Self { requirements: row["requirementItems"].clone(), directions: json!([]),
+                progress: Value::Null, summary: String::new() })
+        }
+    }
+
+    fn items(&self) -> impl Iterator<Item = &Value> {
+        [&self.requirements, &self.directions].into_iter().flat_map(|rows| rows.as_array().into_iter().flatten())
+    }
+
+    fn source_query(&self) -> String {
+        self.items().filter(|item| item["kind"] == "source_reference")
+            .filter_map(|item| item["content"].as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn prompt(&self, requirement: &str) -> String {
+        let mut blocks = Vec::new();
+        for (strength, heading) in [
+            ("hard", "【硬要求（必须遵守）】"),
+            ("reference", "【参考条目（仅供创作参考）】"),
+        ] {
+            let lines = self.items().filter(|item| item["strength"] == strength)
+                .map(|item| format!("- [{}] {}{}", item["kind"].as_str().unwrap_or(""),
+                    item["label"].as_str().map(|label| format!("{label}：")).unwrap_or_default(),
+                    item["content"].as_str().unwrap_or("")))
+                .collect::<Vec<_>>().join("\n");
+            if !lines.is_empty() {
+                blocks.push(format!("{heading}\n{lines}"));
+            }
+        }
+        let legacy = [("旧红线", requirement), ("旧蓝图", &self.summary)].into_iter()
+            .filter(|(_, value)| !value.trim().is_empty())
+            .map(|(label, value)| format!("{label}：{value}")).collect::<Vec<_>>().join("\n");
+        if !legacy.is_empty() {
+            blocks.push(format!("【补充说明（兼容原文）】\n{legacy}"));
+        }
+        if self.progress.is_object() {
+            blocks.push(format!("【当前篇章进度】\n{}", self.progress));
+        }
+        blocks.join("\n\n")
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ContextBudget {
     pub fact_memories: usize,
@@ -500,7 +565,8 @@ pub fn build_scoped_with_budget(
         }
     }
 
-    let query_focus = format!("{}\n{}", scope.requirement, focus);
+    let guidance = CreationGuidance::load(db, project_id, scope.plan_id.as_deref())?;
+    let query_focus = format!("{}\n{}\n{}", guidance.source_query(), scope.requirement, focus);
     let combined_focus = format!(
         "{}\n{}",
         query_focus,
@@ -601,13 +667,9 @@ pub fn build_scoped_with_budget(
         "【作品】{}",
         project["name"].as_str().unwrap_or("未命名作品")
     )];
-    if !scope.requirement.trim().is_empty() {
-        let req_heading = if follow_mainline {
-            "【创作要求（起点之后优先遵循；请在尽量沿用原著主线骨架的基础上落实本要求，不得推翻起点之前的原著事实）】"
-        } else {
-            "【创作要求（用于后续情节，提纲和线索不代表已发生的事实；不得推翻已有正文和记忆）】"
-        };
-        blocks.push(format!("{req_heading}\n{}", scope.requirement.trim()));
+    let creation = guidance.prompt(&scope.requirement);
+    if !creation.is_empty() {
+        blocks.push(creation);
     }
     if !chapters.is_empty() {
         let format_dir_row = |i: usize, row: &Value| -> String {
@@ -1160,11 +1222,15 @@ pub fn build_draft_window(
     }) {
         return Ok(None);
     }
-    let requirement = scope.requirement.trim();
-    let requirement_block = if requirement.is_empty() {
+    let guidance = CreationGuidance::load(db, project_id, Some(plan_id))?;
+    let source_query = guidance.source_query();
+    let focus = format!("{source_query}\n{focus}");
+    let focus = focus.as_str();
+    let creation = guidance.prompt(&scope.requirement);
+    let requirement_block = if creation.is_empty() {
         String::new()
     } else {
-        format!("【创作要求】\n{requirement}\n\n")
+        format!("{creation}\n\n")
     };
     let background_budget = draft_context_char_budget(true)
         .saturating_sub(requirement_block.encode_utf16().count())
@@ -1232,6 +1298,13 @@ pub fn build_draft_window(
                 "【本方向核心记忆】\n{}",
                 format_memories(&creation).0
             ));
+        }
+    }
+    if !source_query.is_empty() {
+        let originals = query(db, "SELECT id,rawTitle,normalizedIndex,content FROM Chapter WHERE projectId=? ORDER BY sortOrder", &[json!(project_id)])?;
+        let excerpts = select_chapter_excerpts(&originals, &source_query, 2, scaled(900), scaled(1800));
+        if !excerpts.is_empty() {
+            blocks.push(format!("【原著参照片段】\n{}", excerpts.join("\n\n")));
         }
     }
     let prior = query(
@@ -1438,14 +1511,13 @@ mod tests {
 
     #[test]
     fn draft_window_bounds_memory_and_only_includes_latest_prior_drafts() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(include_str!("schema.sql")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::database::open(dir.path()).unwrap();
         db.execute_batch(
-            "CREATE TABLE NativePlanNumbering(planId TEXT PRIMARY KEY,firstNumber INTEGER);
-             INSERT INTO NativePlanNumbering VALUES('p',10);
-             INSERT INTO NovelProject(id,name,updatedAt) VALUES('n','测试',0);
+            "INSERT INTO NovelProject(id,name,updatedAt) VALUES('n','测试',0);
              INSERT INTO ContinuationPlan(id,projectId,direction,summary,creationRequirement,updatedAt)
                 VALUES('p','n','归来','FUTURE_BLUEPRINT','必须保留人物动机',0);
+             INSERT INTO NativePlanNumbering VALUES('p',10);
              INSERT INTO MemoryEntry(id,projectId,category,content,updatedAt)
                 VALUES('style','n','style','语言简洁明快',0);
              INSERT INTO MemoryEntry(id,projectId,category,key,content,layer,planId,updatedAt)
@@ -1472,6 +1544,7 @@ mod tests {
         assert!(window.encode_utf16().count() <= DRAFT_WINDOW_CHAR_LIMIT);
         for expected in [
             "必须保留人物动机",
+            "FUTURE_BLUEPRINT",
             "语言简洁明快",
             "卷摘要证据",
             "人物核心状态",
@@ -1482,7 +1555,6 @@ mod tests {
             assert!(window.contains(expected), "missing {expected}");
         }
         for excluded in [
-            "FUTURE_BLUEPRINT",
             "OTHER_PLAN_X",
             "OLDER_DRAFT_X",
             "AFTER_DRAFT_X",

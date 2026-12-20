@@ -50,6 +50,154 @@ export type AutoFixMode = "error_only" | "none" | "all";
 export type LengthMode = "auto_arc" | "fixed";
 export type ArcStatus = "continuing" | "concluding";
 export type StopReason = "concluded" | "target_reached" | "safety_cap";
+export type ConstraintStrength = "hard" | "reference";
+
+export type RequirementItemKind =
+  | "source_reference"
+  | "must_preserve"
+  | "redline"
+  | "style_preference"
+  | "custom";
+
+export type DirectionItemKind =
+  | "theme"
+  | "starting_point"
+  | "rough_arc"
+  | "must_write"
+  | "closing_goal"
+  | "custom";
+
+export type RequirementItem = {
+  id: string;
+  kind: RequirementItemKind;
+  label?: string;
+  content: string;
+  strength: ConstraintStrength;
+};
+
+export type DirectionItem = {
+  id: string;
+  kind: DirectionItemKind;
+  label?: string;
+  content: string;
+  strength: ConstraintStrength;
+};
+
+export type ArcCompletedNode = {
+  title: string;
+  chapterNumbers: number[];
+  summary?: string;
+};
+
+export type ArcPendingGoal = {
+  title: string;
+  kind?: string;
+  note?: string;
+};
+
+export type ArcProgressView = {
+  roughTrajectory: string;
+  completedNodes: ArcCompletedNode[];
+  pendingGoals: ArcPendingGoal[];
+  lastRound?: number;
+  updatedAt?: string | null;
+};
+
+export type ConflictDetail = {
+  draftId: string;
+  chapterNumber: number;
+  chapterTitle: string;
+  issueId: string;
+  category: string;
+  description: string;
+  excerpt?: string | null;
+  targetRef?: string | null;
+};
+
+export type MigrationPreviewResponse = {
+  requirementCandidates: RequirementItem[];
+  directionCandidates: DirectionItem[];
+  legacyRequirement: string;
+  legacySummary: string;
+};
+
+export const REQUIREMENT_KIND_META: Record<
+  RequirementItemKind,
+  { label: string; placeholder: string; defaultStrength: ConstraintStrength; locked: boolean }
+> = {
+  source_reference: {
+    label: "原著参照",
+    placeholder: "描述需要参照的原著章节、人物或事件，系统将据此检索相关原著与故事记忆…",
+    defaultStrength: "reference",
+    locked: true,
+  },
+  must_preserve: {
+    label: "必须保留",
+    placeholder: "例如：保留主角谨慎重情的性格底色，保留与师兄的羁绊…",
+    defaultStrength: "hard",
+    locked: true,
+  },
+  redline: {
+    label: "创作红线",
+    placeholder: "例如：少年阶段维持兄妹情分，不可提前捅破感情线…",
+    defaultStrength: "hard",
+    locked: true,
+  },
+  style_preference: {
+    label: "文风偏好",
+    placeholder: "例如：第一人称克制白描，悬疑节奏紧凑，对话自然生活化…",
+    defaultStrength: "reference",
+    locked: true,
+  },
+  custom: {
+    label: "自定义",
+    placeholder: "填写自定义创作要求（默认作参考，可切换为硬要求/红线）…",
+    defaultStrength: "reference",
+    locked: false,
+  },
+};
+
+export const DIRECTION_KIND_META: Record<
+  DirectionItemKind,
+  { label: string; placeholder: string; defaultStrength: ConstraintStrength; locked: boolean }
+> = {
+  theme: {
+    label: "主题",
+    placeholder: "例如：少年义气与旧案执念的交锋…",
+    defaultStrength: "reference",
+    locked: true,
+  },
+  starting_point: {
+    label: "起点",
+    placeholder: "例如：收到故人急信后，二人暂缓行程转道青河镇…",
+    defaultStrength: "reference",
+    locked: true,
+  },
+  rough_arc: {
+    label: "大致走向",
+    placeholder: "例如：先查怪灯异象，再顺藤摸瓜揭开背后旧账，具体侦破节奏由 AI 安排…",
+    defaultStrength: "reference",
+    locked: true,
+  },
+  must_write: {
+    label: "必写情节",
+    placeholder: "例如：必须在夜雨破庙中揭穿假道士的真实身份…",
+    defaultStrength: "hard",
+    locked: true,
+  },
+  closing_goal: {
+    label: "收束目标",
+    placeholder: "例如：怪灯案水落石出后，安顿好镇民并自然接回赴京主线…",
+    defaultStrength: "hard",
+    locked: true,
+  },
+  custom: {
+    label: "自定义",
+    placeholder: "填写自定义方向条目（默认作参考，可切换为必写情节/硬要求）…",
+    defaultStrength: "reference",
+    locked: false,
+  },
+};
 
 export type CreationSettingsView = {
   startChapterId: string | null;
@@ -59,6 +207,9 @@ export type CreationSettingsView = {
   isDefaultLastChapter: boolean;
   startChapterMissing?: boolean;
   requirement: string;
+  requirementItems?: RequirementItem[];
+  legacyRequirementMigrated?: boolean;
+  chaptersPerRound?: number;
   branchMode?: BranchMode;
   autoFixMode?: AutoFixMode;
   batchReview?: boolean;
@@ -73,6 +224,7 @@ export type AutoContinueOptions = {
   planId: string;
   profileId: string;
   lengthMode: LengthMode;
+  chaptersPerRound?: number;
   targetChapters?: number | null;
   maxChaptersPerRun?: number;
   autoFixMode?: AutoFixMode;
@@ -110,6 +262,10 @@ export type ContinuationPlanView = {
   startChapterNumber?: number | null;
   startChapterTitle?: string | null;
   creationRequirement?: string;
+  requirementItems?: RequirementItem[];
+  directionItems?: DirectionItem[];
+  arcProgress?: ArcProgressView | null;
+  legacyMigrated?: boolean;
   branchMode?: BranchMode;
   refEndChapterNumber?: number | null;
   continuationScope?: "project_end" | null;
@@ -421,12 +577,15 @@ export type AutomaticContinuationProgress = {
   step?: number;
   steps?: { taskType: string }[];
   round?: number;
+  chaptersPerRound?: number;
   lengthMode?: LengthMode;
   targetChapters?: number | null;
   maxChaptersPerRun?: number | null;
   generatedInRun?: number;
   arcStatus?: ArcStatus | null;
   stopReason?: StopReason | null;
+  pauseReason?: "manual" | "unresolved_conflict" | string | null;
+  conflictDetails?: ConflictDetail[];
   run: import("@/lib/ai/runner").RunStatusView | null;
   taskRuns?: Record<string, import("@/lib/ai/runner").RunStatusView>;
   plan?: ContinuationPlanView | null;

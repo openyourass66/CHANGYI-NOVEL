@@ -19,16 +19,23 @@ export const taskLabels: Record<string, string> = {
   "style-sample": "抽样生成文风指南",
   outline: "生成章纲",
   draft: "生成草稿",
-  "continuity-check": "批量轻量审查",
-  "continuity-fix": "修订严重硬伤",
-  "draft-memory": "批量记忆沉淀",
+  "continuity-check": "连贯性与硬要求核查",
+  "continuity-fix": "修订严重冲突",
+  "draft-memory": "更新记忆与进度",
+  "full-arc-check": "全篇通查",
   direction: "确定续写方向",
 };
 export const continuationStages = ["direction", "outline", "draft", "continuity-check", "continuity-fix", "draft-memory"];
 
 export function workflowProgress(workflow: AutomaticContinuationProgress & { kind: string }) {
   const steps = workflow.steps ?? [];
-  const stages = workflow.kind === "continue" ? continuationStages : steps.length ? steps.map((step) => step.taskType) : [workflow.currentTask ?? ""];
+  const hasFullArc =
+    workflow.currentTask === "full-arc-check" ||
+    steps.some((step) => step.taskType === "full-arc-check");
+  const continueStages = hasFullArc
+    ? [...continuationStages, "full-arc-check"]
+    : continuationStages;
+  const stages = workflow.kind === "continue" ? continueStages : steps.length ? steps.map((step) => step.taskType) : [workflow.currentTask ?? ""];
   const currentTask = workflow.currentTask;
   const currentIndex = Math.max(0, stages.indexOf(currentTask ?? ""));
   const run = workflow.run?.taskType === currentTask ? workflow.run : null;

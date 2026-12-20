@@ -276,6 +276,7 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                 branch_mode,
                 workflow,
             )?;
+            crate::continuation::persist_creation_items(&tx, &project_id, creation)?;
         }
         for row in array(input, "continuationPlans") {
             let start_chapter_id = mapped(row, "startChapterId", &chapters);
@@ -320,6 +321,26 @@ pub fn restore(db: &mut Connection, root: &Path, input: &Value) -> Result<Value>
                     ("refEndChapterNumber", ref_end_chapter),
                 ],
             )?;
+            // Project backups also contain the storage representation of plan fields.
+            let mut structured = json!({});
+            for (field, column) in [
+                ("requirementItems", "requirementItemsJson"),
+                ("directionItems", "directionItemsJson"),
+                ("arcProgress", "arcProgressJson"),
+            ] {
+                if let Some(value) = row.get(field) {
+                    structured[field] = value.clone();
+                } else if let Some(raw) = row[column].as_str() {
+                    structured[field] = serde_json::from_str(raw)
+                        .map_err(|_| format!("备份中的 {column} 无效。"))?;
+                }
+            }
+            structured["legacyMigrated"] = json!(row["legacyMigrated"] == true || row["legacyMigrated"] == 1);
+            crate::continuation::save_plan_items(&tx, &new_id, &structured, &json!([]))?;
+            if structured["arcProgress"].is_object() {
+                execute(&tx, "UPDATE ContinuationPlan SET arcProgressJson=? WHERE id=?",
+                    &[json!(structured["arcProgress"].to_string()), json!(new_id)])?;
+            }
             if let Some(first) = row["firstChapterNumber"].as_i64().filter(|n| *n > 0) {
                 crate::chapter_titles::save_plan(&tx, &new_id, first)?;
             }

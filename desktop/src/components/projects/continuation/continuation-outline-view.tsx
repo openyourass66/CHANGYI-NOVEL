@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { ArcProgressCard } from "@/components/projects/continuation/arc-progress-card";
 import type {
   ContinuationPlanView,
   DraftChapterView,
@@ -17,16 +18,20 @@ export function ContinuationOutlineView({
   projectId,
   plan,
   drafts,
+  chaptersPerRound = 4,
   disabled,
   onPlanUpdated,
   onGenerateOutline,
+  onOpenSettings,
 }: {
   projectId: string;
   plan: ContinuationPlanView;
   drafts: DraftChapterView[];
+  chaptersPerRound?: number;
   disabled: boolean;
   onPlanUpdated: (plan: ContinuationPlanView) => void;
   onGenerateOutline: (options: { append: boolean; stageNote?: string }) => void;
+  onOpenSettings?: () => void;
 }) {
   const [editingItems, setEditingItems] = useState<OutlineItem[] | null>(null);
   const [saving, setSaving] = useState(false);
@@ -107,7 +112,14 @@ export function ContinuationOutlineView({
   }
 
   return (
-    <div className="space-y-4 rounded-xl border bg-card p-4 sm:p-5">
+    <div className="space-y-4">
+      <ArcProgressCard
+        progress={plan.arcProgress}
+        planDone={plan.status === "done"}
+        onOpenSettings={onOpenSettings}
+      />
+
+      <div className="space-y-4 rounded-xl border bg-card p-4 sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
@@ -154,15 +166,15 @@ export function ContinuationOutlineView({
         <div className="space-y-2.5 rounded-lg border bg-muted/30 p-3.5">
           <div className="text-xs font-medium">
             {plan.outline.length > 0
-              ? "追加下一轮章纲（4–6 章）· 可选插话"
-              : "生成首轮章纲（4–6 章）· 可选补充要求"}
+              ? `追加下一轮章纲（常规 ${chaptersPerRound} 章，末轮可少写）· 可选插话`
+              : `生成首轮章纲（常规 ${chaptersPerRound} 章）· 可选补充要求`}
           </div>
           <Textarea
             rows={2}
             value={stageNote}
             disabled={disabled}
             onChange={(e) => setStageNote(e.target.value)}
-            placeholder="留空则完全按长篇蓝图自然推进；仅当你想临时调整接下来几章的节奏或事件时填写…"
+            placeholder="留空则按创作方向与篇章进度自动推进；仅当你想临时调整接下来几章的节奏或事件时填写…"
             className="text-xs"
           />
           <div className="flex justify-end gap-2">
@@ -291,6 +303,7 @@ export function ContinuationOutlineView({
           })}
         </ol>
       )}
+      </div>
     </div>
   );
 }

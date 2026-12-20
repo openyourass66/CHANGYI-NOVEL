@@ -117,7 +117,7 @@ fn latest(db: &Connection, project_id: &str) -> Result<Value> {
         &[json!(project_id)],
     )?;
     let recent=query(db,
-        "SELECT id,taskType FROM AnalysisRun WHERE projectId=? AND taskType IN ('chapter-extract','range-understanding','targeted-understanding','book-synthesis','style-sample','direction','outline','draft','continuity-check','continuity-fix','draft-memory') ORDER BY createdAt DESC",
+        "SELECT id,taskType FROM AnalysisRun WHERE projectId=? AND taskType IN ('chapter-extract','range-understanding','targeted-understanding','book-synthesis','style-sample','direction','outline','draft','continuity-check','full-arc-check','continuity-fix','draft-memory') ORDER BY createdAt DESC",
         &[json!(project_id)])?;
     let mut task_runs = serde_json::Map::new();
     let mut newest = None;
@@ -293,6 +293,7 @@ fn task_type(body: &Value) -> Result<&str> {
         "outline",
         "draft",
         "continuity-check",
+        "full-arc-check",
         "continuity-fix",
         "draft-memory",
     ]
@@ -313,6 +314,7 @@ fn task_label(task: &str) -> &str {
         "outline" => "生成章纲",
         "draft" => "生成草稿",
         "continuity-check" => "检查连续性",
+        "full-arc-check" => "全篇通查",
         "continuity-fix" => "修订连续性问题",
         "draft-memory" => "提取记忆变化",
         _ => "逐章抽取",
@@ -323,7 +325,7 @@ fn unit_label(task: &str) -> &str {
         "批"
     } else if matches!(
         task,
-        "draft" | "continuity-check" | "continuity-fix" | "draft-memory"
+        "draft" | "continuity-check" | "full-arc-check" | "continuity-fix" | "draft-memory"
     ) {
         "章节"
     } else {
@@ -599,8 +601,13 @@ fn task_units(
             })) }).collect::<Result<Vec<_>>>()?;
             return Ok(PreparedUnits::plain(units));
         }
-        if matches!(task, "continuity-check" | "draft-memory") {
-            let payload = &body["payload"];
+        if matches!(task, "continuity-check" | "full-arc-check" | "draft-memory") {
+            let mut payload = body["payload"].as_object().cloned().map(Value::Object).unwrap_or(json!({}));
+            if task == "full-arc-check" {
+                payload["fullArc"] = json!(true);
+                payload["arcReview"] = json!(true);
+            }
+            let payload = &payload;
             let draft_id = payload["draftId"].as_str();
             let plan_id = if draft_id.is_some() {
                 String::new()
@@ -613,7 +620,7 @@ fn task_units(
                 &plan_id,
                 draft_id,
                 payload,
-                task == "continuity-check",
+                task != "draft-memory",
             )?;
             if units.is_empty() {
                 return Err("这个方向还没有草稿，请先运行「生成草稿」。".into());
@@ -769,7 +776,7 @@ pub(crate) fn preview(
             )
         } else if matches!(
             task,
-            "draft" | "continuity-check" | "continuity-fix" | "draft-memory"
+            "draft" | "continuity-check" | "full-arc-check" | "continuity-fix" | "draft-memory"
         ) {
             let budget = context::ContextBudget::for_task(task);
             let recent_n = context::ContextBudget::recent_chapter_count(task);
@@ -1056,6 +1063,10 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
             .map(|_| body["payload"].clone())
             .unwrap_or(json!({}))
     };
+    if task == "full-arc-check" {
+        payload["fullArc"] = json!(true);
+        payload["arcReview"] = json!(true);
+    }
     if matches!(task, "outline" | "draft") {
         payload["planId"] = json!(resolve_plan_id(db, project_id, &payload)?);
     } else if let Some(plan_id) = prepared
@@ -1117,6 +1128,7 @@ pub(crate) fn start(db: &Connection, root: &Path, project_id: &str, body: &Value
         "outline" => "outline@3",
         "draft" => "draft@3",
         "continuity-check" => "continuity-check@3",
+        "full-arc-check" => "full-arc-check@1",
         "continuity-fix" => "continuity-fix@1",
         "draft-memory" => "draft-memory@2",
         _ => "book-synthesis@1",
@@ -1476,7 +1488,7 @@ pub(crate) fn process(db: &mut Connection, root: &Path, run_id: &str) -> Result<
                     &mut supplement_calls,
                     &mut progress,
                 ),
-                "continuity-check" if is_batch_unit(unit_id) => crate::draft_tasks::run_batch(
+                "continuity-check" | "full-arc-check" if is_batch_unit(unit_id) => crate::draft_tasks::run_batch(
                     db,
                     &profile,
                     run_id,
@@ -2967,6 +2979,7 @@ fn run_direction(
         execute(&tx,"INSERT INTO ContinuationPlan(continuationScope,id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,branchMode,createdAt,updatedAt) VALUES('project_end',?,?,?,?,'[]',?,'draft',1,?,?,?,?,?,?)",
             &[json!(plan_id),json!(project_id),json!(direction),json!(summary),json!(related),
                 json!(snap.start_chapter_id),json!(snap.start_chapter_number),json!(snap.requirement),json!(snap.branch_mode),json!(now()),json!(now())])?;
+        crate::continuation::save_plan_items(&tx, &plan_id, &Value::Null, &snap.requirement_items)?;
         if let Some(start_num) = snap.start_chapter_number.filter(|n| *n > 0) {
             crate::chapter_titles::save_plan(&tx, &plan_id, start_num + 1)?;
         }
@@ -3122,7 +3135,6 @@ fn run_outline(
         None => ctx.text.clone(),
     };
     let direction = plan["direction"].as_str().unwrap_or("");
-    let summary = plan["summary"].as_str().unwrap_or("");
     let follow_mainline = ctx.is_middle_start && scope.is_follow_mainline();
     let system = if follow_mainline {
         "你是一名小说结构师，负责为已选定方向从指定起点排出接下来若干章的章纲。起点及之前的原著剧情与记忆是不可推翻的硬事实；起点之后必须尽量沿用原著主线剧情、核心事件与时间线骨架，仅在与创作要求冲突处做局部微调，或在合理间隙穿插原创情节，不得无故偏离原著主线。每章请标注 sourceRelation（\"follow\" 表示沿用原著主线、\"adapt\" 表示在原著事件上局部微调、\"original\" 表示间隙原创）以及 originalChapterRef（如 \"原著第144章\" 或 \"原著第144–145章\"，间隙原创可留空）。只排章纲，不写正文。title 只填写纯章名，不要包含“第几章”、序号或 Markdown 标记。仅当作者要求与起点及之前的原著硬事实存在明确冲突时，返回 conflicts 并令 chapters 为空。"
@@ -3133,7 +3145,7 @@ fn run_outline(
     };
     let start_chapter_num = first_number + existing_outline.len() as i64;
     let length_instruction = if automatic && rolling {
-        format!("请为接下来这一轮排 {min_chapters}–{max_chapters} 章。根据方向蓝图推进剧情，剧情自然收束时标记 arcStatus 为 concluding，否则标记 continuing。")
+        format!("本轮通常排正好 {max_chapters} 章并标记 arcStatus 为 continuing。仅当本篇可自然收束时，允许排 {min_chapters}–{max_chapters} 章，并标记 concluding。")
     } else if rolling {
         format!("请为接下来这一轮排正好 {count} 章。剧情自然收束时标记 arcStatus 为 concluding，否则标记 continuing。")
     } else if automatic {
@@ -3199,7 +3211,7 @@ fn run_outline(
         r#"{"chapters":[{"title":string,"summary":string,"beats":[string],"relatedThreads":[string]}],"arcStatus":"continuing|concluding","notes":string,"conflicts":[string]}"#
     };
     let prompt = format!(
-        "{ctx_text}\n\n【已选定的续写方向】\n{direction}\n【方向说明与作者要求】\n{summary}\n方向说明与创作要求中的剧情目标、人物选择、节奏和禁用情节均需遵循；未来构思不能当作已经发生的故事事实。{extra_block}\n\n{length_instruction}（从第 {start_chapter_num} 章起排），只返回 JSON：{json_schema_hint}。仅当与起点及之前的既有硬事实明确冲突时，请在 conflicts 逐条指出，并令 chapters 为空。"
+        "{ctx_text}\n\n【已选定的续写方向】\n{direction}\n硬要求必须落实，参考条目和补充说明用于规划。未来构思不能当作已经发生的故事事实。{extra_block}\n\n{length_instruction}（从第 {start_chapter_num} 章起排），只返回 JSON：{json_schema_hint}。仅当与起点及之前的既有硬事实明确冲突时，请在 conflicts 逐条指出，并令 chapters 为空。"
     );
     let (output, usage) =
         model::request_tracked(db, run_id, profile, system, &prompt, 8192, "outline")?;
@@ -3229,7 +3241,9 @@ fn run_outline(
         .filter(|rows| !rows.is_empty() && rows.len() <= 30)
         .ok_or("未生成有效章纲，请重试。")?;
     let actual = chapters.len() as u64;
-    if rolling && automatic && !(min_chapters..=max_chapters).contains(&actual) {
+    if rolling && automatic && (!(min_chapters..=max_chapters).contains(&actual)
+        || (actual < max_chapters && output["arcStatus"] != "concluding"))
+    {
         return Err(format!(
             "本轮应生成 {min_chapters}–{max_chapters} 章章纲，实际收到 {actual} 章。"
         ));
@@ -3284,6 +3298,7 @@ fn run_outline(
         .map_err(|e| e.to_string())?;
     ensure_running(&tx, run_id)?;
     crate::continuation::update_plan_in_transaction(&tx, project_id, &plan_id, &patch)?;
+    crate::continuation::initialize_arc_progress(&tx, project_id, &plan_id)?;
     let mut committed = progress.clone();
     committed["minIndex"] = json!(min_index);
     committed["maxIndex"] = json!(min_index + added_count - 1);
@@ -3445,7 +3460,7 @@ fn run_draft(
         .unwrap_or(settings.target_draft_chars as u64);
     let low = (target * 3 / 4).max(crate::model_schema::DRAFT_HARD_MIN_CHARS as u64);
     let high = (target * 5 / 4).min(6000);
-    let prompt = format!("{ctx_text}\n\n【已选定的续写方向】\n{direction}\n\n请写出本章正文，只返回 JSON：{{\"title\":string,\"content\":string}}。content 目标约 {target} 字（不含空白），通常可在 {low}–{high} 字范围内按情节节奏调整。写完本章章纲安排的情节后自然收束，按自然段输出。");
+    let prompt = format!("{ctx_text}\n\n【已选定的续写方向】\n{direction}\n\n遵守硬要求，参考条目与补充说明用于辅助创作。请写出本章正文，只返回 JSON：{{\"title\":string,\"content\":string}}。content 目标约 {target} 字（不含空白），通常可在 {low}–{high} 字范围内按情节节奏调整。写完本章章纲安排的情节后自然收束，按自然段输出。");
     let (output, usage) =
         model::request_tracked(db, run_id, profile, system, &prompt, 8192, "draft")?;
     if one(

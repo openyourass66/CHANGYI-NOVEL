@@ -41,6 +41,7 @@ pub fn open(directory: &Path) -> Result<Connection> {
         .map_err(|e| e.to_string())?;
     migrate_creation_scope(&db)?;
     migrate_creation_workflow_settings(&db)?;
+    migrate_plan_items(&db)?;
     crate::project_fork::recover(&db, directory)?;
     crate::works::backfill(&db)?;
     crate::chapter_titles::backfill(&db)?;
@@ -70,6 +71,9 @@ fn migrate_creation_workflow_settings(db: &Connection) -> Result<()> {
         ("batchMemory", "INTEGER NOT NULL DEFAULT 1 CHECK(batchMemory IN (0, 1))"),
         ("coreMemoryFirst", "INTEGER NOT NULL DEFAULT 1 CHECK(coreMemoryFirst IN (0, 1))"),
         ("maxChaptersPerRun", "INTEGER NOT NULL DEFAULT 30 CHECK(typeof(maxChaptersPerRun) = 'integer' AND maxChaptersPerRun BETWEEN 1 AND 100)"),
+        ("chaptersPerRound", "INTEGER NOT NULL DEFAULT 4 CHECK(typeof(chaptersPerRound)='integer' AND chaptersPerRound BETWEEN 1 AND 10)"),
+        ("requirementItemsJson", "TEXT NOT NULL DEFAULT '[]'"),
+        ("legacyRequirementMigrated", "INTEGER NOT NULL DEFAULT 0 CHECK(legacyRequirementMigrated IN (0,1))"),
         ("targetDraftChars", "INTEGER NOT NULL DEFAULT 2000 CHECK(typeof(targetDraftChars) = 'integer' AND targetDraftChars BETWEEN 1000 AND 6000)"),
     ] {
         ensure_column(&tx, "NativeCreationSettings", column, definition)?;
@@ -134,6 +138,20 @@ fn extract_source_chapters(citations_json: &str, extra_chapter: Option<&str>) ->
         }
     }
     ids
+}
+
+fn migrate_plan_items(db: &Connection) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    for (column, definition) in [
+        ("requirementItemsJson", "TEXT NOT NULL DEFAULT '[]'"),
+        ("directionItemsJson", "TEXT NOT NULL DEFAULT '[]'"),
+        ("arcProgressJson", "TEXT"),
+        ("legacyMigrated", "INTEGER NOT NULL DEFAULT 0 CHECK(legacyMigrated IN (0,1))"),
+    ] {
+        ensure_column(&tx, "ContinuationPlan", column, definition)?;
+    }
+    tx.commit().map_err(|error| error.to_string())
 }
 
 fn migrate_creation_scope(db: &Connection) -> Result<()> {

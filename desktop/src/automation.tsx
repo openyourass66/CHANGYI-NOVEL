@@ -53,7 +53,12 @@ export function completionSound() {
 }
 function terminal(w: Workflow) { return ["done", "failed", "stalled"].includes(w.status); }
 function message(w: Workflow) {
-  if (w.status === "paused") return "任务已暂停，进度已保留";
+  if (w.status === "paused") {
+    if (w.pauseReason === "unresolved_conflict") {
+      return `发现 ${w.conflictDetails?.length ?? 1} 处未解决的实质冲突，已暂停等待处理`;
+    }
+    return "任务已暂停，进度已保留";
+  }
   if (w.status === "stalled") return "任务已中断，可继续未完成部分";
   if (w.status === "failed") return w.error || w.run?.error || "任务未能完成，请处理后继续";
   if (w.kind === "continue") {
@@ -61,9 +66,9 @@ function message(w: Workflow) {
       return `本轮已达单次安全上限（${w.maxChaptersPerRun ?? 30} 章）并保存断点，点击「继续续写」可无缝接上`;
     }
     if (w.stopReason === "concluded" || w.arcStatus === "concluding") {
-      return "本篇已自然收束并保存到作品库，可在续写工作台发起「全篇通查」";
+      return "本篇已通过全篇通查并自动完结，已保存到作品库";
     }
-    return "续写完成，已自动检查修订、沉淀卷摘要并保存到作品库";
+    return "续写完成，已自动检查修订、更新记忆与篇章进度并保存到作品库";
   }
   if (w.kind === "understand") return "理解分析完成；冲突及待审阅记忆可在故事记忆中查看";
   return w.currentTask === "direction" ? "候选方向已生成，请选择续写方向" : `${labels[w.currentTask ?? ""] ?? "任务"}完成`;
@@ -313,16 +318,17 @@ export function AutomationSettings() {
   </CardContent></Card>;
 }
 function buildLocalEstimate(args: AutoContinueOptions): WorkflowEstimate {
+  const perRound = Math.max(1, Math.min(10, args.chaptersPerRound ?? 4));
   const maxCap = args.maxChaptersPerRun ?? 30;
-  const target = args.lengthMode === "fixed" ? Math.max(1, args.targetChapters ?? 5) : null;
-  const chapters = target ?? Math.min(maxCap, 5);
-  const rounds = Math.max(1, Math.ceil(chapters / 5));
-  const reviewPerRound = args.batchReview === false ? Math.min(chapters, 5) : 1;
-  const memoryPerRound = args.batchMemory === false ? Math.min(chapters, 5) : 1;
+  const target = args.lengthMode === "fixed" ? Math.max(1, args.targetChapters ?? perRound) : null;
+  const chapters = target ?? Math.min(maxCap, perRound);
+  const rounds = Math.max(1, Math.ceil(chapters / perRound));
+  const reviewPerRound = args.batchReview === false ? Math.min(chapters, perRound) : 1;
+  const memoryPerRound = args.batchMemory === false ? Math.min(chapters, perRound) : 1;
   const fixMin = 0;
-  const fixMax = args.autoFixMode === "none" ? 0 : 1;
-  const perRoundMin = 1 + Math.min(chapters, 5) + reviewPerRound + memoryPerRound + fixMin;
-  const perRoundMax = 1 + Math.min(chapters, 6) + reviewPerRound + memoryPerRound + fixMax;
+  const fixMax = args.autoFixMode === "none" ? 0 : 2;
+  const perRoundMin = 1 + Math.min(chapters, perRound) + reviewPerRound + memoryPerRound + fixMin;
+  const perRoundMax = 1 + Math.min(chapters, perRound) + reviewPerRound + memoryPerRound + fixMax;
   return {
     estimatedRequestsMin: target ? rounds * perRoundMin : perRoundMin,
     estimatedRequestsMax: target ? rounds * perRoundMax : perRoundMax,
@@ -351,6 +357,7 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
       kind: "continue",
       authorized,
       lengthMode: args.lengthMode,
+      chaptersPerRound: args.chaptersPerRound ?? 4,
       ...(args.lengthMode === "fixed"
         ? {
             targetChapters: args.targetChapters ?? 5,
@@ -392,6 +399,7 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
           planId: input.planId,
           profileId: input.profileId,
           lengthMode: input.lengthMode,
+          chaptersPerRound: input.chaptersPerRound ?? 4,
           targetChapters: input.targetChapters ?? null,
           maxChaptersPerRun: input.maxChaptersPerRun ?? 30,
           autoFixMode: input.autoFixMode ?? "error_only",
@@ -408,10 +416,11 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
     if (!profile.isLocal) {
       const basePreview = estimate.preview;
       if (!basePreview) throw new Error("无法获取自动续写的云端发送范围，请稍后重试。");
+      const perRound = input.chaptersPerRound ?? 4;
       const modeDesc =
         input.lengthMode === "auto_arc"
-          ? `按蓝图自然完结本篇（每轮 4–6 章，单次安全上限 ${estimate.maxChaptersPerRun} 章）`
-          : `指定续写 ${estimate.targetChapters ?? 5} 章（约 ${estimate.estimatedRounds} 轮滚动）`;
+          ? `自动续写直至全篇通查通过（每轮 ${perRound} 章，末轮可少写，单次上限 ${estimate.maxChaptersPerRun} 章）`
+          : `指定续写 ${estimate.targetChapters ?? perRound} 章（每轮 ${perRound} 章，约 ${estimate.estimatedRounds} 轮）`;
       const callDesc = basePreview.note ??
         `本次预计共 ${estimate.estimatedRequestsMin}–${estimate.estimatedRequestsMax} 次请求，异常重试另计。`;
       const fixDesc =
@@ -448,7 +457,7 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
           <DialogHeader>
             <DialogTitle>确认启动分轮滚动续写</DialogTitle>
             <DialogDescription>
-              系统将按每轮 4–6 章无人值守自动推进，中途可随时暂停并保留断点。
+              系统将按每轮 {pending.args.chaptersPerRound ?? 4} 章自动推进（末轮可少写），每轮完成后自动更新记忆与篇章进度，直到全篇通查通过后完结。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2 rounded-lg border bg-muted/30 p-3.5 text-xs">
@@ -456,8 +465,8 @@ export function useAutoContinue(projectId: string, profiles: ProfileView[]) {
               <span className="text-muted-foreground">篇幅控制</span>
               <span className="text-right font-medium">
                 {pending.args.lengthMode === "auto_arc"
-                  ? `按蓝图自然完结本篇（安全上限 ${pending.estimate.maxChaptersPerRun} 章）`
-                  : `指定续写 ${pending.estimate.targetChapters ?? 5} 章（约 ${pending.estimate.estimatedRounds} 轮）`}
+                  ? `每轮 ${pending.args.chaptersPerRound ?? 4} 章，自动通查完结（安全上限 ${pending.estimate.maxChaptersPerRun} 章）`
+                  : `指定续写 ${pending.estimate.targetChapters ?? 4} 章（约 ${pending.estimate.estimatedRounds} 轮）`}
               </span>
             </div>
             <div className="flex justify-between gap-2">

@@ -52,10 +52,12 @@ describe("extractGuardrails & workflow labels", () => {
       coreMemoryFirst: true,
       maxChaptersPerRun: 30,
       targetDraftChars: 2000,
+      chaptersPerRound: 4,
     });
   });
 
-  it("registers style-sample label", () => {
+  it("registers style-sample and full-arc-check labels", () => {
     expect(taskLabels["style-sample"]).toBe("抽样生成文风指南");
+    expect(taskLabels["full-arc-check"]).toBe("全篇通查");
   });
 });

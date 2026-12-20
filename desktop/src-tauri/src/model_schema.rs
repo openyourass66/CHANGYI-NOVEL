@@ -236,7 +236,10 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
             text(value, "title", 0, 120, false)?;
             text(value, "content", 100, 200000, true)?;
         }
-        "continuity-check" => {
+        "continuity-check" | "full-arc-check" => {
+            if task == "full-arc-check" {
+                arc_goals(value, "missingGoals", true)?;
+            }
             let issues = rows(value, "issues", 0, 24, true)?;
             if issues.len() > 12 && issues.iter().any(|row| row.get("draftRef").is_none()) {
                 return Err("单章 issues 数量不得超过 12".into());
@@ -260,6 +263,19 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
             }
         }
         "draft-memory" => {
+            if value.get("concluded").is_some_and(|value| !value.is_boolean()) {
+                return Err("concluded 必须为布尔值".into());
+            }
+            arc_goals(value, "pendingGoals", value["concluded"] == true)?;
+            text(value, "roughTrajectory", 1, 3000, false)?;
+            for node in rows(value, "completedNodes", 0, 40, false)? {
+                text(node, "title", 1, 300, true)?;
+                text(node, "summary", 0, 1200, false)?;
+                if rows(node, "chapterNumbers", 1, 10, true)?.iter()
+                    .any(|number| !number.as_i64().is_some_and(|number| number > 0)) {
+                    return Err("chapterNumbers 须为正整数章号".into());
+                }
+            }
             text(value, "summary", 1, 700, false)?;
             for row in rows(value, "items", 0, 20, true)? {
                 choice(
@@ -287,6 +303,15 @@ pub fn validate(task: &str, value: &Value) -> Result<()> {
             }
         }
         _ => return Err("未知模型任务".into()),
+    }
+    Ok(())
+}
+
+fn arc_goals(value: &Value, field: &str, required: bool) -> Result<()> {
+    for goal in rows(value, field, 0, 100, required)? {
+        text(goal, "title", 1, 10000, true)?;
+        text(goal, "kind", 1, 120, false)?;
+        text(goal, "note", 0, 10000, false)?;
     }
     Ok(())
 }

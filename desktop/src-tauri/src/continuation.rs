@@ -30,6 +30,9 @@ pub fn route(
         ("PATCH", ["api", "projects", project_id, "plans", plan_id]) => {
             update_plan(db, project_id, plan_id, body).map(|plan| json!({"plan":plan}))
         }
+        ("POST", ["api", "projects", project_id, "plans", plan_id, "migration-preview"]) => {
+            migration_preview(db, project_id, plan_id)
+        }
         ("DELETE", ["api", "projects", project_id, "plans", plan_id]) => {
             delete_plan(db, project_id, plan_id)
         }
@@ -100,6 +103,7 @@ pub(crate) struct CreationSnapshot {
     pub start_chapter_id: Option<String>,
     pub start_chapter_number: Option<i64>,
     pub requirement: String,
+    pub requirement_items: Value,
     pub branch_mode: String,
 }
 
@@ -131,6 +135,7 @@ pub(crate) struct CreationWorkflowSettings {
     pub core_memory_first: bool,
     pub max_chapters_per_run: usize,
     pub target_draft_chars: usize,
+    pub chapters_per_round: usize,
 }
 
 impl Default for CreationWorkflowSettings {
@@ -142,6 +147,7 @@ impl Default for CreationWorkflowSettings {
             core_memory_first: true,
             max_chapters_per_run: 30,
             target_draft_chars: 2000,
+            chapters_per_round: 4,
         }
     }
 }
@@ -163,7 +169,12 @@ impl CreationWorkflowSettings {
         if !(1000..=6000).contains(&target_draft_chars) {
             return Err("正文目标字数须为 1000 至 6000 的整数。".into());
         }
+        let chapters_per_round = field(body, "chaptersPerRound", self.chapters_per_round)?;
+        if !(1..=10).contains(&chapters_per_round) {
+            return Err("每轮章数须为 1 至 10 的整数。".into());
+        }
         Ok(Self {
+            chapters_per_round,
             auto_fix_mode: field(body, "autoFixMode", self.auto_fix_mode)?,
             batch_review: field(body, "batchReview", self.batch_review)?,
             batch_memory: field(body, "batchMemory", self.batch_memory)?,
@@ -186,13 +197,15 @@ pub(crate) fn creation_settings_row(db: &Connection, project_id: &str) -> Result
     let mut row = query(
         db,
         "SELECT startChapterId,requirement,branchMode,updatedAt,autoFixMode,batchReview,batchMemory,
-                coreMemoryFirst,maxChaptersPerRun,targetDraftChars FROM NativeCreationSettings WHERE projectId=?",
+                coreMemoryFirst,maxChaptersPerRun,targetDraftChars,chaptersPerRound,requirementItemsJson,legacyRequirementMigrated FROM NativeCreationSettings WHERE projectId=?",
         &[json!(project_id)],
     )?
     .into_iter()
     .next();
     if let Some(row) = row.as_mut() {
-        for field in ["batchReview", "batchMemory", "coreMemoryFirst"] {
+        row["requirementItems"] = parse_json(row, "requirementItemsJson", json!([]));
+        row.as_object_mut().unwrap().remove("requirementItemsJson");
+        for field in ["batchReview", "batchMemory", "coreMemoryFirst", "legacyRequirementMigrated"] {
             row[field] = json!(row[field].as_i64() == Some(1));
         }
     }
@@ -210,12 +223,13 @@ pub(crate) fn persist_creation_settings(
     execute(
         db,
         "INSERT INTO NativeCreationSettings(projectId,startChapterId,requirement,branchMode,updatedAt,
-            autoFixMode,batchReview,batchMemory,coreMemoryFirst,maxChaptersPerRun,targetDraftChars)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(projectId) DO UPDATE SET
+            autoFixMode,batchReview,batchMemory,coreMemoryFirst,maxChaptersPerRun,targetDraftChars,chaptersPerRound)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(projectId) DO UPDATE SET
             startChapterId=excluded.startChapterId,requirement=excluded.requirement,
             branchMode=excluded.branchMode,updatedAt=excluded.updatedAt,autoFixMode=excluded.autoFixMode,
             batchReview=excluded.batchReview,batchMemory=excluded.batchMemory,coreMemoryFirst=excluded.coreMemoryFirst,
-            maxChaptersPerRun=excluded.maxChaptersPerRun,targetDraftChars=excluded.targetDraftChars",
+            maxChaptersPerRun=excluded.maxChaptersPerRun,targetDraftChars=excluded.targetDraftChars,
+            chaptersPerRound=excluded.chaptersPerRound",
         &[
             json!(project_id),
             json!(start_chapter_id),
@@ -228,6 +242,7 @@ pub(crate) fn persist_creation_settings(
             json!(workflow.core_memory_first),
             json!(workflow.max_chapters_per_run),
             json!(workflow.target_draft_chars),
+            json!(workflow.chapters_per_round),
         ],
     )?;
     Ok(())
@@ -305,7 +320,7 @@ pub(crate) fn creation_snapshot(db: &Connection, project_id: &str) -> Result<Cre
     let chapters = project_chapters(db, project_id)?;
     let settings = query(
         db,
-        "SELECT requirement FROM NativeCreationSettings WHERE projectId=?",
+        "SELECT requirement,requirementItemsJson FROM NativeCreationSettings WHERE projectId=?",
         &[json!(project_id)],
     )?;
     let requirement = settings.first()
@@ -316,6 +331,7 @@ pub(crate) fn creation_snapshot(db: &Connection, project_id: &str) -> Result<Cre
         start_chapter_id: chapters.last().and_then(|c| c["id"].as_str()).map(str::to_owned),
         start_chapter_number: last.and_then(|pos| effective_chapter_number(&chapters, pos)),
         requirement,
+        requirement_items: settings.first().map(|row| parse_json(row, "requirementItemsJson", json!([]))).unwrap_or(json!([])),
         branch_mode: "free".into(),
     })
 }
@@ -362,6 +378,9 @@ fn get_creation_settings(db: &Connection, project_id: &str) -> Result<Value> {
             "isDefaultLastChapter": configured_id.is_none() || is_last,
             "startChapterMissing": missing,
             "requirement": requirement,
+            "requirementItems": saved.as_ref().map(|row| row["requirementItems"].clone()).unwrap_or(json!([])),
+            "legacyRequirementMigrated": saved.as_ref().is_some_and(|row| row["legacyRequirementMigrated"] == true),
+            "chaptersPerRound": workflow.chapters_per_round,
             "branchMode": branch_mode,
             "autoFixMode": workflow.auto_fix_mode.as_str(),
             "batchReview": workflow.batch_review,
@@ -437,21 +456,17 @@ fn save_creation_settings(db: &mut Connection, project_id: &str, body: &Value) -
         branch_mode,
         workflow,
     )?;
+    persist_creation_items(&tx, project_id, body)?;
     let mut response = get_creation_settings(&tx, project_id)?;
     if let Some(edit) = body.get("plan") {
         let plan_id = edit["id"].as_str().ok_or("请选择要修改的方向。")?;
         let version = edit["version"].as_i64().ok_or("缺少方向版本。")?;
-        let summary = edit.get("summary").ok_or("缺少方向蓝图。")?;
-        response["plan"] = update_plan_in_transaction(
-            &tx,
-            project_id,
-            plan_id,
-            &json!({
-                "expectedVersion": version,
-                "summary": summary,
-                "creationRequirement": requirement,
-            }),
-        )?;
+        let mut patch = edit.clone();
+        patch["expectedVersion"] = json!(version);
+        if body.get("requirement").is_some() {
+            patch["creationRequirement"] = json!(requirement);
+        }
+        response["plan"] = update_plan_in_transaction(&tx, project_id, plan_id, &patch)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(response)
@@ -480,7 +495,11 @@ fn plan_view(mut row: Value, draft_count: i64, first: i64, chapters: &[Value]) -
         .map(|n| json!(n))
         .unwrap_or(Value::Null);
     row["isBranch"] = json!(row["continuationScope"] != "project_end" && is_branch_start(chapters, start_id.as_deref(), start_num));
-    for field in ["outlineJson", "relatedThreadsJson"] {
+    row["requirementItems"] = parse_json(&row, "requirementItemsJson", json!([]));
+    row["directionItems"] = parse_json(&row, "directionItemsJson", json!([]));
+    row["arcProgress"] = parse_json(&row, "arcProgressJson", Value::Null);
+    row["legacyMigrated"] = json!(row["legacyMigrated"] == 1);
+    for field in ["outlineJson", "relatedThreadsJson", "requirementItemsJson", "directionItemsJson", "arcProgressJson"] {
         row.as_object_mut().unwrap().remove(field);
     }
     row
@@ -534,10 +553,151 @@ fn text(body: &Value, field: &str, max: usize) -> Result<String> {
     Ok(value.into())
 }
 
+fn patched_flag(body: &Value, field: &str, default: bool) -> Result<bool> {
+    body.get(field)
+        .map(|value| value.as_bool().ok_or_else(|| format!("字段格式无效：{field}")))
+        .transpose()
+        .map(|value| value.unwrap_or(default))
+}
+
+fn item_strength(field: &str, kind: &str, strength: Option<&str>) -> Result<&'static str> {
+    match (field, kind) {
+        ("requirementItems", "must_preserve" | "redline")
+        | ("directionItems", "must_write" | "closing_goal") => Ok("hard"),
+        ("requirementItems", "source_reference" | "style_preference")
+        | ("directionItems", "theme" | "starting_point" | "rough_arc") => Ok("reference"),
+        (_, "custom") => match strength {
+            Some("hard") => Ok("hard"),
+            Some("reference") | None => Ok("reference"),
+            _ => Err("条目强度无效。".into()),
+        },
+        _ => Err(format!("条目类型无效：{kind}")),
+    }
+}
+
+fn patched_items(body: &Value, field: &str, default: &Value) -> Result<Value> {
+    let Some(value) = body.get(field) else {
+        return Ok(default.clone());
+    };
+    let rows = value.as_array().ok_or_else(|| format!("字段格式无效：{field}"))?;
+    let mut ids = std::collections::HashSet::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = trimmed_text(row, "id")?;
+        let kind = trimmed_text(row, "kind")?;
+        let content = trimmed_text(row, "content")?;
+        if id.is_empty() || content.is_empty() || !ids.insert(id) {
+            return Err("条目须有唯一编号及非空内容。".into());
+        }
+        let strength = row.get("strength")
+            .map(|value| value.as_str().ok_or("条目强度无效。"))
+            .transpose()?;
+        let mut item = json!({"id":id,"kind":kind,"content":content,
+            "strength":item_strength(field, kind, strength)?});
+        if row.get("label").is_some_and(|value| !value.is_null()) {
+            item["label"] = json!(trimmed_text(row, "label")?);
+        }
+        items.push(item);
+    }
+    Ok(json!(items))
+}
+
+pub(crate) fn persist_creation_items(db: &Connection, project_id: &str, body: &Value) -> Result<()> {
+    let items = body.get("requirementItems")
+        .map(|_| patched_items(body, "requirementItems", &Value::Null))
+        .transpose()?;
+    let migrated = body.get("legacyRequirementMigrated")
+        .map(|_| patched_flag(body, "legacyRequirementMigrated", false))
+        .transpose()?;
+    execute(db, "UPDATE NativeCreationSettings SET requirementItemsJson=COALESCE(?,requirementItemsJson),
+        legacyRequirementMigrated=COALESCE(?,legacyRequirementMigrated) WHERE projectId=?",
+        &[json!(items.map(|items| items.to_string())), json!(migrated), json!(project_id)])?;
+    Ok(())
+}
+
+pub(crate) fn save_plan_items(
+    db: &Connection, plan_id: &str, body: &Value, requirements: &Value,
+) -> Result<()> {
+    let requirements = patched_items(body, "requirementItems", requirements)?;
+    let directions = patched_items(body, "directionItems", &json!([]))?;
+    let migrated = patched_flag(body, "legacyMigrated", false)?;
+    execute(db, "UPDATE ContinuationPlan SET requirementItemsJson=?,directionItemsJson=?,legacyMigrated=? WHERE id=?",
+        &[json!(requirements.to_string()), json!(directions.to_string()), json!(migrated), json!(plan_id)])?;
+    Ok(())
+}
+
+pub(crate) fn initialize_arc_progress(db: &Connection, project: &str, plan: &str) -> Result<()> {
+    let guidance = crate::context::CreationGuidance::load(db, project, Some(plan))?;
+    if guidance.progress.is_object() {
+        return Ok(());
+    }
+    let directions = guidance.directions.as_array().into_iter().flatten();
+    let trajectory = directions.clone()
+        .filter(|item| item["kind"] == "rough_arc")
+        .filter_map(|item| item["content"].as_str()).collect::<Vec<_>>().join("\n");
+    let pending = directions.filter(|item| item["strength"] == "hard")
+        .map(|item| json!({"title":item["label"].as_str().unwrap_or_else(|| item["content"].as_str().unwrap_or("")),
+            "kind":item["kind"],"note":item["content"]})).collect::<Vec<_>>();
+    let progress = json!({
+        "roughTrajectory":if trajectory.is_empty() { guidance.summary } else { trajectory },
+        "completedNodes":[], "pendingGoals":pending, "updatedAt":chrono::Utc::now().to_rfc3339(),
+    });
+    execute(db, "UPDATE ContinuationPlan SET arcProgressJson=? WHERE projectId=? AND id=?",
+        &[json!(progress.to_string()),json!(project),json!(plan)])?;
+    Ok(())
+}
+
+fn migration_preview(db: &Connection, project_id: &str, plan_id: &str) -> Result<Value> {
+    let plan = one(db, "SELECT creationRequirement,summary FROM ContinuationPlan WHERE id=? AND projectId=?",
+        &[json!(plan_id), json!(project_id)])?;
+    let project = creation_settings_row(db, project_id)?.unwrap_or(Value::Null);
+    let requirement = plan["creationRequirement"].as_str().filter(|s| !s.trim().is_empty())
+        .or_else(|| project["requirement"].as_str()).unwrap_or("");
+    let summary = plan["summary"].as_str().unwrap_or("");
+    let requirement_kinds: &[(&str, &[&str])] = &[
+        ("redline", &["红线", "禁止", "不要", "不可"]),
+        ("must_preserve", &["必须保留", "保留", "维持"]),
+        ("style_preference", &["文风", "口吻", "视角"]),
+        ("source_reference", &["原著", "参照", "对照"]),
+    ];
+    let direction_kinds: &[(&str, &[&str])] = &[
+        ("theme", &["主题"]),
+        ("starting_point", &["起点"]),
+        ("must_write", &["必写"]),
+        ("closing_goal", &["收束", "结局", "接回"]),
+    ];
+    let split = |raw: &str, field: &str, kinds: &[(&str, &[&str])], fallback: &str| {
+        raw.split(['\n', '；', ';', '。', '•', '●'])
+            .map(|s| {
+                let s = s.trim().trim_start_matches(['-', '*', '·', ' ']);
+                let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+                if rest.len() < s.len() && rest.starts_with(['.', '、', ')', '）']) {
+                    rest[rest.char_indices().nth(1).map_or(rest.len(), |(i, _)| i)..].trim()
+                } else {
+                    s
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .map(|(i, content)| {
+                let kind = kinds.iter().find(|(_, words)| words.iter().any(|word| content.contains(word)))
+                    .map_or(fallback, |(kind, _)| *kind);
+                json!({"id":format!("legacy-{field}-{}", i + 1), "kind":kind, "content":content,
+                    "strength":item_strength(field, kind, None).expect("known migration kind")})
+            }).collect::<Vec<_>>()
+    };
+    Ok(json!({
+        "requirementCandidates":split(requirement, "requirementItems", requirement_kinds, "custom"),
+        "directionCandidates":split(summary, "directionItems", direction_kinds, "rough_arc"),
+        "legacyRequirement":requirement, "legacySummary":summary,
+    }))
+}
+
 fn create_plan(db: &mut Connection, project_id: &str, body: &Value) -> Result<Value> {
     project(db, project_id)?;
-    let summary = text(body, "summary", 10000)?;
-    if summary.is_empty() {
+    let directions = patched_items(body, "directionItems", &json!([]))?;
+    let summary = if body["summary"].is_null() { String::new() } else { text(body, "summary", 10000)? };
+    if summary.is_empty() && directions == json!([]) {
         return Err("请填写方向说明。".into());
     }
     let name = body["direction"].as_str().unwrap_or("").trim();
@@ -545,7 +705,10 @@ fn create_plan(db: &mut Connection, project_id: &str, body: &Value) -> Result<Va
         return Err("方向名称最多 300 字。".into());
     }
     let direction = if name.is_empty() {
-        summary
+        let fallback = if summary.is_empty() {
+            directions[0]["label"].as_str().unwrap_or_else(|| directions[0]["content"].as_str().unwrap_or(""))
+        } else { &summary };
+        fallback
             .lines()
             .next()
             .unwrap_or("")
@@ -579,6 +742,7 @@ fn create_plan(db: &mut Connection, project_id: &str, body: &Value) -> Result<Va
     execute(&tx,"INSERT INTO ContinuationPlan(continuationScope,id,projectId,direction,summary,outlineJson,relatedThreadsJson,status,version,startChapterId,startChapterNumber,creationRequirement,branchMode,createdAt,updatedAt) VALUES('project_end',?,?,?,?,'[]',?,?,1,?,?,?,?,?,?)",
         &[json!(plan_id),json!(project_id),json!(direction),json!(summary),json!(related),
             json!(if selected{"active"}else{"draft"}),json!(snapshot.start_chapter_id),json!(snapshot.start_chapter_number),json!(snapshot.requirement),json!(snapshot.branch_mode),json!(now()),json!(now())])?;
+    save_plan_items(&tx, &plan_id, body, &snapshot.requirement_items)?;
     if let Some(start_number) = snapshot.start_chapter_number.filter(|n| *n > 0) {
         crate::chapter_titles::save_plan(&tx, &plan_id, start_number + 1)?;
     }
@@ -769,7 +933,11 @@ pub(crate) fn update_plan_in_transaction(
     } else {
         current["refEndChapterNumber"].as_i64().filter(|n| *n > 0)
     };
-    let material = direction_changed
+    let requirements = patched_items(body, "requirementItems", &current["requirementItems"])?;
+    let directions = patched_items(body, "directionItems", &current["directionItems"])?;
+    let migrated = patched_flag(body, "legacyMigrated", current["legacyMigrated"] == true)?;
+    let items_changed = requirements != current["requirementItems"] || directions != current["directionItems"];
+    let material = items_changed || current["legacyMigrated"] != migrated || direction_changed
         || current["summary"] != json!(summary)
         || current["creationRequirement"] != requirement
         || outline.is_some()
@@ -792,13 +960,18 @@ pub(crate) fn update_plan_in_transaction(
             db,
             "UPDATE ContinuationPlan SET direction=?,summary=?,creationRequirement=?,
                 outlineJson=COALESCE(?,outlineJson),relatedThreadsJson=?,status=?,refEndChapterNumber=?,
+                requirementItemsJson=?,directionItemsJson=?,legacyMigrated=?,
                 version=version+1,updatedAt=? WHERE id=?",
             &[
                 json!(direction), json!(summary), json!(requirement),
                 json!(outline.map(|outline| outline.to_string())), json!(related.to_string()),
-                json!(status), json!(ref_end), json!(now()), json!(plan_id),
+                json!(status), json!(ref_end), json!(requirements.to_string()), json!(directions.to_string()),
+                json!(migrated), json!(now()), json!(plan_id),
             ],
         )?;
+    }
+    if items_changed || current["summary"] != json!(summary) || current["creationRequirement"] != requirement {
+        invalidate_checks(db, project_id, plan_id)?;
     }
     plan(db, project_id, plan_id)
 }
@@ -1094,6 +1267,7 @@ mod tests {
                 core_memory_first: false,
                 max_chapters_per_run: 100,
                 target_draft_chars: 1000,
+                chapters_per_round: 4,
             }
         );
 

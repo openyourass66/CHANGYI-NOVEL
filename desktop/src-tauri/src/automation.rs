@@ -30,6 +30,12 @@ struct Rolling {
     length_mode: String,
     target_chapters: Option<usize>,
     max_chapters_per_run: usize,
+    #[serde(rename = "chaptersPerRound", default = "default_chapters_per_round")]
+    chapters_per_run: usize,
+    #[serde(default)]
+    pause_reason: Option<String>,
+    #[serde(default)]
+    conflict_details: Vec<Value>,
     auto_fix_mode: String,
     batch_review: bool,
     batch_memory: bool,
@@ -41,6 +47,10 @@ struct Rolling {
     generated_in_run: usize,
     arc_status: Option<String>,
     stop_reason: Option<String>,
+}
+
+fn default_chapters_per_round() -> usize {
+    crate::continuation::CreationWorkflowSettings::default().chapters_per_round
 }
 
 impl Rolling {
@@ -66,6 +76,10 @@ impl Rolling {
                 })
                 .transpose()
         };
+        let chapters_per_run = number("chaptersPerRound")?.unwrap_or(settings.chapters_per_round);
+        if !(1..=10).contains(&chapters_per_run) {
+            return Err("每轮章数须为 1 至 10 的整数。".into());
+        }
         let target = number("targetChapters")?;
         let outline_count = number("outlineCount")?;
         let auto_fix_mode = body
@@ -94,6 +108,9 @@ impl Rolling {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         Ok(Self {
+            chapters_per_run,
+            pause_reason: None,
+            conflict_details: Vec::new(),
             length_mode: mode.into(),
             target_chapters: (mode == "fixed").then(|| target.or(outline_count).unwrap_or(5)),
             max_chapters_per_run: number("maxChaptersPerRun")?
@@ -113,13 +130,13 @@ impl Rolling {
     }
 
     fn limit(&self) -> usize {
-        self.target_chapters.unwrap_or(self.max_chapters_per_run)
+        self.target_chapters.unwrap_or(self.max_chapters_per_run).min(self.max_chapters_per_run)
     }
 
     fn stop_reason(&self) -> Option<&'static str> {
-        if let Some(target) = self.target_chapters {
-            (self.generated_in_run >= target).then_some("target_reached")
-        } else if self.arc_status.as_deref() == Some("concluding") {
+        if self.target_chapters.is_some_and(|target| self.generated_in_run >= target) {
+            Some("target_reached")
+        } else if self.target_chapters.is_none() && self.arc_status.as_deref() == Some("concluding") {
             Some("concluded")
         } else {
             (self.generated_in_run >= self.max_chapters_per_run).then_some("safety_cap")
@@ -138,7 +155,7 @@ impl Rolling {
             steps.push(json!({"taskType":"continuity-fix","payload":payload}));
             let fix = steps.last_mut().unwrap();
             fix["payload"]["severityFilter"] = json!(self.auto_fix_mode);
-            fix["payload"]["autoRecheck"] = json!(!self.batch_review && !self.batch_memory);
+            fix["payload"]["autoRecheck"] = json!(false);
         }
         steps.push(json!({"taskType":"draft-memory","payload":payload}));
         steps.last_mut().unwrap()["payload"]["batchMode"] = json!(self.batch_memory);
@@ -150,14 +167,6 @@ impl Rolling {
             "outlineMode":if self.target_chapters.is_some(){"fixed"}else{"auto"},
             "minChapterCount":min,"maxChapterCount":max,"outlineCount":max,
             "stageNote":self.stage_note,"round":self.round,"coreMemoryFirst":self.core_memory_first}})
-    }
-}
-
-fn round_size(remaining: usize) -> usize {
-    match remaining {
-        0..=6 => remaining,
-        7..=8 => 4,
-        _ => 5,
     }
 }
 
@@ -209,16 +218,12 @@ fn new_round(db: &Connection, project: &str, plan: &str, rolling: &Rolling) -> R
     if remaining == 0 {
         return Err("本次自动续写已达到章数限制。".into());
     }
-    let max = if rolling.target_chapters.is_some() {
-        round_size(remaining)
-    } else {
-        remaining.min(6)
-    };
+    let max = remaining.min(rolling.chapters_per_run);
     let pending = outstanding(db, &row)?;
     if let Some(first) = pending.first() {
         return Ok(rolling.round_steps(plan, *first, pending[pending.len().min(max) - 1]));
     }
-    Ok(vec![rolling.outline_step(plan, max.min(4), max)])
+    Ok(vec![rolling.outline_step(plan, if rolling.target_chapters.is_some() { max } else { 1 }, max)])
 }
 
 fn request_budget(rolling: &Rolling, pending: usize, ceiling: bool) -> (usize, usize) {
@@ -228,32 +233,24 @@ fn request_budget(rolling: &Rolling, pending: usize, ceiling: bool) -> (usize, u
     let mut requests = 0;
     let mut rounds = 0;
     while remaining > 0 {
-        let count = if fixed {
-            round_size(remaining)
-        } else {
-            remaining.min(4)
-        };
         let outline_needed = prepared == 0;
-        let count = if !outline_needed {
-            let count = if fixed { count } else { remaining.min(6) }.min(prepared);
-            prepared -= count;
-            count
-        } else {
+        let count = remaining.min(rolling.chapters_per_run);
+        let count = if outline_needed {
             requests += 1;
+            if fixed { count } else { 1 }
+        } else {
+            let count = count.min(prepared);
+            prepared -= count;
             count
         };
         remaining -= count;
         rounds += 1;
         requests += count;
-        requests += if rolling.batch_review { 1 } else { count };
-        requests += if rolling.batch_memory { 1 } else { count };
+        let review_requests = if rolling.batch_review { if count > 6 { 2 } else { 1 } } else { count };
+        requests += review_requests;
+        requests += if rolling.batch_memory { 1 } else { count + 1 };
         if ceiling && rolling.auto_fix_mode != "none" {
-            requests += count
-                * if !rolling.batch_review && !rolling.batch_memory {
-                    2
-                } else {
-                    1
-                };
+            requests += count + review_requests;
         }
         if !fixed && !ceiling && outline_needed {
             break;
@@ -275,7 +272,12 @@ fn estimate(db: &Connection, root: &Path, project: &str, body: &Value) -> Result
     let rolling = Rolling::from_request(db, project, body)?;
     let pending = outstanding(db, &plan)?.len();
     let (min, _) = request_budget(&rolling, pending, false);
-    let (max, rounds) = request_budget(&rolling, pending, true);
+    let (mut max, rounds) = request_budget(&rolling, pending, true);
+    if rolling.target_chapters.is_none() {
+        // Each round could enter full review and reveal a gap requiring another round.
+        let initial = draft_count(db, project, plan_id)?;
+        max += (1..=rolling.limit()).map(|added| (initial + added).div_ceil(4)).sum::<usize>();
+    }
     let scope = crate::context::CreationScope::from_plan(db, project, plan_id)?;
     let compact = crate::context::build_draft_window(
         db,
@@ -289,7 +291,7 @@ fn estimate(db: &Connection, root: &Path, project: &str, body: &Value) -> Result
     )?
     .is_some();
     let chapter_budget = crate::context::draft_context_char_budget(compact);
-    let mut request = rolling.outline_step(plan_id, 1, rolling.limit().min(6));
+    let mut request = rolling.outline_step(plan_id, 1, rolling.limit().min(rolling.chapters_per_run));
     request["profileId"] = body["profileId"].clone();
     let mut preview = analysis::preview(db, root, project, &request)?["preview"].clone();
     let total_chars = preview["totalChars"].as_u64().unwrap_or(0) as usize
@@ -303,11 +305,11 @@ fn estimate(db: &Connection, root: &Path, project: &str, body: &Value) -> Result
     preview["estimatedPromptChars"] = json!(total_chars);
     preview["avgPromptChars"] = json!(total_chars.div_ceil(max.max(1)));
     preview["taskLabel"] = json!("分轮滚动自动续写");
-    preview["note"] = json!(format!("本次授权涵盖章纲、正文、连续性审查和记忆沉淀，预计 {min}–{max} 次请求，异常重试另计。发送内容包括创作红线、方向蓝图、相关原文和记忆以及续写正文。"));
+    preview["note"] = json!(format!("本次授权涵盖章纲、正文、连续性审查与修订、记忆沉淀及全篇通查，预计 {min}–{max} 次请求，异常重试另计。发送内容包括创作红线、方向蓝图、相关原文和记忆以及续写正文。"));
     Ok(
         json!({"estimatedRequestsMin":min,"estimatedRequestsMax":max,
         "legacyRequestsEstimate":1+rolling.limit()*3,"estimatedRounds":rounds,
-        "maxChaptersPerRun":rolling.max_chapters_per_run,"lengthMode":rolling.length_mode,
+        "maxChaptersPerRun":rolling.max_chapters_per_run,"chaptersPerRound":rolling.chapters_per_run,"lengthMode":rolling.length_mode,
         "targetChapters":rolling.target_chapters,"contextCharsPerChapter":chapter_budget,"preview":preview}),
     )
 }
@@ -506,6 +508,9 @@ pub fn route(
                 return Err("该流程已经结束。".into());
             }
             let config = decode(&row, "configJson");
+            if config["rolling"]["stopReason"] == "safety_cap" {
+                return Err("本次续写已达到章数上限，请从当前进度发起新一轮流程。".into());
+            }
             if live(workflow) {
                 return if row["status"] == "running" {
                     Ok(json!({"ok":true}))
@@ -569,15 +574,21 @@ fn list_snapshot(db: &Connection) -> Result<Value> {
             "generatedInRun",
             "arcStatus",
             "stopReason",
+            "chaptersPerRound",
+            "pauseReason",
+            "conflictDetails",
         ] {
             row[field] = rolling[field].clone();
+        }
+        if rolling.is_object() && row["chaptersPerRound"].is_null() {
+            row["chaptersPerRound"] = json!(default_chapters_per_round());
         }
         if let (Some(project), Some(plan), Some(initial)) = (
             row["projectId"].as_str(),
             row["planId"].as_str(),
             rolling["initialDrafts"].as_u64(),
         ) {
-            if matches!(
+            if rolling["stopReason"] != "safety_cap" && matches!(
                 row["status"].as_str(),
                 Some("running" | "paused" | "failed")
             ) {
@@ -637,7 +648,7 @@ fn list_snapshot(db: &Connection) -> Result<Value> {
     for row in standalone {
         let run = analysis::status(db, row["id"].as_str().ok_or("任务不存在。")?)?;
         rows.push(json!({"id":format!("run-{}",row["id"].as_str().unwrap_or("")),"projectId":row["projectId"],"projectName":row["projectName"],"kind":"single","status":run["status"],"currentTask":run["taskType"],"run":run,"notified":0,"sound":true,
-            "round":null,"lengthMode":null,"targetChapters":null,"maxChaptersPerRun":null,"generatedInRun":null,"arcStatus":null,"stopReason":null}));
+            "round":null,"lengthMode":null,"targetChapters":null,"maxChaptersPerRun":null,"generatedInRun":null,"arcStatus":null,"stopReason":null,"chaptersPerRound":null,"pauseReason":null,"conflictDetails":null}));
     }
     Ok(json!({"workflows":rows}))
 }
@@ -675,7 +686,9 @@ pub fn start(db: &mut Connection, root: &Path, project: &str, body: &Value) -> R
             &[json!(plan_id), json!(project)],
         )?;
         if !query(db,
-            "SELECT id FROM NativeWorkflow WHERE projectId=? AND status='paused' AND json_extract(configJson,'$.planId')=? LIMIT 1",
+            "SELECT id FROM NativeWorkflow WHERE projectId=? AND status='paused'
+                AND json_extract(configJson,'$.planId')=?
+                AND json_extract(configJson,'$.rolling.stopReason') IS NOT 'safety_cap' LIMIT 1",
             &[json!(project), json!(plan_id)])?.is_empty() {
             return Err("本方向有已暂停的自动流程，请先恢复或取消。".into());
         }
@@ -703,6 +716,7 @@ pub fn start(db: &mut Connection, root: &Path, project: &str, body: &Value) -> R
                 "lengthMode",
                 "targetChapters",
                 "maxChaptersPerRun",
+                "chaptersPerRound",
                 "autoFixMode",
                 "batchReview",
                 "batchMemory",
@@ -718,6 +732,9 @@ pub fn start(db: &mut Connection, root: &Path, project: &str, body: &Value) -> R
                 "SELECT COALESCE(MAX(round),0) FROM (
                     SELECT CAST(json_extract(configJson,'$.rolling.round') AS INTEGER) AS round
                     FROM NativeWorkflow WHERE projectId=?1 AND json_extract(configJson,'$.planId')=?2
+                    UNION ALL
+                    SELECT CAST(json_extract(arcProgressJson,'$.lastRound') AS INTEGER)
+                    FROM ContinuationPlan WHERE projectId=?1 AND id=?2
                     UNION ALL
                     SELECT CAST(substr(key,5) AS INTEGER)
                     FROM MemoryEntry WHERE projectId=?1 AND planId=?2 AND category='summary' AND key GLOB 'arc:[0-9]*'
@@ -861,10 +878,10 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
             let finished = now();
             let mut config = config;
             let mut through_index = None;
+            let mut status = "done";
             if !config["rolling"].is_null() {
-                through_index = Some(steps.as_array().and_then(|items| items.last())
-                    .and_then(|step| step["payload"]["maxIndex"].as_i64())
-                    .ok_or("本轮缺少结束章序。")?);
+                let last = steps.as_array().and_then(|items| items.last()).ok_or("本轮缺少流程步骤。")?;
+                through_index = Some(last["payload"]["maxIndex"].as_i64().ok_or("本轮缺少结束章序。")?);
                 let mut rolling: Rolling =
                     serde_json::from_value(config["rolling"].clone()).map_err(|e| e.to_string())?;
                 let project = row["projectId"].as_str().ok_or("项目不存在。")?;
@@ -874,10 +891,29 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
                 if generated <= rolling.generated_in_run {
                     return Err("本轮没有新增正文，请检查当前方向的章纲。".into());
                 }
+                if rolling.target_chapters.is_none() && last["taskType"] == "draft-memory" {
+                    let guidance = crate::context::CreationGuidance::load(&tx, project, Some(plan))?;
+                    if guidance.progress["lastRound"] == rolling.round
+                        && guidance.progress["pendingGoals"].as_array().is_some_and(Vec::is_empty)
+                    {
+                        let mut steps = steps.as_array().cloned().ok_or("流程步骤无效。")?;
+                        steps.push(json!({"taskType":"full-arc-check","payload":{
+                            "planId":plan,"maxIndex":through_index,"fullArc":true,"rolling":true}}));
+                        execute(&tx, "UPDATE NativeWorkflow SET stepsJson=?,updatedAt=? WHERE id=?",
+                            &[json!(json!(steps).to_string()),json!(finished),json!(workflow)])?;
+                        tx.commit().map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                }
+                if last["taskType"] != "full-arc-check" || config["rolling"]["fullArcRunId"].is_null() {
+                    rolling.arc_status = Some("continuing".into());
+                }
                 rolling.generated_in_run = generated;
                 rolling.stop_reason = rolling.stop_reason().map(str::to_owned);
                 if rolling.stop_reason.is_none() {
-                    crate::works::archive(&tx, &current, finished, through_index)?;
+                    if rolling.target_chapters.is_some() {
+                        crate::works::archive(&tx, &current, finished, through_index)?;
+                    }
                     rolling.round += 1;
                     rolling.arc_status = None;
                     let mut steps = steps.as_array().cloned().ok_or("流程步骤无效。")?;
@@ -896,15 +932,26 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
                     tx.commit().map_err(|e| e.to_string())?;
                     continue;
                 }
+                if rolling.stop_reason.as_deref() == Some("concluded") {
+                    let review = config["rolling"]["fullArcRunId"].as_str().ok_or("全篇通查尚未通过。")?;
+                    let drafts = crate::draft_tasks::scoped_drafts(&tx, project, plan, None, &Value::Null)?;
+                    crate::draft_tasks::ensure_checked(&drafts, Some(review))?;
+                    through_index = None;
+                    execute(&tx, "UPDATE ContinuationPlan SET status='done',updatedAt=? WHERE id=? AND projectId=?",
+                        &[json!(finished),json!(plan),json!(project)])?;
+                } else if rolling.stop_reason.as_deref() == Some("safety_cap") {
+                    // Legacy backfill archives done workflows on database open.
+                    status = "paused";
+                }
                 config["rolling"] = json!(rolling);
             }
-            if current["kind"] == "continue" {
+            if current["kind"] == "continue" && status == "done" {
                 crate::works::archive(&tx, &current, finished, through_index)?;
             }
             execute(
                 &tx,
-                "UPDATE NativeWorkflow SET status='done',configJson=?,updatedAt=? WHERE id=?",
-                &[json!(config.to_string()), json!(finished), json!(workflow)],
+                "UPDATE NativeWorkflow SET status=?,configJson=?,updatedAt=? WHERE id=?",
+                &[json!(status), json!(config.to_string()), json!(finished), json!(workflow)],
             )?;
             tx.commit().map_err(|e| e.to_string())?;
             return Ok(());
@@ -1010,19 +1057,98 @@ fn process(db: &mut Connection, root: &Path, workflow: &str) -> Result<()> {
             let mut rolling: Rolling =
                 serde_json::from_value(config["rolling"].clone()).map_err(|e| e.to_string())?;
             let plan = config["planId"].as_str().ok_or("续写方向不存在。")?;
-            rolling.arc_status = Some(
-                progress["arcStatus"]
-                    .as_str()
-                    .unwrap_or("continuing")
-                    .to_owned(),
-            );
+            rolling.arc_status = Some("continuing".to_owned());
             let mut steps = steps.as_array().cloned().ok_or("流程步骤无效。")?;
             steps.extend(rolling.round_steps(plan, min, max));
             config["rolling"] = json!(rolling);
             execute(db,"UPDATE NativeWorkflow SET step=step+1,runId=NULL,stepsJson=?,configJson=?,updatedAt=? WHERE id=? AND status='running'",
                 &[json!(json!(steps).to_string()),json!(config.to_string()),json!(now()),json!(workflow)])?;
+        } else if !config["rolling"].is_null() && matches!(step["taskType"].as_str(), Some("continuity-check" | "continuity-fix" | "full-arc-check")) {
+            advance_review(db, &row, &run_id, step, steps.clone(), config)?;
         } else {
             execute(db,"UPDATE NativeWorkflow SET step=step+1,runId=NULL,updatedAt=? WHERE id=? AND status='running'", &[json!(now()),json!(workflow)])?;
         }
     }
+}
+
+fn conflict_details(db: &Connection, project: &str, plan: &str, payload: &Value) -> Result<Vec<Value>> {
+    let min = payload["minIndex"].as_i64();
+    let max = payload["maxIndex"].as_i64();
+    let rows = query(db, "SELECT i.id AS issueId,i.category,i.description,i.evidenceJson,
+            d.id,d.planId,d.title,d.\"index\"
+        FROM ContinuityIssue i JOIN DraftChapter d ON d.id=i.draftId
+        WHERE d.projectId=? AND d.planId=? AND i.severity='error' AND i.status IN ('open','accepted')
+          AND (? IS NULL OR d.\"index\">=?) AND (? IS NULL OR d.\"index\"<=?)
+        ORDER BY d.\"index\",i.createdAt,i.id",
+        &[json!(project),json!(plan),json!(min),json!(min),json!(max),json!(max)])?;
+    rows.into_iter().map(|row| {
+        let evidence = decode(&row, "evidenceJson");
+        let target = evidence.as_array().and_then(|parts| parts.iter().skip(1).find_map(|part| {
+            part["draftId"].as_str().or_else(|| part["entryId"].as_str()).map(str::to_owned)
+        }));
+        Ok(json!({"draftId":row["id"],"chapterNumber":crate::chapter_titles::draft_number(db, &row)?,
+            "chapterTitle":crate::chapter_titles::display_title(&row["title"]),
+            "issueId":row["issueId"],"category":row["category"],"description":row["description"],
+            "excerpt":evidence[0]["excerpt"],"targetRef":target}))
+    }).collect()
+}
+
+fn advance_review(db: &mut Connection, row: &Value, run: &str, step: &Value, mut steps: Value, mut config: Value) -> Result<()> {
+    let project = row["projectId"].as_str().ok_or("项目不存在。")?;
+    let plan = config["planId"].as_str().ok_or("续写方向不存在。")?;
+    let index = row["step"].as_u64().unwrap_or(0) as usize;
+    let payload = &step["payload"];
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    if one(&tx, "SELECT status FROM NativeWorkflow WHERE id=?", &[row["id"].clone()])?["status"] != "running" {
+        return Ok(());
+    }
+    let mut next = index + 1;
+    let mut status = "running";
+    match step["taskType"].as_str() {
+        Some("continuity-fix") => {
+            let run = one(&tx, "SELECT inputRangeJson FROM AnalysisRun WHERE id=?", &[json!(run)])?;
+            let input = decode(&run, "inputRangeJson");
+            let ids = input["units"].as_array().into_iter().flatten()
+                .filter_map(|unit| unit["id"].as_str()?.strip_prefix("fix-")).collect::<Vec<_>>();
+            let mut recheck = json!({"taskType":"continuity-check","payload":payload});
+            recheck["payload"]["recheck"] = json!(true);
+            recheck["payload"]["batchMode"] = config["rolling"]["batchReview"].clone();
+            recheck["payload"]["draftIds"] = json!(ids);
+            steps.as_array_mut().ok_or("流程步骤无效。")?.insert(next, recheck);
+        }
+        Some("continuity-check") => {
+            let errors = conflict_details(&tx, project, plan, payload)?;
+            let fix_follows = steps[next]["taskType"] == "continuity-fix" && payload["recheck"] != true;
+            if !errors.is_empty() && !fix_follows {
+                status = "paused";
+                next = index;
+                config["rolling"]["pauseReason"] = json!("unresolved_conflict");
+                config["rolling"]["conflictDetails"] = json!(errors);
+                // An author edit can invalidate checks for the entire round before resuming.
+                steps[index]["payload"].as_object_mut().ok_or("流程步骤无效。")?.remove("draftIds");
+            } else {
+                config["rolling"]["pauseReason"] = Value::Null;
+                config["rolling"]["conflictDetails"] = json!([]);
+            }
+        }
+        Some("full-arc-check") => {
+            let drafts = crate::draft_tasks::scoped_drafts(&tx, project, plan, None, &Value::Null)?;
+            crate::draft_tasks::ensure_checked(&drafts, Some(run))?;
+            let errors = conflict_details(&tx, project, plan, &Value::Null)?;
+            let gaps = errors.iter().map(|issue| json!({
+                "title":issue["description"],"kind":"continuity",
+                "note":format!("第 {} 章《{}》：{}", issue["chapterNumber"],issue["chapterTitle"],issue["excerpt"])
+            })).collect::<Vec<_>>();
+            crate::draft_tasks::append_arc_goals(&tx, project, plan, &gaps)?;
+            let guidance = crate::context::CreationGuidance::load(&tx, project, Some(plan))?;
+            if guidance.progress["pendingGoals"].as_array().is_some_and(Vec::is_empty) {
+                config["rolling"]["arcStatus"] = json!("concluding");
+                config["rolling"]["fullArcRunId"] = json!(run);
+            }
+        }
+        _ => return Err("核查步骤无效。".into()),
+    }
+    execute(&tx, "UPDATE NativeWorkflow SET status=?,step=?,runId=NULL,stepsJson=?,configJson=?,updatedAt=? WHERE id=?",
+        &[json!(status),json!(next),json!(steps.to_string()),json!(config.to_string()),json!(now()),row["id"].clone()])?;
+    tx.commit().map_err(|e| e.to_string())
 }

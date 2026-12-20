@@ -21,8 +21,9 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { ArcProgressCard } from "@/components/projects/continuation/arc-progress-card";
 import { ISSUE_SEVERITY, ISSUE_STATUS, MEMORY_CATEGORY, type IssueStatus } from "@/lib/domain";
-import type { ContinuityIssueView, DraftChapterView } from "@/lib/continuation-view";
+import type { ArcProgressView, ContinuityIssueView, DraftChapterView } from "@/lib/continuation-view";
 import type { MemoryEntryView } from "@/lib/memory-view";
 import type { ProposalView } from "@/lib/ai/types";
 import { cn } from "@/lib/utils";
@@ -30,6 +31,8 @@ import { cn } from "@/lib/utils";
 export function ContinuationReviewView({
   projectId,
   planId,
+  arcProgress,
+  planDone = false,
   drafts,
   issues,
   branchMemories,
@@ -41,10 +44,13 @@ export function ContinuationReviewView({
   onFixAll,
   onFixIssue,
   onJumpToDraft,
+  onOpenSettings,
   onRefresh,
 }: {
   projectId: string;
   planId: string;
+  arcProgress?: ArcProgressView | null;
+  planDone?: boolean;
   drafts: DraftChapterView[];
   issues: ContinuityIssueView[];
   branchMemories: MemoryEntryView[];
@@ -56,6 +62,7 @@ export function ContinuationReviewView({
   onFixAll: () => void;
   onFixIssue: (draftId: string, issueId: string) => void;
   onJumpToDraft: (draftId: string) => void;
+  onOpenSettings?: () => void;
   onRefresh: () => void;
 }) {
   const [acting, setActing] = useState<string | null>(null);
@@ -364,8 +371,17 @@ export function ContinuationReviewView({
         )}
       </div>
 
-      {/* Right: Concise Rolling Arc Summary & Pending Proposals Only */}
-      <div className="space-y-4 rounded-xl border bg-card p-4 lg:col-span-5">
+      {/* Right: Arc Progress + Rolling Arc Summary & Pending Proposals */}
+      <div className="space-y-4 lg:col-span-5">
+        {arcProgress && (
+          <ArcProgressCard
+            progress={arcProgress}
+            planDone={planDone}
+            compact
+            onOpenSettings={onOpenSettings}
+          />
+        )}
+        <div className="space-y-4 rounded-xl border bg-card p-4">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">卷摘要与记忆沉淀</h2>
           <Button
@@ -468,6 +484,7 @@ export function ContinuationReviewView({
             在故事记忆中管理
             <ArrowRight className="size-3.5" />
           </Link>
+        </div>
         </div>
       </div>
     </div>
